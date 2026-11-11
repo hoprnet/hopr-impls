@@ -33,8 +33,8 @@ hopr-network-graph   = { path = "graph", version = "0.13.1", default-features = 
 
 # External HOPR crates
 blokli-client = "0.38.2"
-hopr-api      = "6.3.0"
-hopr-utils    = { package = "hopr-utilities", version = "0.21.0", default-features = false }
+hopr-api      = { git = "https://github.com/hoprnet/hopr-api", rev = "80c77599cfb49c7929e69e6bf004237bf0d067b9" }
+hopr-utils    = { package = "hopr-utilities", git = "https://github.com/hoprnet/hopr-utilities", rev = "21c5cc4363243ab9ea32dd44e39bb82a8438ac8b", default-features = false }
 
 # Third-party dependencies (versions mirror hoprnet's workspace to preserve compatibility)
 ahash = "0.8.12"
@@ -61,16 +61,18 @@ futures = { version = "0.3.34", default-features = false, features = [
 ] }
 futures-concurrency = "7.7.1"
 futures-time = "3.1.0"
-futures-timer = "3.0.3"
+# held back: futures-timer 3.0.4 needs gloo-timers 0.4.0 (js-sys ^0.3.91) but libp2p-swarm 0.48.0 pins wasm-bindgen-futures =0.4.58 (js-sys =0.3.85); wasm-only, yet cargo resolves all targets
+futures-timer = "=3.0.3"
 hashbrown = "0.17.1"
 hex-literal = "1.1.0"
+hickory-resolver = "0.26.3"
 humantime-serde = "1.1.1"
 indexmap = { version = "2.14.1" }
 insta = { version = "1.48.0", features = ["redactions", "yaml"] }
 ipnet = "2.12.1"
 lazy_static = "1.5.0"
-libp2p = { version = "0.56.0", default-features = false }
-libp2p-stream = { version = "0.4.0-alpha" }
+libp2p = { version = "0.57.1", default-features = false }
+libp2p-stream = { version = "0.5.0-alpha" }
 moka = { version = "0.12.16", features = ["future", "sync"] }
 more-asserts = "0.3.1"
 parking_lot = "0.12.5"
