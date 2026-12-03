@@ -147,7 +147,7 @@ pub(crate) struct GraphEdge {
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub(crate) struct GraphObservation {
+pub struct GraphObservation {
     /// Decimal token base units. Null is unknown; "0" is an observed empty channel.
     pub balance: Option<String>,
     pub is_connected: Option<bool>,
