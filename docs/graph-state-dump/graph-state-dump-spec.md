@@ -4,7 +4,7 @@ Design amendments (grounded deviations from the proposal) go here and supersede 
 
 ## Block index
 
-| #   | Block                                               | Runs on                         | Depends on | Write-set                                                          | Satisfies                                 |
+| No. | Block                                               | Runs on                         | Depends on | Write-set                                                          | Satisfies                                 |
 | --- | --------------------------------------------------- | ------------------------------- | ---------- | ------------------------------------------------------------------ | ----------------------------------------- |
 | 0   | Preconditions: archive module shell and bench entry | local dev shell (`direnv exec`) | -          | `graph/Cargo.toml`, `graph/src/lib.rs`, `graph/src/archive/mod.rs` | REQ-8                                     |
 | 1   | Row model and projection                            | local dev shell                 | 0          | `graph/src/archive/row.rs`, `graph/src/weight.rs`                  | REQ-1, REQ-7, REQ-11                      |
