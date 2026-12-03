@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
 use bimap::BiHashMap;
-use hopr_api::OffchainPublicKey;
+use hopr_api::{
+    OffchainPublicKey,
+    graph::traits::{EdgeNetworkObservableRead, EdgeObservableRead, EdgeProtocolObservable},
+};
 use parking_lot::RwLock;
 use petgraph::{graph::NodeIndex, stable_graph::StableDiGraph};
 use validator::{Validate, ValidationError, ValidationErrors};
@@ -85,6 +88,7 @@ pub struct ChannelGraph {
     pub(crate) ticket_face_value: Arc<RwLock<Option<hopr_api::graph::traits::Balance>>>,
     pub(crate) inner: Arc<RwLock<InnerGraph>>,
     pub(crate) searches: Arc<super::search_diagnostics::SearchJournal>,
+    changes: Arc<tokio::sync::watch::Sender<()>>,
     /// Direct StateDump polls share a baseline across cloned handles.
     #[cfg(feature = "serde")]
     pub(crate) dump_previous_empty: Arc<std::sync::atomic::AtomicU64>,
@@ -257,6 +261,7 @@ impl ChannelGraph {
             ticket_face_value: Arc::new(RwLock::new(None)),
             inner: Arc::new(RwLock::new(InnerGraph { graph, indices, slots })),
             searches: Arc::new(Default::default()),
+            changes: Arc::new(tokio::sync::watch::channel(()).0),
             #[cfg(feature = "serde")]
             dump_previous_empty: Arc::new(Default::default()),
         })
@@ -274,6 +279,14 @@ impl ChannelGraph {
         starvation.validate()?;
         self.starvation = starvation;
         Ok(self)
+    }
+
+    /// Notifies when a node or edge appears, or a link's connection state or channel balance changes.
+    ///
+    /// Probe and traffic measurements do not notify. All clones of the graph share the signal, and a
+    /// burst of changes may reach a receiver as one.
+    pub fn subscribe_topology(&self) -> tokio::sync::watch::Receiver<()> {
+        self.changes.subscribe()
     }
 
     /// Returns the self-identity key of this graph.
@@ -365,6 +378,8 @@ impl hopr_api::graph::NetworkGraphWrite for ChannelGraph {
             let idx = inner.graph.add_node(key);
             inner.indices.insert(key, idx);
             inner.claim_slot(&key, idx);
+            drop(inner);
+            self.changes.send_replace(());
         }
     }
 
@@ -423,6 +438,8 @@ impl hopr_api::graph::NetworkGraphWrite for ChannelGraph {
                 dest_idx,
                 Observations::with_loopback_params(self.starvation, self.loopback_window),
             );
+            drop(inner);
+            self.changes.send_replace(());
         }
 
         Ok(())
@@ -450,6 +467,7 @@ impl hopr_api::graph::NetworkGraphWrite for ChannelGraph {
         F: FnOnce(&mut Observations),
     {
         let mut inner = self.inner.write();
+        let size = (inner.graph.node_count(), inner.graph.edge_count());
 
         let src_idx = if let Some(src_idx) = inner.indices.get_by_left(src) {
             *src_idx
@@ -479,9 +497,23 @@ impl hopr_api::graph::NetworkGraphWrite for ChannelGraph {
             )
         });
 
+        let link = |obs: &Observations| {
+            (
+                obs.immediate_qos().and_then(|imm| imm.is_connected()),
+                obs.intermediate_qos().and_then(|int| int.balance()),
+            )
+        };
+        let mut changed = size != (inner.graph.node_count(), inner.graph.edge_count());
         if let Some(weight) = inner.graph.edge_weight_mut(edge_idx) {
+            let before = link(weight);
             f(weight);
+            changed |= link(weight) != before;
             tracing::trace!(%src, %dest, ?weight, "updated edge weight with an observation");
+        }
+        // Sent after the graph lock is released, so a woken reader never waits on the writer.
+        drop(inner);
+        if changed {
+            self.changes.send_replace(());
         }
     }
 }
@@ -559,6 +591,32 @@ mod tests {
     /// Creates an OffchainPublicKey from a fixed secret.
     fn pubkey_from(secret: &[u8; 32]) -> OffchainPublicKey {
         *OffchainKeypair::from_secret(secret).expect("valid secret key").public()
+    }
+
+    #[test]
+    fn subscribe_topology_should_notify_on_topology_and_funding_but_not_on_measurements() -> anyhow::Result<()> {
+        use hopr_api::graph::traits::{EdgeObservableWrite, EdgeWeightType};
+        let (me, peer) = (pubkey_from(&SECRET_0), pubkey_from(&SECRET_1));
+        let graph = ChannelGraph::new(me);
+        // Subscribed through a clone: every clone shares one signal.
+        let mut changes = graph.clone().subscribe_topology();
+        let mut notifies = |update: &dyn Fn()| {
+            changes.borrow_and_update();
+            update();
+            changes.has_changed().expect("the graph is alive")
+        };
+        let record = |weight: EdgeWeightType| graph.upsert_edge(&me, &peer, |obs| obs.record(weight));
+
+        assert!(notifies(&|| graph.add_node(peer)));
+        assert!(!notifies(&|| graph.add_node(peer)), "a known node is no change");
+        assert!(notifies(&|| graph.upsert_edge(&me, &peer, |_| {})), "a new edge");
+        assert!(notifies(&|| record(EdgeWeightType::Connected(true))));
+        assert!(notifies(&|| record(EdgeWeightType::Balance(Some(10u64.into())))));
+        assert!(
+            !notifies(&|| record(EdgeWeightType::Immediate(Ok(std::time::Duration::from_millis(5))))),
+            "a probe result is a measurement"
+        );
+        Ok(())
     }
 
     #[test]
