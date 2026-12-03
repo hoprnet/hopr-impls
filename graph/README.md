@@ -97,7 +97,8 @@ The host owns everything outside the stream. It should:
 5. Dump a delta at the sampled reporter's cadence and a full dump every 30 minutes.
 
 `cargo bench -p hopr-network-graph --features serde --bench archive_bench` prints the size of `Observations`, capture time, bytes per edge,
-and how long a concurrent writer waits during a capture.
+and how long a concurrent writer waits during a capture. Set `ARCHIVE_BENCH_SIZES=NODESxDENSITY,...` to measure other graph sizes and
+`ARCHIVE_BENCH_DUMP=<path>` to keep the NDJSON of the last size.
 
 ## Loopback window
 
