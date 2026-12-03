@@ -172,6 +172,14 @@ impl Observations {
     }
 }
 
+#[cfg(all(feature = "serde", feature = "petgraph"))]
+impl Observations {
+    /// The diagnostic components of this edge that the sampled row leaves out.
+    pub(crate) fn archive_extras(&self) -> crate::archive::ArchiveExtras {
+        crate::archive::ArchiveExtras::default()
+    }
+}
+
 impl EdgeObservableWrite for Observations {
     #[tracing::instrument(level = "trace", skip(self), name = "record_observation")]
     fn record(&mut self, measurement: EdgeWeightType) {
@@ -2483,5 +2491,63 @@ mod starvation_params_tests {
         assert!(params(3, 1.5).validate().is_err());
         assert!(params(3, f64::NAN).validate().is_err());
         assert!(params(3, 1.0).validate().is_ok());
+    }
+}
+
+#[cfg(all(test, feature = "serde", feature = "petgraph"))]
+mod archive_extras_tests {
+    use super::*;
+    use crate::archive::ArchiveExtras;
+
+    #[test]
+    fn archive_extras_should_be_empty_when_nothing_was_observed() {
+        let extras = Observations::default().archive_extras();
+
+        assert_eq!(extras, ArchiveExtras::default());
+        assert!(!extras.is_starved);
+    }
+
+    #[test]
+    fn archive_extras_should_report_the_stream_getters_when_both_streams_exist() {
+        let mut obs = Observations::default();
+        obs.record(EdgeWeightType::Immediate(Ok(std::time::Duration::from_millis(10))));
+        obs.record(EdgeWeightType::Immediate(Err(())));
+        obs.record(EdgeWeightType::Connected(true));
+        obs.record(EdgeWeightType::Connected(false));
+        obs.record(EdgeWeightType::Intermediate(Ok(std::time::Duration::from_millis(20))));
+        obs.record(EdgeWeightType::Intermediate(Err(())));
+        obs.record(EdgeWeightType::Intermediate(Err(())));
+        obs.record(EdgeWeightType::SurbRoundTrips {
+            expected: 4,
+            observed: 3,
+        });
+
+        let extras = obs.archive_extras();
+
+        let immediate = obs.immediate_qos().expect("an immediate stream was recorded");
+        let intermediate = obs.intermediate_qos().expect("an intermediate stream was recorded");
+        assert_eq!(extras.immediate_probe_samples, Some(2));
+        assert_eq!(extras.immediate_probe_samples, Some(immediate.probe_samples()));
+        assert_eq!(extras.intermediate_probe_samples, Some(3));
+        assert_eq!(extras.disconnects, Some(immediate.disconnects()));
+        assert!(extras.disconnects.is_some_and(|count| count >= 1));
+        assert_eq!(extras.loopback_rate, intermediate.loopback_rate());
+        assert_eq!(extras.traffic_rate, intermediate.traffic_rate());
+        assert_eq!(extras.surb_delivery_rate, intermediate.surb_delivery_rate());
+        assert_eq!(extras.surb_trend, intermediate.surb_trend());
+        assert_eq!(extras.is_starved, obs.is_starved());
+    }
+
+    #[test]
+    fn archive_extras_should_leave_the_intermediate_fields_empty_when_only_the_immediate_stream_exists() {
+        let mut obs = Observations::default();
+        obs.record(EdgeWeightType::Connected(true));
+
+        let extras = obs.archive_extras();
+
+        assert_eq!(extras.immediate_probe_samples, Some(0));
+        assert_eq!(extras.intermediate_probe_samples, None);
+        assert_eq!(extras.surb_delivery_rate, None);
+        assert_eq!(extras.loopback_rate, None);
     }
 }
