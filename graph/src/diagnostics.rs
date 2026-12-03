@@ -1,5 +1,7 @@
 //! Bounded graph reads for operational reporting, independent of chain inventories.
 use hopr_api::OffchainPublicKey;
+#[cfg(feature = "serde")]
+use serde::Deserialize;
 use serde::{Serialize, Serializer};
 
 /// Maximum named incident edges, including both directions and transport-only edges.
@@ -149,6 +151,7 @@ pub(crate) struct GraphEdge {
 /// The diagnostic row of one edge's observations, shared by the sampled reporter and the archive.
 /// A `None` value is unobserved.
 #[derive(Clone, Debug, Serialize)]
+#[cfg_attr(feature = "serde", derive(Deserialize))]
 #[non_exhaustive]
 pub struct GraphObservation {
     /// Decimal token base units. Null is unknown; "0" is an observed empty channel.

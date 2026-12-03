@@ -129,8 +129,8 @@ The names, the default and the bounds are also exported from `hopr_network_graph
 - When a path is set, a frequency that is not UTF-8, not a duration, or outside the bounds makes `run_archive_dumps` return a
   `DumpConfigError` before anything is written, and logs it at `error`. Without a path the frequency is not checked. An unset, empty or
   blank variable is never an error.
-- The capture holds the graph's read lock once per dump for the copy (about 190 ms at 400,000 edges, see the benchmark), and the file write
-  runs in `spawn_blocking`.
+- The capture and the file write run in `spawn_blocking`. The capture holds the graph's read lock once per dump for the copy (about 190 ms
+  at 400,000 edges, see the benchmark).
 
 `cargo bench -p hopr-network-graph --features serde --bench archive_bench` prints the size of `Observations`, capture time, bytes per edge,
 and how long a concurrent writer waits during a capture. Set `ARCHIVE_BENCH_SIZES=NODESxDENSITY,...` to measure other graph sizes and

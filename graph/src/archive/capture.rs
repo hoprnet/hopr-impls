@@ -204,6 +204,27 @@ mod tests {
     }
 
     #[test]
+    fn observation_should_read_back_from_its_json_when_the_serde_feature_is_on() -> anyhow::Result<()> {
+        let (me, peer) = (key(1)?, key(2)?);
+        let graph = ChannelGraph::new(me);
+        graph.add_node(peer);
+        graph.upsert_edge(&me, &peer, |obs| {
+            obs.record(EdgeWeightType::Connected(true));
+            obs.record(EdgeWeightType::Immediate(Ok(Duration::from_millis(15))));
+            obs.record(EdgeWeightType::Balance(Some(Balance::from(5_000u64))));
+        });
+        let archive = graph.archive(Selection::Full);
+        let row = archive.edges.first().context("the archive must hold the edge")?;
+
+        let json = serde_json::to_value(&row.observation)?;
+        let read_back: crate::diagnostics::GraphObservation = serde_json::from_value(json.clone())?;
+
+        assert_eq!(serde_json::to_value(&read_back)?, json);
+        assert_eq!(read_back.balance.as_deref(), Some("5000"));
+        Ok(())
+    }
+
+    #[test]
     fn archive_should_include_a_remote_edge_when_a_loopback_was_credited_to_it_after_the_watermark()
     -> anyhow::Result<()> {
         let (me, relay, exit) = (key(1)?, key(2)?, key(3)?);
