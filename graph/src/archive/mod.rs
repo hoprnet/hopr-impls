@@ -15,7 +15,7 @@
 //! use hopr_network_graph::{ChannelGraph, archive::Selection};
 //!
 //! # fn main() -> std::io::Result<()> {
-//! let graph = ChannelGraph::new(*OffchainKeypair::random().public());
+//! let graph = ChannelGraph::new(*OffchainKeypair::from_secret(&[7; 32]).expect("a valid secret").public());
 //! let archive = graph.archive(Selection::Full);
 //!
 //! let mut bytes = Vec::new();

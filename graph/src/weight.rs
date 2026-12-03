@@ -175,8 +175,51 @@ impl Observations {
 #[cfg(all(feature = "serde", feature = "petgraph"))]
 impl Observations {
     /// The diagnostic components of this edge that the sampled row leaves out.
+    ///
+    /// Every field of the observation types is named here and none is elided, so adding one fails the
+    /// build until the archive decides whether to carry it.
     pub(crate) fn archive_extras(&self) -> crate::archive::ArchiveExtras {
-        crate::archive::ArchiveExtras::default()
+        let Self {
+            last_update: _,
+            immediate_probe,
+            intermediate_probe,
+            health: _,
+            starvation: _,
+            loopback_window: _,
+        } = self;
+        let immediate = immediate_probe.as_ref().map(|stream| {
+            let TransportImmediates {
+                link: _,
+                is_connected: _,
+                messages_sent: _,
+                acks_received: _,
+                disconnects,
+                relay_starved_until: _,
+            } = stream;
+            (stream.probe_samples(), *disconnects)
+        });
+        let intermediate = intermediate_probe.as_ref().map(|stream| {
+            let TransportIntermediates {
+                link,
+                balance: _,
+                surb: _,
+                surb_peak: _,
+                loopback: _,
+                starvation: _,
+            } = stream;
+            (link.probe_samples(), stream)
+        });
+
+        crate::archive::ArchiveExtras {
+            immediate_probe_samples: immediate.map(|(samples, _)| samples),
+            intermediate_probe_samples: intermediate.map(|(samples, _)| samples),
+            disconnects: immediate.map(|(_, disconnects)| disconnects),
+            is_starved: self.is_starved(),
+            loopback_rate: intermediate.and_then(|(_, stream)| stream.loopback_rate()),
+            traffic_rate: intermediate.and_then(|(_, stream)| stream.traffic_rate()),
+            surb_delivery_rate: intermediate.and_then(|(_, stream)| stream.surb_delivery_rate()),
+            surb_trend: intermediate.and_then(|(_, stream)| stream.surb_trend()),
+        }
     }
 }
 
