@@ -362,7 +362,7 @@ mod tests {
             (Some("/tmp/graph.ndjson"), None, "path_default"),
             (Some("/tmp/graph.ndjson"), Some("2m"), "path_two_minutes"),
             (Some("/tmp/graph.ndjson"), Some("soon"), "frequency_error"),
-            (None, Some("soon"), "frequency_error"),
+            (None, Some("soon"), "disabled_ignores_frequency"),
         ];
         for (path, frequency, expected) in cases {
             let mut child = std::process::Command::new(std::env::current_exe()?);
@@ -413,6 +413,35 @@ mod tests {
                 assert_eq!(config.interval, Duration::from_secs(120));
             }
             "frequency_error" => assert!(matches!(config, Err(DumpConfigError::Unparsable { .. }))),
+            "disabled_ignores_frequency" => {
+                let config = config.expect("a frequency without a path has no effect, so it is not checked");
+                assert_eq!((config.path, config.interval), (None, DEFAULT_FREQUENCY));
+            }
+            "end_to_end" => {
+                use futures::future::Either;
+
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("a runtime");
+                runtime.block_on(async {
+                    let graph = graph_with(2).expect("a graph");
+                    let running = Box::pin(graph.run_archive_dumps());
+                    let waiting = Box::pin(futures_time::task::sleep(futures_time::time::Duration::from_millis(1_500)));
+                    match futures::future::select(running, waiting).await {
+                        Either::Left((result, _)) => panic!("the dump loop ended on its own: {result:?}"),
+                        Either::Right(_) => {}
+                    }
+                });
+            }
+            "run_reports_error" => {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("a runtime");
+                let result = runtime.block_on(graph_with(1).expect("a graph").run_archive_dumps());
+                assert!(matches!(result, Err(DumpConfigError::Unparsable { .. })), "{result:?}");
+            }
             _ => panic!("unexpected environment scenario"),
         }
     }
@@ -490,7 +519,7 @@ mod tests {
 
         let result = write_dump(&graph_with(1)?, &path);
 
-        assert!(result.is_err(), "a file cannot replace a directory that holds files");
+        assert!(result.is_err(), "a file cannot replace a directory");
         let names: Vec<_> = fs::read_dir(&scratch.0)?
             .map(|entry| entry.map(|entry| entry.file_name()))
             .collect::<Result<_, _>>()?;
@@ -573,6 +602,173 @@ mod tests {
         };
 
         assert!(seen.len() >= 3, "expected three different dumps, saw {seen:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn config_should_treat_a_blank_path_and_a_blank_frequency_as_unset() -> anyhow::Result<()> {
+        let blank_path = DumpConfig::from_vars(os(" \t "), None)?;
+        let blank_frequency = DumpConfig::from_vars(os("/tmp/g"), os("  "))?;
+
+        assert_eq!(blank_path.path, None);
+        assert_eq!(blank_frequency.interval, DEFAULT_FREQUENCY);
+        Ok(())
+    }
+
+    #[test]
+    fn config_should_not_check_the_frequency_when_the_path_is_unset() -> anyhow::Result<()> {
+        let config = DumpConfig::from_vars(None, os("soon"))?;
+
+        assert_eq!((config.path, config.interval), (None, DEFAULT_FREQUENCY));
+        Ok(())
+    }
+
+    #[test]
+    fn config_should_accept_fractions_and_spaces_inside_a_humantime_duration() -> anyhow::Result<()> {
+        for (value, seconds) in [("1.5m", 90), ("1 0m", 600), ("2h 30m", 9_000)] {
+            let config = DumpConfig::from_vars(os("/tmp/g"), os(value))?;
+            assert_eq!(config.interval, Duration::from_secs(seconds), "{value:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn run_should_report_a_bad_frequency_when_it_runs_in_an_isolated_process() -> anyhow::Result<()> {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "archive::dump::tests::environment_probe"])
+            .env("HOPR_DUMP_ENV_TEST", "run_reports_error")
+            .env(PATH_VAR, "/tmp/graph.ndjson")
+            .env(FREQUENCY_VAR, "soon")
+            .output()?;
+
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        Ok(())
+    }
+
+    #[test]
+    fn run_should_write_the_file_the_environment_names_when_it_runs_in_an_isolated_process() -> anyhow::Result<()> {
+        let scratch = Scratch::new("environment-run")?;
+        let path = scratch.file("graph.ndjson");
+
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "archive::dump::tests::environment_probe"])
+            .env("HOPR_DUMP_ENV_TEST", "end_to_end")
+            .env(PATH_VAR, &path)
+            .env(FREQUENCY_VAR, "10s")
+            .output()?;
+
+        assert!(
+            output.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let decoded = lines(&path)?;
+        assert_eq!(decoded[0]["edge_count"], 4);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dump_should_replace_a_stale_temporary_file_when_an_earlier_run_left_one() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let scratch = Scratch::new("stale")?;
+        let path = scratch.file("graph.ndjson");
+        let stale = scratch.file("graph.ndjson.tmp");
+        fs::write(&stale, b"half a dump from a crashed run")?;
+        fs::set_permissions(&stale, fs::Permissions::from_mode(0o644))?;
+
+        write_dump(&graph_with(1)?, &path)?;
+
+        assert_eq!(lines(&path)?[0]["record"], "header");
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        let names: Vec<_> = fs::read_dir(&scratch.0)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<Result<_, _>>()?;
+        assert_eq!(names, vec![OsString::from("graph.ndjson")]);
+        Ok(())
+    }
+
+    #[test]
+    fn dump_should_leave_a_whole_file_when_two_writers_target_one_path() -> anyhow::Result<()> {
+        let scratch = Scratch::new("concurrent")?;
+        let path = scratch.file("graph.ndjson");
+        let graph = graph_with(30)?;
+
+        std::thread::scope(|scope| -> anyhow::Result<()> {
+            let writers: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| -> anyhow::Result<()> {
+                        for _ in 0..25 {
+                            write_dump(&graph, &path)?;
+                            let decoded = lines(&path)?;
+                            let edges = decoded.iter().filter(|line| line["record"] == "edge").count();
+                            anyhow::ensure!(
+                                decoded[0]["edge_count"] == edges,
+                                "a reader saw {edges} edge lines under a header that announces {}",
+                                decoded[0]["edge_count"]
+                            );
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            writers
+                .into_iter()
+                .try_for_each(|writer| writer.join().map_err(|_| anyhow::anyhow!("a writer panicked"))?)
+        })
+    }
+
+    #[tokio::test]
+    async fn run_should_write_before_the_first_interval_has_passed_when_it_runs_on_a_timer() -> anyhow::Result<()> {
+        use futures::future::Either;
+
+        let scratch = Scratch::new("first")?;
+        let path = scratch.file("graph.ndjson");
+        let graph = graph_with(1)?;
+        let config = DumpConfig {
+            path: Some(path.clone()),
+            interval: MAX_FREQUENCY,
+        };
+        let watcher = async {
+            for _ in 0..300 {
+                if lines(&path).is_ok() {
+                    return true;
+                }
+                futures_time::task::sleep(futures_time::time::Duration::from_millis(10)).await;
+            }
+            false
+        };
+
+        let written = match futures::future::select(Box::pin(graph.run_dumps_with(config)), Box::pin(watcher)).await {
+            Either::Right((written, _)) => written,
+            Either::Left(_) => anyhow::bail!("the dump loop ended on its own"),
+        };
+
+        assert!(written, "the first dump belongs to the start, not to the first interval");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn run_should_write_at_a_later_tick_when_an_earlier_tick_failed() -> anyhow::Result<()> {
+        use futures::StreamExt;
+
+        let scratch = Scratch::new("recover")?;
+        let directory = scratch.file("later");
+        let path = directory.join("graph.ndjson");
+        let graph = graph_with(1)?;
+        // The directory appears after the first tick, so only a loop that keeps going can write the file.
+        let ticks = futures::stream::iter([0, 1, 2]).map(|tick| {
+            if tick == 1 {
+                let _ = fs::create_dir(&directory);
+            }
+        });
+
+        graph.run_dumps_on(Box::pin(ticks), &path).await;
+
+        assert_eq!(lines(&path)?[0]["record"], "header");
         Ok(())
     }
 }
