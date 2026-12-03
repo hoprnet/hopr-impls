@@ -75,17 +75,20 @@ incident to this node, plus every edge updated at or after a watermark (`Selecti
 sampled reporter and its record unchanged.
 
 Each row reuses the sampled projection (`GraphObservation`) and adds probe sample counts, disconnects, the starvation verdict, and the
-loopback, traffic and SURB delivery rates. Unobserved values are `null`, never `0`, and a value that is not finite is written as `null`.
-Edge rows name nodes by index into the node table, so a consumer rebuilds the network from the stream alone. A delta carries no tombstones:
-a removed edge shows up in the next full dump, and the header's `graph_node_count` and `graph_edge_count` let a consumer notice the drift. A
-delta whose `since` is later than the clock reads now, as after a clock step backward, is written as a full dump. The `updated_at` of an
-edge changes on probes, SURB round-trips, loopbacks, balance and connection events. A change of relayer health, or a starvation verdict that
-lapses with its window, changes no update time, so only local edges and the full dump carry it.
+loopback, traffic and SURB delivery rates. Unobserved values are `null`, never `0`, except `updated_at_ms`, which is `0` for an edge that
+never recorded a measurement. A value that is not finite is written as `null`. Edge rows name nodes by index into the node table, so a
+consumer rebuilds the network from the stream alone. A delta carries no tombstones: a removed edge shows up in the next full dump, and the
+header's `graph_node_count` and `graph_edge_count` let a consumer notice the drift. A delta whose `since` is later than the clock reads now,
+as after a clock step backward, is written as a full dump. A backward step smaller than the interval between dumps can still hide an update
+from one delta until the next full dump. The update time (`updated_at_ms`) of an edge changes on probes, SURB round-trips, credited
+loopbacks, balance, connection and acknowledgement events. An edge that never recorded one has an update time of zero, so a delta carries it
+only when it is local. A change of relayer health, or a starvation verdict that lapses with its window, changes no update time, so only
+local edges and the full dump carry it.
 
 The host owns everything outside the stream. It should:
 
-1. Run the capture off the async executor, for example in `spawn_blocking`, as the sampled reporter does. `archive` takes the same locks in
-   the same order, and its temporary memory grows with the number of selected edges.
+1. Run the capture off the async executor, for example in `spawn_blocking`, as the sampled reporter does. `archive` takes the same locks as
+   the sampled reporter and never holds two at once, and its temporary memory grows with the number of selected edges.
 2. Pass `captured_at` of the previous dump as `since` of the next delta. A delta whose `since_ms` differs from the previous
    `collected_at_ms` shows a lost file.
 3. Write each dump to a temporary file in the target directory and rename it, create it with mode 0600 (it maps peer keys to this node's

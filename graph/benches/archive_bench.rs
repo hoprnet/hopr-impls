@@ -96,27 +96,51 @@ fn timed(runs: usize, mut work: impl FnMut()) -> Vec<Duration> {
         .collect()
 }
 
+/// Sizes to measure, from `ARCHIVE_BENCH_SIZES` as `NODESxDENSITY,...`, else two sizes around a real pilot graph.
+fn sizes() -> Vec<(usize, usize)> {
+    std::env::var("ARCHIVE_BENCH_SIZES").map_or_else(
+        |_| vec![(100, 70), (101, 100)],
+        |spec| {
+            spec.split(',')
+                .filter_map(|size| {
+                    let (nodes, density) = size.split_once('x')?;
+                    Some((nodes.trim().parse().ok()?, density.trim().parse().ok()?))
+                })
+                .collect()
+        },
+    )
+}
+
 fn main() {
-    for (nodes, density) in [(100, 70), (100, 99)] {
+    for (nodes, density) in sizes() {
         let (graph, keys) = build_graph(nodes, density);
+        // A large graph makes each run slow, and a few runs are enough to see its cost.
+        let runs = if nodes * density.min(nodes - 1) > 100_000 {
+            5
+        } else {
+            RUNS
+        };
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
 
-        let full = timed(RUNS, || {
+        let full = timed(runs, || {
             std::hint::black_box(graph.archive(Selection::Full));
         });
-        let local_only = timed(RUNS, || {
+        let local_only = timed(runs, || {
             std::hint::black_box(graph.archive(Selection::Delta { since: now }));
         });
         let archive = graph.archive(Selection::Full);
-        let encode = timed(RUNS, || {
+        let encode = timed(runs, || {
             archive.write_ndjson(&mut std::io::sink()).expect("a sink never fails");
         });
         let mut bytes = Vec::new();
         archive.write_ndjson(&mut bytes).expect("a vector never fails");
+        if let Ok(path) = std::env::var("ARCHIVE_BENCH_DUMP") {
+            std::fs::write(path, &bytes).expect("the dump path is writable");
+        }
 
         let idle = writer_waits(&graph, &keys, || thread::sleep(Duration::from_millis(300)));
         let during_full = writer_waits(&graph, &keys, || {
-            for _ in 0..RUNS {
+            for _ in 0..runs {
                 std::hint::black_box(graph.archive(Selection::Full));
             }
         });

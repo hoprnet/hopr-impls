@@ -248,7 +248,10 @@ fn archive_should_not_deadlock_or_dangle_when_writers_and_the_sampler_run_concur
                 };
                 let archive = net.graph.archive(selection);
                 let keys: BTreeSet<&String> = archive.nodes.iter().map(|node| &node.key).collect();
-                anyhow::ensure!(keys.len() == archive.nodes.len(), "a node key appears twice in one archive");
+                anyhow::ensure!(
+                    keys.len() == archive.nodes.len(),
+                    "a node key appears twice in one archive"
+                );
                 anyhow::ensure!(
                     archive.kind == ArchiveKind::Delta || archive.nodes.len() == archive.graph_node_count,
                     "a full archive must list exactly the nodes the graph has"
@@ -360,7 +363,10 @@ fn archive_should_write_null_for_every_component_when_an_edge_was_never_measured
         "surb_delivery_rate",
         "surb_trend",
     ] {
-        assert!(json[field].is_null(), "{field} must be null for an edge nobody measured");
+        assert!(
+            json[field].is_null(),
+            "{field} must be null for an edge nobody measured"
+        );
     }
     assert_eq!(json["updated_at_ms"], 0, "no update has been recorded");
     Ok(())

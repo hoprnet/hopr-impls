@@ -214,7 +214,7 @@ impl Observations {
             immediate_probe_samples: immediate.map(|(samples, _)| samples),
             intermediate_probe_samples: intermediate.map(|(samples, _)| samples),
             disconnects: immediate.map(|(_, disconnects)| disconnects),
-            is_starved: Some(self.is_starved()),
+            is_starved: intermediate.map(|_| self.is_starved()),
             loopback_rate: intermediate.and_then(|(_, stream)| stream.loopback_rate()),
             traffic_rate: intermediate.and_then(|(_, stream)| stream.traffic_rate()),
             surb_delivery_rate: intermediate.and_then(|(_, stream)| stream.surb_delivery_rate()),
@@ -2597,7 +2597,9 @@ mod archive_extras_tests {
 
         let extras = obs.archive_extras();
 
-        let intermediate = obs.intermediate_qos().expect("loopbacks create the intermediate stream");
+        let intermediate = obs
+            .intermediate_qos()
+            .expect("loopbacks create the intermediate stream");
         assert!(
             extras.loopback_rate.is_some(),
             "forty returned loopbacks must give a loopback rate"

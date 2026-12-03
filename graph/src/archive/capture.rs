@@ -29,38 +29,50 @@ pub enum Selection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArchiveKind {
+    /// Every edge and node of the graph.
     Full,
+    /// The edges incident to this node and the edges updated since a watermark, with their endpoints.
     Delta,
 }
 
 /// A captured view of the graph, ready to encode. Nodes and edges are in a deterministic order.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct GraphArchive {
     pub kind: ArchiveKind,
     /// Wall clock at capture, as time since the Unix epoch.
     pub captured_at: Duration,
     /// The watermark of a delta archive.
     pub since: Option<Duration>,
+    /// The node the graph belongs to.
     pub me: OffchainPublicKey,
+    /// Whether the graph holds `me`; without it no edge counts as local.
     pub local_node_present: bool,
     /// Decimal token base units.
     pub ticket_face_value: Option<String>,
+    /// The graph's multiplier for an edge with no probe observations.
     pub edge_penalty: f64,
+    /// The graph's acknowledgement floor, below which the data path rejects an edge.
     pub min_ack_rate: f64,
     /// Totals of the whole graph, so a consumer of deltas can notice drift.
     pub graph_node_count: usize,
     pub graph_edge_count: usize,
+    /// The nodes the edges refer to, by `n`, in key order.
     pub nodes: Vec<ArchiveNode>,
+    /// The selected edges, in `(src, dst)` order.
     pub edges: Vec<ArchiveEdge>,
 }
 
 impl ChannelGraph {
     /// Captures the graph for an archive.
     ///
-    /// Reads under the graph's locks in one pass, copying only the selected edges, and builds the rows
-    /// after releasing them. The locks are taken in the order of the sampled reporter (ticket face value,
-    /// then the graph), so a host that runs both never holds one while waiting for the other. The read
-    /// is synchronous: run it off the async executor.
+    /// Reads the ticket face value, then takes the graph's read lock for one pass that copies only the
+    /// selected edges, and builds the rows after releasing it. This is the sequence of the sampled reporter,
+    /// and the two locks are never held together. The read is synchronous: run it off the async executor.
+    ///
+    /// A delta selects by update time. An edge that has never recorded a measurement has an update time of
+    /// zero, so only a local edge or a full archive carries it. A backward clock step smaller than the
+    /// interval between archives can also hide an update from the next delta until the next full archive.
     pub fn archive(&self, selection: Selection) -> GraphArchive {
         let face = *self.ticket_face_value.read();
         let inner = self.inner.read();
@@ -84,7 +96,9 @@ impl ChannelGraph {
         let mut wanted: HashSet<NodeIndex> = picked.iter().flat_map(|(src, dst, _)| [*src, *dst]).collect();
         wanted.extend(me);
         if since.is_none() {
-            wanted.extend(inner.graph.node_indices());
+            // The nodes the graph has, not its vertices: `remove_node` leaves an emptied vertex behind to
+            // hold its slot, and a key that is added again gets a new vertex.
+            wanted.extend(inner.indices.right_values().copied());
         }
         let mut keys: Vec<(NodeIndex, OffchainPublicKey)> =
             wanted.into_iter().map(|index| (index, inner.graph[index])).collect();
@@ -190,8 +204,8 @@ mod tests {
     }
 
     #[test]
-    fn archive_should_include_a_remote_edge_when_a_loopback_was_credited_to_it_after_the_watermark() -> anyhow::Result<()>
-    {
+    fn archive_should_include_a_remote_edge_when_a_loopback_was_credited_to_it_after_the_watermark()
+    -> anyhow::Result<()> {
         let (me, relay, exit) = (key(1)?, key(2)?, key(3)?);
         let graph = ChannelGraph::new(me);
         graph.add_node(relay);
@@ -204,12 +218,7 @@ mod tests {
             + Duration::from_nanos(1);
         for _ in 0..100_000 {
             graph.upsert_edge(&relay, &exit, Observations::credit_loopback);
-            if graph
-                .edge(&relay, &exit)
-                .context("the edge exists")?
-                .last_update()
-                >= since
-            {
+            if graph.edge(&relay, &exit).context("the edge exists")?.last_update() >= since {
                 break;
             }
         }
@@ -217,7 +226,11 @@ mod tests {
         let archive = graph.archive(Selection::Delta { since });
 
         assert_eq!(archive.kind, ArchiveKind::Delta);
-        assert_eq!(archive.edges.len(), 1, "a credited loopback changes the edge, and only it");
+        assert_eq!(
+            archive.edges.len(),
+            1,
+            "a credited loopback changes the edge, and only it"
+        );
         Ok(())
     }
 }

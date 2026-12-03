@@ -146,7 +146,10 @@ pub(crate) struct GraphEdge {
     pub observation: Option<GraphObservation>,
 }
 
+/// The diagnostic row of one edge's observations, shared by the sampled reporter and the archive.
+/// A `None` value is unobserved.
 #[derive(Clone, Debug, Serialize)]
+#[non_exhaustive]
 pub struct GraphObservation {
     /// Decimal token base units. Null is unknown; "0" is an observed empty channel.
     pub balance: Option<String>,
