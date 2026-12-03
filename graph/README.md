@@ -94,7 +94,8 @@ The host owns everything outside the stream. It should:
 3. Write each dump to a temporary file in the target directory and rename it, create it with mode 0600 (it maps peer keys to this node's
    channels), and wrap the writer in a buffer or compressor.
 4. Bound retention by file count and total bytes, and log a write failure without propagating it to the node.
-5. Dump a delta at the sampled reporter's cadence and a full dump every 30 minutes.
+5. Dump a delta at the sampled reporter's cadence and a full dump every 30 minutes. A host that wants one plain file at one interval can use
+   the runner below instead.
 
 ### Periodic dump from the environment
 
@@ -106,25 +107,28 @@ let dumps = graph.clone();
 tokio::spawn(async move { dumps.run_archive_dumps().await });
 ```
 
-| Variable                           | Meaning                                                                                                                                                              | Default             |
-| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |
-| `HOPR_IMPLS_GRAPH_DUMP_STATE_PATH` | The file the dump is written to. Unset or empty: nothing is written, and `run_archive_dumps` returns at once.                                                        | unset (no dump)     |
-| `HOPR_IMPLS_GRAPH_DUMP_FREQUENCY`  | The time between two dumps: a humantime duration (`600s`, `10m`, `1h 30m`) or a whole number of seconds (`600`), from 5 seconds to 24 hours. Unset or empty: `600s`. | `600s` (10 minutes) |
+| Variable                           | Meaning                                                                                                                                                                                                   | Default             |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |
+| `HOPR_IMPLS_GRAPH_DUMP_STATE_PATH` | The file the dump is written to. Unset, empty or blank: nothing is written, and `run_archive_dumps` returns at once.                                                                                      | unset (no dump)     |
+| `HOPR_IMPLS_GRAPH_DUMP_FREQUENCY`  | The time between two dumps: a humantime duration (`600s`, `10m`, `1h 30m`) or a whole number of seconds (`600`), from 5 seconds to 24 hours. Unset, empty or blank: `600s`. Only read when a path is set. | `600s` (10 minutes) |
 
 The names, the default and the bounds are also exported from `hopr_network_graph::archive` as `PATH_VAR`, `FREQUENCY_VAR`,
 `DEFAULT_FREQUENCY`, `MIN_FREQUENCY` and `MAX_FREQUENCY`, and `DumpConfig::from_env` reads them.
 
-- The first dump is written at the start, and the next ones follow at every interval.
+- The first dump is written at the start, and the next ones follow at every interval. The interval runs between two ticks, so a dump that
+  takes longer than the interval is followed by the next one at once.
 - Every dump is a full archive and replaces the previous file. The archive goes to `<path>.tmp`, is synced, and is renamed over the path, so
   a reader sees the previous dump or the new one, never half of either. On Unix the file is readable by its owner only, because it maps peer
-  keys to this node's channels. The directory must exist; it is not created. Only one runner may write a given path, because the temporary
-  name is fixed.
+  keys to this node's channels. The directory must exist; it is not created. A file at `<path>.tmp` is replaced at every dump. A relative
+  path is resolved against the working directory at every dump. Writers in one process take turns; separate processes must not share a path,
+  because the temporary name is fixed.
 - The file is plain NDJSON, not compressed: about 440 bytes per edge, which is 2.9 MB for 6,749 edges and 175 MB for 400,000 edges, written
   again at every interval. Compress or ship the finished file with a process of your own.
 - A dump that fails is logged at `warn` with its path and error, and the next one is tried at the next interval. A dump that succeeds is
   logged at `info` as `event=graph_state_dump` with `path`, `nodes`, `edges`, `bytes` and `elapsed_ms`.
-- A frequency that is not UTF-8, not a duration, or outside the bounds makes `run_archive_dumps` return a `DumpConfigError` before anything
-  is written. An unset or empty variable is never an error.
+- When a path is set, a frequency that is not UTF-8, not a duration, or outside the bounds makes `run_archive_dumps` return a
+  `DumpConfigError` before anything is written, and logs it at `error`. Without a path the frequency is not checked. An unset, empty or
+  blank variable is never an error.
 - The capture holds the graph's read lock once per dump for the copy (about 190 ms at 400,000 edges, see the benchmark), and the file write
   runs in `spawn_blocking`.
 

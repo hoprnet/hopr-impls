@@ -11,15 +11,16 @@ use std::{
 use futures::{Stream, StreamExt};
 use hopr_utils::runtime::prelude::spawn_blocking;
 use humantime_serde::re::humantime;
+use parking_lot::Mutex;
 
 use super::{GraphArchive, Selection};
 use crate::ChannelGraph;
 
-/// Environment variable naming the file a periodic archive is written to. Unset or empty means no dump.
+/// Environment variable naming the file a periodic archive is written to. Unset, empty or blank means no dump.
 pub const PATH_VAR: &str = "HOPR_IMPLS_GRAPH_DUMP_STATE_PATH";
 
 /// Environment variable with the time between two dumps, as a humantime duration (`10m`, `600s`) or a number of
-/// seconds. Unset or empty means [`DEFAULT_FREQUENCY`].
+/// seconds. Unset, empty or blank means [`DEFAULT_FREQUENCY`]. It is only read when a path is set.
 pub const FREQUENCY_VAR: &str = "HOPR_IMPLS_GRAPH_DUMP_FREQUENCY";
 
 /// The time between two dumps when [`FREQUENCY_VAR`] is not set.
@@ -62,20 +63,26 @@ impl DumpConfig {
     ///
     /// # Errors
     ///
-    /// Fails when the frequency is set to a value that is not UTF-8, not a duration, or outside
-    /// [`MIN_FREQUENCY`] to [`MAX_FREQUENCY`]. An unset or empty variable is never an error.
+    /// Fails when a path is set and the frequency is set to a value that is not UTF-8, not a duration, or
+    /// outside [`MIN_FREQUENCY`] to [`MAX_FREQUENCY`]. Without a path nothing is dumped, so the frequency is not
+    /// checked. An unset, empty or blank variable is never an error.
     pub fn from_env() -> Result<Self, DumpConfigError> {
         Self::from_vars(std::env::var_os(PATH_VAR), std::env::var_os(FREQUENCY_VAR))
     }
 
     pub(crate) fn from_vars(path: Option<OsString>, frequency: Option<OsString>) -> Result<Self, DumpConfigError> {
-        let path = path.filter(|path| !path.is_empty()).map(PathBuf::from);
-        let interval = match frequency.filter(|value| !value.is_empty()) {
-            None => DEFAULT_FREQUENCY,
-            Some(value) => parse_frequency(&value)?,
+        let path = path.filter(|path| !is_blank(path)).map(PathBuf::from);
+        let interval = match (&path, frequency.filter(|value| !is_blank(value))) {
+            (Some(_), Some(value)) => parse_frequency(&value)?,
+            (Some(_), None) | (None, _) => DEFAULT_FREQUENCY,
         };
         Ok(Self { path, interval })
     }
+}
+
+/// An empty value, or one of whitespace only, as an environment file with a stray space or `\r` produces.
+fn is_blank(value: &OsString) -> bool {
+    value.is_empty() || value.to_str().is_some_and(|text| text.trim().is_empty())
 }
 
 /// A whole number of seconds, or a humantime duration, within [`MIN_FREQUENCY`] to [`MAX_FREQUENCY`].
@@ -107,6 +114,9 @@ fn parse_frequency(value: &OsString) -> Result<Duration, DumpConfigError> {
     }
 }
 
+/// Held while a dump is written, so two runners in one process cannot swap each other's temporary file.
+static WRITERS: Mutex<()> = Mutex::new(());
+
 /// What one dump wrote.
 pub(crate) struct DumpStats {
     nodes: usize,
@@ -117,10 +127,13 @@ pub(crate) struct DumpStats {
 /// Writes one full archive to `path`, replacing the file in one step.
 ///
 /// The archive goes to `<path>.tmp` first, is synced, and is renamed over `path`, so a reader sees the previous
-/// dump or the new one and never half of either. The file is readable by its owner only, because it maps peer
-/// keys to this node's channels. A failed write removes the temporary file.
+/// dump or the new one and never half of either. A file that already is at `<path>.tmp` is replaced. On Unix the
+/// file is readable by its owner only, because it maps peer keys to this node's channels. A failed write removes
+/// the temporary file. Writers in one process take turns, because they share the temporary name; separate
+/// processes must not write one path. A relative `path` is resolved against the working directory at each call.
 pub(crate) fn write_dump(graph: &ChannelGraph, path: &Path) -> std::io::Result<DumpStats> {
     let archive = graph.archive(Selection::Full);
+    let _one_writer_at_a_time = WRITERS.lock();
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(".tmp");
     let temporary = PathBuf::from(temporary);
@@ -157,16 +170,22 @@ fn write_file(archive: &GraphArchive, path: &Path) -> std::io::Result<u64> {
 impl ChannelGraph {
     /// Writes the archive to the file named by `HOPR_IMPLS_GRAPH_DUMP_STATE_PATH`, until cancelled.
     ///
-    /// Without that variable, or with an empty one, it returns at once and writes nothing. Otherwise it writes a
-    /// full dump at the start and another every `HOPR_IMPLS_GRAPH_DUMP_FREQUENCY`, 600 seconds when that is
-    /// unset. Each dump replaces the previous file. A failed dump is logged and the next one is attempted.
-    /// The capture and the file write run in `spawn_blocking`, so a host runs this on its async runtime.
+    /// Without that variable, or with an empty or blank one, it returns at once and writes nothing. Otherwise it
+    /// writes a full dump at the start and another every `HOPR_IMPLS_GRAPH_DUMP_FREQUENCY`, 600 seconds when
+    /// that is unset. Each dump replaces the previous file. A failed dump is logged and the next one is
+    /// attempted. The interval runs between two ticks, so a dump that takes longer than the interval is followed
+    /// by the next one at once. The capture and the file write run in `spawn_blocking`, so a host runs this on
+    /// its async runtime.
     ///
     /// # Errors
     ///
-    /// Returns [`DumpConfigError`] before it writes anything when the frequency is not usable.
+    /// Returns [`DumpConfigError`] before it writes anything when a path is set and the frequency is not usable.
+    /// The error is logged as well, so a host that spawns this and drops the result still shows it.
     pub async fn run_archive_dumps(&self) -> Result<(), DumpConfigError> {
-        self.run_dumps_with(DumpConfig::from_env()?).await;
+        let config = DumpConfig::from_env().inspect_err(|error| {
+            tracing::error!(%error, "the graph state dump is not configured, so no dump will be written");
+        })?;
+        self.run_dumps_with(config).await;
         Ok(())
     }
 
@@ -427,7 +446,9 @@ mod tests {
                 runtime.block_on(async {
                     let graph = graph_with(2).expect("a graph");
                     let running = Box::pin(graph.run_archive_dumps());
-                    let waiting = Box::pin(futures_time::task::sleep(futures_time::time::Duration::from_millis(1_500)));
+                    let waiting = Box::pin(futures_time::task::sleep(futures_time::time::Duration::from_millis(
+                        1_500,
+                    )));
                     match futures::future::select(running, waiting).await {
                         Either::Left((result, _)) => panic!("the dump loop ended on its own: {result:?}"),
                         Either::Right(_) => {}
@@ -747,7 +768,10 @@ mod tests {
             Either::Left(_) => anyhow::bail!("the dump loop ended on its own"),
         };
 
-        assert!(written, "the first dump belongs to the start, not to the first interval");
+        assert!(
+            written,
+            "the first dump belongs to the start, not to the first interval"
+        );
         Ok(())
     }
 
