@@ -13,7 +13,7 @@ use hopr_api::graph::{
 };
 use hopr_network_graph::{
     Observations,
-    archive::{ArchiveKind, GraphArchive, Selection},
+    archive::{ArchiveEdge, ArchiveKind, GraphArchive, Selection},
 };
 
 const PEERS: usize = 40;
@@ -247,12 +247,11 @@ fn archive_should_not_deadlock_or_dangle_when_writers_and_the_sampler_run_concur
                     Selection::Delta { since: Duration::ZERO }
                 };
                 let archive = net.graph.archive(selection);
+                let keys: BTreeSet<&String> = archive.nodes.iter().map(|node| &node.key).collect();
+                anyhow::ensure!(keys.len() == archive.nodes.len(), "a node key appears twice in one archive");
                 anyhow::ensure!(
-                    archive
-                        .edges
-                        .iter()
-                        .all(|edge| edge.src < archive.nodes.len() && edge.dst < archive.nodes.len()),
-                    "an edge row refers to a node that is not in the archive"
+                    archive.kind == ArchiveKind::Delta || archive.nodes.len() == archive.graph_node_count,
+                    "a full archive must list exactly the nodes the graph has"
                 );
             }
             writer.join().map_err(|_| anyhow::anyhow!("writer panicked"))?;
@@ -265,4 +264,118 @@ fn archive_should_not_deadlock_or_dangle_when_writers_and_the_sampler_run_concur
     finished
         .recv_timeout(Duration::from_secs(30))
         .context("archive, sampler and writers did not finish in 30 s")?
+}
+
+/// The row of one edge, found by the names of its ends.
+fn row<'a>(net: &Net, archive: &'a GraphArchive, from: &str, to: &str) -> Option<&'a ArchiveEdge> {
+    let (from, to) = (net.key(from).to_string(), net.key(to).to_string());
+    archive
+        .edges
+        .iter()
+        .find(|edge| archive.nodes[edge.src].key == from && archive.nodes[edge.dst].key == to)
+}
+
+#[test]
+fn archive_should_list_each_live_node_once_when_a_peer_was_removed_and_added_again() -> anyhow::Result<()> {
+    let (net, _) = star()?;
+    net.graph.remove_node(&net.key("p3"));
+    net.graph.add_node(net.key("p3"));
+    net.graph.remove_node(&net.key("p4"));
+
+    let archive = net.graph.archive(Selection::Full);
+
+    let keys: BTreeSet<&String> = archive.nodes.iter().map(|node| &node.key).collect();
+    assert_eq!(keys.len(), archive.nodes.len(), "a key must appear once");
+    assert_eq!(archive.nodes.len(), archive.graph_node_count);
+    assert!(
+        archive.nodes.iter().all(|node| node.key != net.key("p4").to_string()),
+        "a removed peer is no node of the graph"
+    );
+    assert!(archive.nodes.iter().any(|node| node.key == net.key("p3").to_string()));
+    Ok(())
+}
+
+#[test]
+fn archive_should_keep_an_edge_whose_update_time_equals_the_watermark() -> anyhow::Result<()> {
+    let (net, names) = star()?;
+    let since = net
+        .graph
+        .edge(&net.key("p1"), &net.key("p2"))
+        .context("the edge exists")?
+        .last_update();
+
+    let archive = net.graph.archive(Selection::Delta { since });
+
+    let edges = edge_names(&net, &names, &archive);
+    assert!(
+        edges.contains(&("p1".to_string(), "p2".to_string())),
+        "an update stamped in the tick of the previous capture must not be lost"
+    );
+    Ok(())
+}
+
+#[test]
+fn archive_should_leave_a_health_only_change_to_the_full_archive_when_the_edge_is_remote() -> anyhow::Result<()> {
+    let (net, names) = star()?;
+    let since = latest_update(&net) + Duration::from_nanos(1);
+    net.graph.record_node_health(&net.key("p2"), 0.4);
+
+    let delta = net.graph.archive(Selection::Delta { since });
+    let full = net.graph.archive(Selection::Full);
+
+    assert!(
+        !edge_names(&net, &names, &delta).contains(&("p1".to_string(), "p2".to_string())),
+        "a health change moves no update time, so a delta does not carry it"
+    );
+    let edge = row(&net, &full, "p1", "p2").context("the full archive holds the edge")?;
+    assert_eq!(edge.observation.health, Some(0.4));
+    Ok(())
+}
+
+#[test]
+fn archive_should_write_null_for_every_component_when_an_edge_was_never_measured() -> anyhow::Result<()> {
+    let (net, _) = star()?;
+    net.graph.upsert_edge(&net.key("p5"), &net.key("p6"), |_| {});
+
+    let archive = net.graph.archive(Selection::Full);
+
+    let edge = row(&net, &archive, "p5", "p6").context("the unmeasured edge is still an edge")?;
+    let json = serde_json::to_value(edge)?;
+    for field in [
+        "balance",
+        "is_connected",
+        "ack_rate",
+        "immediate_probe_rate",
+        "intermediate_probe_rate",
+        "immediate_latency_ms",
+        "intermediate_latency_ms",
+        "score",
+        "health",
+        "immediate_probe_samples",
+        "intermediate_probe_samples",
+        "disconnects",
+        "is_starved",
+        "loopback_rate",
+        "traffic_rate",
+        "surb_delivery_rate",
+        "surb_trend",
+    ] {
+        assert!(json[field].is_null(), "{field} must be null for an edge nobody measured");
+    }
+    assert_eq!(json["updated_at_ms"], 0, "no update has been recorded");
+    Ok(())
+}
+
+#[test]
+fn archive_should_write_a_measured_zero_as_zero_when_an_intermediate_probe_took_no_time() -> anyhow::Result<()> {
+    let (net, _) = star()?;
+    net.graph.upsert_edge(&net.key("p5"), &net.key("p6"), |obs| {
+        obs.record(EdgeWeightType::Intermediate(Ok(Duration::ZERO)))
+    });
+
+    let archive = net.graph.archive(Selection::Full);
+
+    let edge = row(&net, &archive, "p5", "p6").context("the edge was just created")?;
+    assert_eq!(edge.observation.intermediate_latency_ms, Some(0));
+    Ok(())
 }

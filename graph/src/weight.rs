@@ -214,7 +214,7 @@ impl Observations {
             immediate_probe_samples: immediate.map(|(samples, _)| samples),
             intermediate_probe_samples: intermediate.map(|(samples, _)| samples),
             disconnects: immediate.map(|(_, disconnects)| disconnects),
-            is_starved: self.is_starved(),
+            is_starved: Some(self.is_starved()),
             loopback_rate: intermediate.and_then(|(_, stream)| stream.loopback_rate()),
             traffic_rate: intermediate.and_then(|(_, stream)| stream.traffic_rate()),
             surb_delivery_rate: intermediate.and_then(|(_, stream)| stream.surb_delivery_rate()),
@@ -2547,7 +2547,10 @@ mod archive_extras_tests {
         let extras = Observations::default().archive_extras();
 
         assert_eq!(extras, ArchiveExtras::default());
-        assert!(!extras.is_starved);
+        assert_eq!(
+            extras.is_starved, None,
+            "no intermediate stream is not a verdict of any kind"
+        );
     }
 
     #[test]
@@ -2578,7 +2581,30 @@ mod archive_extras_tests {
         assert_eq!(extras.traffic_rate, intermediate.traffic_rate());
         assert_eq!(extras.surb_delivery_rate, intermediate.surb_delivery_rate());
         assert_eq!(extras.surb_trend, intermediate.surb_trend());
-        assert_eq!(extras.is_starved, obs.is_starved());
+        assert_eq!(extras.is_starved, Some(obs.is_starved()));
+    }
+
+    #[test]
+    fn archive_extras_should_report_the_loopback_and_traffic_rates_when_they_were_recorded() {
+        let mut obs = Observations::default();
+        for _ in 0..40 {
+            obs.credit_loopback();
+        }
+        obs.record(EdgeWeightType::SurbRoundTrips {
+            expected: 8,
+            observed: 8,
+        });
+
+        let extras = obs.archive_extras();
+
+        let intermediate = obs.intermediate_qos().expect("loopbacks create the intermediate stream");
+        assert!(
+            extras.loopback_rate.is_some(),
+            "forty returned loopbacks must give a loopback rate"
+        );
+        assert_eq!(extras.loopback_rate, intermediate.loopback_rate());
+        assert_eq!(extras.traffic_rate, intermediate.traffic_rate());
+        assert_eq!(extras.is_starved, Some(false));
     }
 
     #[test]

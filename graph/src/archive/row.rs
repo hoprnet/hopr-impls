@@ -18,8 +18,8 @@ pub struct ArchiveExtras {
     pub intermediate_probe_samples: Option<u64>,
     /// How often the edge was recorded as disconnected.
     pub disconnects: Option<u64>,
-    /// Whether the graph has judged the relay at the end of the edge dead.
-    pub is_starved: bool,
+    /// Whether the graph has judged the relay at the end of the edge dead. `None` without an intermediate stream.
+    pub is_starved: Option<bool>,
     pub loopback_rate: Option<f64>,
     pub traffic_rate: Option<f64>,
     pub surb_delivery_rate: Option<f64>,

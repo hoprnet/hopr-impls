@@ -7,12 +7,13 @@ use std::io::Write;
 
 use anyhow::Context;
 use common::Net;
-use hopr_api::types::crypto::prelude::{Keypair, OffchainKeypair};
+use hopr_api::{
+    graph::NetworkGraphConnectivity,
+    types::crypto::prelude::{Keypair, OffchainKeypair},
+};
 use hopr_network_graph::{
     ChannelGraph,
-    archive::{
-        ArchiveEdge, ArchiveExtras, ArchiveKind, ArchiveNode, GraphArchive, GraphObservation, SCHEMA_VERSION, Selection,
-    },
+    archive::{GraphArchive, SCHEMA_VERSION, Selection},
 };
 use serde_json::Value;
 
@@ -81,6 +82,36 @@ fn encoder_should_rebuild_the_adjacency_when_the_stream_is_decoded() -> anyhow::
     for (line, edge) in edges.iter().zip(&archive.edges) {
         assert_eq!(untagged(line), serde_json::to_value(edge)?);
     }
+    Ok(())
+}
+
+#[test]
+fn encoder_should_rebuild_the_graphs_adjacency_when_node_indices_are_resolved_to_keys() -> anyhow::Result<()> {
+    let net = ring()?;
+
+    let decoded = lines(&encode(&net.graph.archive(Selection::Full))?)?;
+
+    let keys: std::collections::HashMap<u64, String> = record(&decoded, "node")
+        .iter()
+        .filter_map(|node| Some((node["n"].as_u64()?, node["key"].as_str()?.to_string())))
+        .collect();
+    let rebuilt: std::collections::BTreeSet<(String, String)> = record(&decoded, "edge")
+        .iter()
+        .filter_map(|edge| {
+            Some((
+                keys.get(&edge["src"].as_u64()?)?.clone(),
+                keys.get(&edge["dst"].as_u64()?)?.clone(),
+            ))
+        })
+        .collect();
+    let actual: std::collections::BTreeSet<(String, String)> = net
+        .graph
+        .connected_edges()
+        .iter()
+        .map(|(src, dst, _)| (src.to_string(), dst.to_string()))
+        .collect();
+    assert_eq!(actual.len(), RING + 2);
+    assert_eq!(rebuilt, actual, "the stream alone must rebuild the graph's edges");
     Ok(())
 }
 
@@ -181,56 +212,11 @@ fn encoder_should_not_repeat_a_key_when_it_writes_an_edge() -> anyhow::Result<()
 
 #[test]
 fn encoder_should_write_null_when_a_value_is_not_finite() -> anyhow::Result<()> {
-    let me = *OffchainKeypair::from_secret(&[1; 32])?.public();
-    let other = *OffchainKeypair::from_secret(&[2; 32])?.public();
-    let archive = GraphArchive {
-        kind: ArchiveKind::Full,
-        captured_at: std::time::Duration::from_secs(1_800_000_000),
-        since: None,
-        me,
-        local_node_present: true,
-        ticket_face_value: None,
-        edge_penalty: 0.5,
-        min_ack_rate: 0.1,
-        graph_node_count: 2,
-        graph_edge_count: 1,
-        nodes: vec![
-            ArchiveNode {
-                n: 0,
-                key: me.to_string(),
-            },
-            ArchiveNode {
-                n: 1,
-                key: other.to_string(),
-            },
-        ],
-        edges: vec![ArchiveEdge {
-            src: 0,
-            dst: 1,
-            observation: GraphObservation {
-                balance: None,
-                is_connected: None,
-                ack_rate: Some(f64::NAN),
-                immediate_probe_rate: None,
-                intermediate_probe_rate: None,
-                immediate_latency_ms: None,
-                intermediate_latency_ms: None,
-                score: Some(f64::NAN),
-                health: None,
-                updated_at_ms: 0,
-            },
-            extras: ArchiveExtras {
-                immediate_probe_samples: None,
-                intermediate_probe_samples: None,
-                disconnects: None,
-                is_starved: false,
-                loopback_rate: None,
-                traffic_rate: Some(f64::INFINITY),
-                surb_delivery_rate: None,
-                surb_trend: None,
-            },
-        }],
-    };
+    let mut archive = ring()?.graph.archive(Selection::Full);
+    let edge = archive.edges.first_mut().context("the ring has edges")?;
+    edge.observation.ack_rate = Some(f64::NAN);
+    edge.observation.score = Some(f64::NAN);
+    edge.extras.traffic_rate = Some(f64::INFINITY);
 
     let decoded = lines(&encode(&archive)?)?;
 

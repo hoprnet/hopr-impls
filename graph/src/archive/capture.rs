@@ -144,7 +144,6 @@ mod tests {
     };
 
     use super::*;
-    use crate::petgraph::diagnostics::observe;
 
     fn key(i: u8) -> anyhow::Result<OffchainPublicKey> {
         Ok(*OffchainKeypair::from_secret(&[i; 32])?.public())
@@ -164,6 +163,7 @@ mod tests {
         let obs = graph.edge(&me, &peer).context("the edge was just created")?;
 
         let archive = graph.archive(Selection::Full);
+        let sampled = serde_json::to_value(graph.state(None)?)?;
 
         let row = archive
             .edges
@@ -172,11 +172,52 @@ mod tests {
                 archive.nodes[edge.src].key == me.to_string() && archive.nodes[edge.dst].key == peer.to_string()
             })
             .context("the archive must hold the edge")?;
+        let sampled_edge = sampled["local_edges"]
+            .as_array()
+            .and_then(|edges| {
+                edges
+                    .iter()
+                    .find(|edge| edge["source"] == me.to_string() && edge["destination"] == peer.to_string())
+            })
+            .context("the sampled reporter must hold the edge")?;
         assert_eq!(
             serde_json::to_value(&row.observation)?,
-            serde_json::to_value(observe(&obs))?
+            sampled_edge["observation"],
+            "the archive and the sampled reporter must project one edge the same way"
         );
         assert_eq!(row.extras, obs.archive_extras());
+        Ok(())
+    }
+
+    #[test]
+    fn archive_should_include_a_remote_edge_when_a_loopback_was_credited_to_it_after_the_watermark() -> anyhow::Result<()>
+    {
+        let (me, relay, exit) = (key(1)?, key(2)?, key(3)?);
+        let graph = ChannelGraph::new(me);
+        graph.add_node(relay);
+        graph.add_node(exit);
+        graph.upsert_edge(&relay, &exit, |obs| obs.record(EdgeWeightType::Connected(true)));
+        let since = graph
+            .edge(&relay, &exit)
+            .context("the edge was just created")?
+            .last_update()
+            + Duration::from_nanos(1);
+        for _ in 0..100_000 {
+            graph.upsert_edge(&relay, &exit, Observations::credit_loopback);
+            if graph
+                .edge(&relay, &exit)
+                .context("the edge exists")?
+                .last_update()
+                >= since
+            {
+                break;
+            }
+        }
+
+        let archive = graph.archive(Selection::Delta { since });
+
+        assert_eq!(archive.kind, ArchiveKind::Delta);
+        assert_eq!(archive.edges.len(), 1, "a credited loopback changes the edge, and only it");
         Ok(())
     }
 }
