@@ -45,6 +45,22 @@ fn latest_update(net: &Net) -> Duration {
         .unwrap_or_default()
 }
 
+/// A watermark one tick after every update so far, returned once the clock has reached it.
+///
+/// Waiting keeps the watermark from being in the future when an archive is taken straight away, which would
+/// turn the delta under test into a full archive. Nothing is recorded to pass the time, because that would
+/// change the selection.
+fn since_after_all_updates(net: &Net) -> anyhow::Result<Duration> {
+    let since = latest_update(net) + Duration::from_nanos(1);
+    for _ in 0..1_000_000 {
+        if std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)? >= since {
+            return Ok(since);
+        }
+        std::thread::yield_now();
+    }
+    anyhow::bail!("the clock did not reach the watermark")
+}
+
 /// Records on an edge until its update time reaches `since`, so a clock tick coarser than one
 /// observation cannot leave it behind the watermark.
 fn touch(net: &Net, from: &str, to: &str, since: Duration, record: impl Fn(&mut Observations)) -> anyhow::Result<()> {
@@ -76,7 +92,7 @@ fn edge_names(net: &Net, names: &[String], archive: &GraphArchive) -> BTreeSet<(
 #[test]
 fn archive_should_return_every_local_edge_when_a_delta_follows_all_updates() -> anyhow::Result<()> {
     let (net, names) = star()?;
-    let since = latest_update(&net) + Duration::from_nanos(1);
+    let since = since_after_all_updates(&net)?;
 
     let archive = net.graph.archive(Selection::Delta { since });
 
@@ -90,7 +106,7 @@ fn archive_should_return_every_local_edge_when_a_delta_follows_all_updates() -> 
 #[test]
 fn archive_should_include_a_remote_edge_when_it_changed_after_the_watermark() -> anyhow::Result<()> {
     let (net, names) = star()?;
-    let since = latest_update(&net) + Duration::from_nanos(1);
+    let since = since_after_all_updates(&net)?;
     touch(&net, "p5", "p6", since, |obs| {
         obs.record(EdgeWeightType::Connected(true))
     })?;
@@ -135,7 +151,7 @@ fn archive_should_count_every_measurement_kind_as_a_change_when_it_is_recorded_o
 
     for (kind, record) in kinds {
         let (net, names) = star()?;
-        let since = latest_update(&net) + Duration::from_nanos(1);
+        let since = since_after_all_updates(&net)?;
         touch(&net, "p7", "p8", since, record)?;
 
         let edges = edge_names(&net, &names, &net.graph.archive(Selection::Delta { since }));
@@ -202,7 +218,7 @@ fn archive_should_leave_every_update_time_untouched_when_it_only_reads() -> anyh
 #[test]
 fn archive_should_report_the_local_node_absent_when_it_was_removed() -> anyhow::Result<()> {
     let (net, names) = star()?;
-    let since = latest_update(&net) + Duration::from_nanos(1);
+    let since = since_after_all_updates(&net)?;
     net.graph.remove_node(&net.key("me"));
     touch(&net, "p0", "p1", since, |obs| {
         obs.record(EdgeWeightType::Connected(true))
@@ -320,7 +336,7 @@ fn archive_should_keep_an_edge_whose_update_time_equals_the_watermark() -> anyho
 #[test]
 fn archive_should_leave_a_health_only_change_to_the_full_archive_when_the_edge_is_remote() -> anyhow::Result<()> {
     let (net, names) = star()?;
-    let since = latest_update(&net) + Duration::from_nanos(1);
+    let since = since_after_all_updates(&net)?;
     net.graph.record_node_health(&net.key("p2"), 0.4);
 
     let delta = net.graph.archive(Selection::Delta { since });

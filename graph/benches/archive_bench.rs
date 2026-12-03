@@ -58,7 +58,11 @@ fn micros(samples: &mut [Duration], percentile: usize) -> f64 {
     samples.get(rank).map_or(0.0, |d| d.as_secs_f64() * 1e6)
 }
 
+/// Percentiles of `samples`, or `null` when nothing was measured, which is not a latency of zero.
 fn summary(mut samples: Vec<Duration>) -> serde_json::Value {
+    if samples.is_empty() {
+        return serde_json::Value::Null;
+    }
     serde_json::json!({
         "runs": samples.len(),
         "p50_us": micros(&mut samples, 50),
@@ -68,8 +72,12 @@ fn summary(mut samples: Vec<Duration>) -> serde_json::Value {
 }
 
 /// How long a writer's `upsert_edge` took while `foreground` ran on this thread.
+///
+/// `foreground` starts once the writer has made its first call, so a writer that the scheduler is slow to
+/// start cannot miss the whole run.
 fn writer_waits(graph: &ChannelGraph, keys: &[OffchainPublicKey], foreground: impl FnOnce()) -> Vec<Duration> {
     let stop = AtomicBool::new(false);
+    let ready = AtomicBool::new(false);
     thread::scope(|scope| {
         let writer = scope.spawn(|| {
             let mut waits = Vec::new();
@@ -77,9 +85,13 @@ fn writer_waits(graph: &ChannelGraph, keys: &[OffchainPublicKey], foreground: im
                 let started = Instant::now();
                 graph.upsert_edge(&keys[1], &keys[2], |obs| obs.record(EdgeWeightType::Connected(true)));
                 waits.push(started.elapsed());
+                ready.store(true, Ordering::Release);
             }
             waits
         });
+        while !ready.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
         foreground();
         stop.store(true, Ordering::Release);
         writer.join().expect("the writer thread does not panic")
@@ -97,6 +109,8 @@ fn timed(runs: usize, mut work: impl FnMut()) -> Vec<Duration> {
 }
 
 /// Sizes to measure, from `ARCHIVE_BENCH_SIZES` as `NODESxDENSITY,...`, else two sizes around a real pilot graph.
+/// A size needs at least three nodes, because the writer thread updates an edge between the second and the third,
+/// and at least one edge per node; any other entry is left out.
 fn sizes() -> Vec<(usize, usize)> {
     std::env::var("ARCHIVE_BENCH_SIZES").map_or_else(
         |_| vec![(100, 70), (101, 100)],
@@ -106,6 +120,7 @@ fn sizes() -> Vec<(usize, usize)> {
                     let (nodes, density) = size.split_once('x')?;
                     Some((nodes.trim().parse().ok()?, density.trim().parse().ok()?))
                 })
+                .filter(|&(nodes, density)| nodes >= 3 && density >= 1)
                 .collect()
         },
     )
