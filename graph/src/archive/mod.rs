@@ -26,9 +26,11 @@
 //! ```
 
 mod capture;
+mod dump;
 mod encode;
 mod row;
 
 pub use capture::{ArchiveKind, GraphArchive, Selection};
+pub use dump::{DEFAULT_FREQUENCY, DumpConfig, DumpConfigError, FREQUENCY_VAR, MAX_FREQUENCY, MIN_FREQUENCY, PATH_VAR};
 pub use encode::SCHEMA_VERSION;
 pub use row::{ArchiveEdge, ArchiveExtras, ArchiveNode, GraphObservation};
