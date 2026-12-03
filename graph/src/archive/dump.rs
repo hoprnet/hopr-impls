@@ -1,11 +1,18 @@
+//! Periodic archive files, driven by the environment.
+
 use std::{
     ffi::OsString,
+    fs::{self, OpenOptions},
+    io::BufWriter,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use futures::Stream;
+use futures::{Stream, StreamExt};
+use hopr_utils::runtime::prelude::spawn_blocking;
+use humantime_serde::re::humantime;
 
+use super::{GraphArchive, Selection};
 use crate::ChannelGraph;
 
 /// Environment variable naming the file a periodic archive is written to. Unset or empty means no dump.
@@ -52,38 +59,148 @@ pub enum DumpConfigError {
 
 impl DumpConfig {
     /// Reads [`PATH_VAR`] and [`FREQUENCY_VAR`] from the process environment.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the frequency is set to a value that is not UTF-8, not a duration, or outside
+    /// [`MIN_FREQUENCY`] to [`MAX_FREQUENCY`]. An unset or empty variable is never an error.
     pub fn from_env() -> Result<Self, DumpConfigError> {
         Self::from_vars(std::env::var_os(PATH_VAR), std::env::var_os(FREQUENCY_VAR))
     }
 
     pub(crate) fn from_vars(path: Option<OsString>, frequency: Option<OsString>) -> Result<Self, DumpConfigError> {
-        let _ = (path, frequency);
-        Ok(Self {
-            path: None,
-            interval: DEFAULT_FREQUENCY,
+        let path = path.filter(|path| !path.is_empty()).map(PathBuf::from);
+        let interval = match frequency.filter(|value| !value.is_empty()) {
+            None => DEFAULT_FREQUENCY,
+            Some(value) => parse_frequency(&value)?,
+        };
+        Ok(Self { path, interval })
+    }
+}
+
+/// A whole number of seconds, or a humantime duration, within [`MIN_FREQUENCY`] to [`MAX_FREQUENCY`].
+fn parse_frequency(value: &OsString) -> Result<Duration, DumpConfigError> {
+    let text = value
+        .to_str()
+        .ok_or(DumpConfigError::NotUnicode { var: FREQUENCY_VAR })?
+        .trim();
+    let parsed = if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) {
+        text.parse::<u64>()
+            .map(Duration::from_secs)
+            .map_err(|error| error.to_string())
+    } else {
+        humantime::parse_duration(text).map_err(|error| error.to_string())
+    }
+    .map_err(|reason| DumpConfigError::Unparsable {
+        var: FREQUENCY_VAR,
+        reason,
+    })?;
+
+    if (MIN_FREQUENCY..=MAX_FREQUENCY).contains(&parsed) {
+        Ok(parsed)
+    } else {
+        Err(DumpConfigError::OutOfRange {
+            var: FREQUENCY_VAR,
+            min: MIN_FREQUENCY,
+            max: MAX_FREQUENCY,
         })
     }
 }
 
+/// What one dump wrote.
+pub(crate) struct DumpStats {
+    nodes: usize,
+    edges: usize,
+    bytes: u64,
+}
+
 /// Writes one full archive to `path`, replacing the file in one step.
-pub(crate) fn write_dump(graph: &ChannelGraph, path: &Path) -> std::io::Result<()> {
-    let _ = (graph, path);
-    Ok(())
+///
+/// The archive goes to `<path>.tmp` first, is synced, and is renamed over `path`, so a reader sees the previous
+/// dump or the new one and never half of either. The file is readable by its owner only, because it maps peer
+/// keys to this node's channels. A failed write removes the temporary file.
+pub(crate) fn write_dump(graph: &ChannelGraph, path: &Path) -> std::io::Result<DumpStats> {
+    let archive = graph.archive(Selection::Full);
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let temporary = PathBuf::from(temporary);
+
+    let written = write_file(&archive, &temporary).and_then(|bytes| fs::rename(&temporary, path).map(|()| bytes));
+    match written {
+        Ok(bytes) => Ok(DumpStats {
+            nodes: archive.nodes.len(),
+            edges: archive.edges.len(),
+            bytes,
+        }),
+        Err(error) => {
+            let _ = fs::remove_file(&temporary);
+            Err(error)
+        }
+    }
+}
+
+fn write_file(archive: &GraphArchive, path: &Path) -> std::io::Result<u64> {
+    // A file left by an earlier run keeps its permissions, so it is removed and the new one must be created.
+    let _ = fs::remove_file(path);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+
+    let mut writer = BufWriter::new(options.open(path)?);
+    archive.write_ndjson(&mut writer)?;
+    let file = writer.into_inner().map_err(std::io::IntoInnerError::into_error)?;
+    file.sync_all()?;
+    Ok(file.metadata()?.len())
 }
 
 impl ChannelGraph {
-    /// Writes the archive to the file named by the environment, at the interval it names, until cancelled.
+    /// Writes the archive to the file named by `HOPR_IMPLS_GRAPH_DUMP_STATE_PATH`, until cancelled.
+    ///
+    /// Without that variable, or with an empty one, it returns at once and writes nothing. Otherwise it writes a
+    /// full dump at the start and another every `HOPR_IMPLS_GRAPH_DUMP_FREQUENCY`, 600 seconds when that is
+    /// unset. Each dump replaces the previous file. A failed dump is logged and the next one is attempted.
+    /// The capture and the file write run in `spawn_blocking`, so a host runs this on its async runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DumpConfigError`] before it writes anything when the frequency is not usable.
     pub async fn run_archive_dumps(&self) -> Result<(), DumpConfigError> {
-        let _ = DumpConfig::from_env()?;
+        self.run_dumps_with(DumpConfig::from_env()?).await;
         Ok(())
     }
 
-    pub(crate) async fn run_dumps_on(&self, ticks: impl Stream<Item = ()> + Unpin, path: &Path) {
-        let _ = (ticks, path);
+    pub(crate) async fn run_dumps_with(&self, config: DumpConfig) {
+        let Some(path) = config.path else {
+            return;
+        };
+        let ticks = futures::stream::once(std::future::ready(()))
+            .chain(futures_time::stream::interval(futures_time::time::Duration::from(config.interval)).map(|_| ()));
+        self.run_dumps_on(Box::pin(ticks), &path).await;
     }
 
-    pub(crate) async fn run_dumps_with(&self, config: DumpConfig) {
-        let _ = config;
+    pub(crate) async fn run_dumps_on(&self, mut ticks: impl Stream<Item = ()> + Unpin, path: &Path) {
+        while ticks.next().await.is_some() {
+            let (graph, target) = (self.clone(), path.to_path_buf());
+            let started = Instant::now();
+            match spawn_blocking(move || write_dump(&graph, &target)).await {
+                Ok(Ok(stats)) => tracing::info!(
+                    event = "graph_state_dump",
+                    path = %path.display(),
+                    nodes = stats.nodes,
+                    edges = stats.edges,
+                    bytes = stats.bytes,
+                    elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "wrote the graph state dump"
+                ),
+                Ok(Err(error)) => {
+                    tracing::warn!(path = %path.display(), %error, "failed to write the graph state dump")
+                }
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), %error, "the graph state dump task did not finish")
+                }
+            }
+        }
     }
 }
 
@@ -267,7 +384,10 @@ mod tests {
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
-            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"), "{expected}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{expected}"
+            );
         }
         Ok(())
     }
@@ -374,7 +494,11 @@ mod tests {
         let names: Vec<_> = fs::read_dir(&scratch.0)?
             .map(|entry| entry.map(|entry| entry.file_name()))
             .collect::<Result<_, _>>()?;
-        assert_eq!(names, vec![OsString::from("graph.ndjson")], "the temporary file must not stay");
+        assert_eq!(
+            names,
+            vec![OsString::from("graph.ndjson")],
+            "the temporary file must not stay"
+        );
         Ok(())
     }
 
@@ -411,6 +535,44 @@ mod tests {
         let finished = futures::future::FutureExt::now_or_never(graph.run_dumps_with(config));
 
         assert!(finished.is_some(), "a disabled dump must not wait for an interval");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn run_should_write_again_at_every_interval_when_it_runs_on_a_timer() -> anyhow::Result<()> {
+        use futures::future::Either;
+
+        let scratch = Scratch::new("timer")?;
+        let path = scratch.file("graph.ndjson");
+        let graph = graph_with(1)?;
+        let config = DumpConfig {
+            path: Some(path.clone()),
+            interval: Duration::from_millis(20),
+        };
+        // Polls the file until three different dumps showed up, which only a repeating timer produces.
+        let watcher = async {
+            let mut seen: Vec<u64> = Vec::new();
+            for _ in 0..500 {
+                let stamp = lines(&path)
+                    .ok()
+                    .and_then(|decoded| decoded.first()?["collected_at_ms"].as_u64());
+                if let Some(stamp) = stamp.filter(|stamp| !seen.contains(stamp)) {
+                    seen.push(stamp);
+                }
+                if seen.len() >= 3 {
+                    break;
+                }
+                futures_time::task::sleep(futures_time::time::Duration::from_millis(10)).await;
+            }
+            seen
+        };
+
+        let seen = match futures::future::select(Box::pin(graph.run_dumps_with(config)), Box::pin(watcher)).await {
+            Either::Right((seen, _)) => seen,
+            Either::Left(_) => anyhow::bail!("the dump loop ended on its own"),
+        };
+
+        assert!(seen.len() >= 3, "expected three different dumps, saw {seen:?}");
         Ok(())
     }
 }

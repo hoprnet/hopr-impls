@@ -1,14 +1,17 @@
 //! A complete, file-oriented dump of the graph.
 //!
 //! The sampled reporter behind [`ChannelGraph::state`](crate::ChannelGraph::state) keeps a handful of local
-//! edges inside a fixed byte budget. This module is the other half: [`ChannelGraph::archive`] captures
-//! every edge incident to this node, plus every edge that changed since a watermark, or the whole graph,
-//! and [`GraphArchive::write_ndjson`] writes it as NDJSON to any [`Write`](std::io::Write).
+//! edges inside a fixed byte budget. This module is the other half:
+//! [`ChannelGraph::archive`](crate::ChannelGraph::archive) captures every edge incident to this node, plus every edge
+//! that changed since a watermark, or the whole graph, and [`GraphArchive::write_ndjson`] writes it as NDJSON to any
+//! [`Write`](std::io::Write).
 //!
-//! The graph does no file handling and holds no compressor: the host decides where the bytes go, wraps
-//! the writer in a compressor, and schedules the dumps. Capture takes the same locks as the sampled
-//! reporter, in the same order, so a host runs it the same way: off the async executor, for example in
-//! `spawn_blocking`.
+//! The graph holds no compressor, and [`GraphArchive::write_ndjson`] does no file handling: a host that wants
+//! control wraps the writer in a compressor and schedules the dumps itself. A host that wants a plain file on a
+//! timer calls [`ChannelGraph::run_archive_dumps`](crate::ChannelGraph::run_archive_dumps), which the
+//! environment variables [`PATH_VAR`] and [`FREQUENCY_VAR`] configure. Capture reads the ticket face value, then takes
+//! the graph's read lock, as the sampled reporter does, and never holds both, so a host runs it the same way: off the
+//! async executor, for example in `spawn_blocking`.
 //!
 //! ```rust
 //! use hopr_api::{OffchainKeypair, types::crypto::prelude::Keypair};

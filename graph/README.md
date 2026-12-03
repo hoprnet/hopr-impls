@@ -96,6 +96,38 @@ The host owns everything outside the stream. It should:
 4. Bound retention by file count and total bytes, and log a write failure without propagating it to the node.
 5. Dump a delta at the sampled reporter's cadence and a full dump every 30 minutes.
 
+### Periodic dump from the environment
+
+`ChannelGraph::run_archive_dumps` writes the archive to a file on a timer. Two environment variables drive it, and a host runs it next to
+`run_state_reporting`:
+
+```rust,ignore
+let dumps = graph.clone();
+tokio::spawn(async move { dumps.run_archive_dumps().await });
+```
+
+| Variable                           | Meaning                                                                                                                                                              | Default             |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |
+| `HOPR_IMPLS_GRAPH_DUMP_STATE_PATH` | The file the dump is written to. Unset or empty: nothing is written, and `run_archive_dumps` returns at once.                                                        | unset (no dump)     |
+| `HOPR_IMPLS_GRAPH_DUMP_FREQUENCY`  | The time between two dumps: a humantime duration (`600s`, `10m`, `1h 30m`) or a whole number of seconds (`600`), from 5 seconds to 24 hours. Unset or empty: `600s`. | `600s` (10 minutes) |
+
+The names, the default and the bounds are also exported from `hopr_network_graph::archive` as `PATH_VAR`, `FREQUENCY_VAR`,
+`DEFAULT_FREQUENCY`, `MIN_FREQUENCY` and `MAX_FREQUENCY`, and `DumpConfig::from_env` reads them.
+
+- The first dump is written at the start, and the next ones follow at every interval.
+- Every dump is a full archive and replaces the previous file. The archive goes to `<path>.tmp`, is synced, and is renamed over the path, so
+  a reader sees the previous dump or the new one, never half of either. On Unix the file is readable by its owner only, because it maps peer
+  keys to this node's channels. The directory must exist; it is not created. Only one runner may write a given path, because the temporary
+  name is fixed.
+- The file is plain NDJSON, not compressed: about 440 bytes per edge, which is 2.9 MB for 6,749 edges and 175 MB for 400,000 edges, written
+  again at every interval. Compress or ship the finished file with a process of your own.
+- A dump that fails is logged at `warn` with its path and error, and the next one is tried at the next interval. A dump that succeeds is
+  logged at `info` as `event=graph_state_dump` with `path`, `nodes`, `edges`, `bytes` and `elapsed_ms`.
+- A frequency that is not UTF-8, not a duration, or outside the bounds makes `run_archive_dumps` return a `DumpConfigError` before anything
+  is written. An unset or empty variable is never an error.
+- The capture holds the graph's read lock once per dump for the copy (about 190 ms at 400,000 edges, see the benchmark), and the file write
+  runs in `spawn_blocking`.
+
 `cargo bench -p hopr-network-graph --features serde --bench archive_bench` prints the size of `Observations`, capture time, bytes per edge,
 and how long a concurrent writer waits during a capture. Set `ARCHIVE_BENCH_SIZES=NODESxDENSITY,...` to measure other graph sizes and
 `ARCHIVE_BENCH_DUMP=<path>` to keep the NDJSON of the last size.
