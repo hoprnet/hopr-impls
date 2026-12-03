@@ -67,6 +67,35 @@ The private reporter applies a 5-second deadline and a 32 KiB record budget, emi
 and `analysis_required`. Graph observations are not atomic with any other component. `HOPR_STATE_DUMP_INTERVAL` defaults to 60 seconds,
 accepts 5 through 86400, and disables reads at zero.
 
+## Dumping the whole graph
+
+The sampled reporter keeps a few local edges inside a fixed budget. For a complete dump, `ChannelGraph::archive` captures every edge
+incident to this node, plus every edge updated at or after a watermark (`Selection::Delta { since }`), or all edges (`Selection::Full`), and
+`GraphArchive::write_ndjson` writes the result to any `Write`. The module needs the `serde` feature and adds no dependency. It leaves the
+sampled reporter and its record unchanged.
+
+Each row reuses the sampled projection (`GraphObservation`) and adds probe sample counts, disconnects, the starvation verdict, and the
+loopback, traffic and SURB delivery rates. Unobserved values are `null`, never `0`, and a value that is not finite is written as `null`.
+Edge rows name nodes by index into the node table, so a consumer rebuilds the network from the stream alone. A delta carries no tombstones:
+a removed edge shows up in the next full dump, and the header's `graph_node_count` and `graph_edge_count` let a consumer notice the drift. A
+delta whose `since` is later than the clock reads now, as after a clock step backward, is written as a full dump. The `updated_at` of an
+edge changes on probes, SURB round-trips, loopbacks, balance and connection events. A change of relayer health, or a starvation verdict that
+lapses with its window, changes no update time, so only local edges and the full dump carry it.
+
+The host owns everything outside the stream. It should:
+
+1. Run the capture off the async executor, for example in `spawn_blocking`, as the sampled reporter does. `archive` takes the same locks in
+   the same order, and its temporary memory grows with the number of selected edges.
+2. Pass `captured_at` of the previous dump as `since` of the next delta. A delta whose `since_ms` differs from the previous
+   `collected_at_ms` shows a lost file.
+3. Write each dump to a temporary file in the target directory and rename it, create it with mode 0600 (it maps peer keys to this node's
+   channels), and wrap the writer in a buffer or compressor.
+4. Bound retention by file count and total bytes, and log a write failure without propagating it to the node.
+5. Dump a delta at the sampled reporter's cadence and a full dump every 30 minutes.
+
+`cargo bench -p hopr-network-graph --features serde --bench archive_bench` prints the size of `Observations`, capture time, bytes per edge,
+and how long a concurrent writer waits during a capture.
+
 ## Loopback window
 
 The graph counts the outcome of a loopback over an edge for `LOOPBACK_WINDOW`, 60 seconds by default, which suits most callers.

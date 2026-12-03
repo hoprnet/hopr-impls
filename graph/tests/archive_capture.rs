@@ -91,7 +91,9 @@ fn archive_should_return_every_local_edge_when_a_delta_follows_all_updates() -> 
 fn archive_should_include_a_remote_edge_when_it_changed_after_the_watermark() -> anyhow::Result<()> {
     let (net, names) = star()?;
     let since = latest_update(&net) + Duration::from_nanos(1);
-    touch(&net, "p5", "p6", since, |obs| obs.record(EdgeWeightType::Connected(true)))?;
+    touch(&net, "p5", "p6", since, |obs| {
+        obs.record(EdgeWeightType::Connected(true))
+    })?;
 
     let archive = net.graph.archive(Selection::Delta { since });
 
@@ -103,7 +105,8 @@ fn archive_should_include_a_remote_edge_when_it_changed_after_the_watermark() ->
 }
 
 #[test]
-fn archive_should_count_every_measurement_kind_as_a_change_when_it_is_recorded_on_a_remote_edge() -> anyhow::Result<()> {
+fn archive_should_count_every_measurement_kind_as_a_change_when_it_is_recorded_on_a_remote_edge() -> anyhow::Result<()>
+{
     type Record = fn(&mut Observations);
     let kinds: [(&str, Record); 6] = [
         ("connection", |obs| obs.record(EdgeWeightType::Connected(true))),
@@ -176,12 +179,22 @@ fn archive_should_return_a_full_archive_when_the_watermark_is_in_the_future() ->
 #[test]
 fn archive_should_leave_every_update_time_untouched_when_it_only_reads() -> anyhow::Result<()> {
     let (net, _) = star()?;
-    let before: Vec<Duration> = net.graph.connected_edges().iter().map(|(_, _, o)| o.last_update()).collect();
+    let before: Vec<Duration> = net
+        .graph
+        .connected_edges()
+        .iter()
+        .map(|(_, _, o)| o.last_update())
+        .collect();
 
     let _ = net.graph.archive(Selection::Full);
     let _ = net.graph.archive(Selection::Delta { since: Duration::ZERO });
 
-    let after: Vec<Duration> = net.graph.connected_edges().iter().map(|(_, _, o)| o.last_update()).collect();
+    let after: Vec<Duration> = net
+        .graph
+        .connected_edges()
+        .iter()
+        .map(|(_, _, o)| o.last_update())
+        .collect();
     assert_eq!(before, after);
     Ok(())
 }
@@ -191,7 +204,9 @@ fn archive_should_report_the_local_node_absent_when_it_was_removed() -> anyhow::
     let (net, names) = star()?;
     let since = latest_update(&net) + Duration::from_nanos(1);
     net.graph.remove_node(&net.key("me"));
-    touch(&net, "p0", "p1", since, |obs| obs.record(EdgeWeightType::Connected(true)))?;
+    touch(&net, "p0", "p1", since, |obs| {
+        obs.record(EdgeWeightType::Connected(true))
+    })?;
 
     let archive = net.graph.archive(Selection::Delta { since });
 
@@ -241,9 +256,7 @@ fn archive_should_not_deadlock_or_dangle_when_writers_and_the_sampler_run_concur
                 );
             }
             writer.join().map_err(|_| anyhow::anyhow!("writer panicked"))?;
-            sampler
-                .join()
-                .map_err(|_| anyhow::anyhow!("sampler panicked"))??;
+            sampler.join().map_err(|_| anyhow::anyhow!("sampler panicked"))??;
             Ok(())
         });
         let _ = done.send(outcome);

@@ -1,0 +1,140 @@
+//! What a graph archive costs: capture time, bytes per edge, and how long a capture makes a writer wait.
+//!
+//! Run with `cargo bench -p hopr-network-graph --features serde --bench archive_bench`. Each size prints one
+//! JSON line. `writer_wait_*` is the time one `upsert_edge` call took on a thread that kept writing while the
+//! capture ran, against the same writer with no capture running.
+
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use hopr_api::{
+    OffchainKeypair, OffchainPublicKey,
+    graph::{
+        NetworkGraphWrite,
+        traits::{Balance, EdgeObservableWrite, EdgeWeightType},
+    },
+    types::crypto::prelude::Keypair,
+};
+use hopr_network_graph::{ChannelGraph, Observations, archive::Selection};
+
+const RUNS: usize = 30;
+
+/// Deterministically derives a key from an index.
+fn key_from_index(i: u32) -> OffchainPublicKey {
+    let mut secret = [0x5Au8; 32];
+    secret[..4].copy_from_slice(&i.to_le_bytes());
+    *OffchainKeypair::from_secret(&secret)
+        .expect("a deterministic secret is valid for Ed25519")
+        .public()
+}
+
+/// A ring-plus-chords graph of `nodes` nodes with `min(nodes - 1, density)` observed edges leaving each node.
+fn build_graph(nodes: usize, density: usize) -> (ChannelGraph, Vec<OffchainPublicKey>) {
+    let per_node = (nodes - 1).min(density);
+    let keys: Vec<OffchainPublicKey> = (0..nodes as u32).map(key_from_index).collect();
+    let graph = ChannelGraph::new(keys[0]);
+    for &key in &keys[1..] {
+        graph.add_node(key);
+    }
+    for (i, src) in keys.iter().enumerate() {
+        for step in 1..=per_node {
+            graph.upsert_edge(src, &keys[(i + step) % nodes], |obs| {
+                obs.record(EdgeWeightType::Connected(true));
+                obs.record(EdgeWeightType::Immediate(Ok(Duration::from_millis(50))));
+                obs.record(EdgeWeightType::Intermediate(Ok(Duration::from_millis(50))));
+                obs.record(EdgeWeightType::Balance(Some(Balance::from(1_000u64))));
+            });
+        }
+    }
+    (graph, keys)
+}
+
+fn micros(samples: &mut [Duration], percentile: usize) -> f64 {
+    samples.sort_unstable();
+    let rank = samples.len().saturating_sub(1) * percentile / 100;
+    samples.get(rank).map_or(0.0, |d| d.as_secs_f64() * 1e6)
+}
+
+fn summary(mut samples: Vec<Duration>) -> serde_json::Value {
+    serde_json::json!({
+        "runs": samples.len(),
+        "p50_us": micros(&mut samples, 50),
+        "p99_us": micros(&mut samples, 99),
+        "max_us": micros(&mut samples, 100),
+    })
+}
+
+/// How long a writer's `upsert_edge` took while `foreground` ran on this thread.
+fn writer_waits(graph: &ChannelGraph, keys: &[OffchainPublicKey], foreground: impl FnOnce()) -> Vec<Duration> {
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let mut waits = Vec::new();
+            while !stop.load(Ordering::Acquire) {
+                let started = Instant::now();
+                graph.upsert_edge(&keys[1], &keys[2], |obs| obs.record(EdgeWeightType::Connected(true)));
+                waits.push(started.elapsed());
+            }
+            waits
+        });
+        foreground();
+        stop.store(true, Ordering::Release);
+        writer.join().expect("the writer thread does not panic")
+    })
+}
+
+fn timed(runs: usize, mut work: impl FnMut()) -> Vec<Duration> {
+    (0..runs)
+        .map(|_| {
+            let started = Instant::now();
+            work();
+            started.elapsed()
+        })
+        .collect()
+}
+
+fn main() {
+    for (nodes, density) in [(100, 70), (100, 99)] {
+        let (graph, keys) = build_graph(nodes, density);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+
+        let full = timed(RUNS, || {
+            std::hint::black_box(graph.archive(Selection::Full));
+        });
+        let local_only = timed(RUNS, || {
+            std::hint::black_box(graph.archive(Selection::Delta { since: now }));
+        });
+        let archive = graph.archive(Selection::Full);
+        let encode = timed(RUNS, || {
+            archive.write_ndjson(&mut std::io::sink()).expect("a sink never fails");
+        });
+        let mut bytes = Vec::new();
+        archive.write_ndjson(&mut bytes).expect("a vector never fails");
+
+        let idle = writer_waits(&graph, &keys, || thread::sleep(Duration::from_millis(300)));
+        let during_full = writer_waits(&graph, &keys, || {
+            for _ in 0..RUNS {
+                std::hint::black_box(graph.archive(Selection::Full));
+            }
+        });
+
+        println!(
+            "{}",
+            serde_json::json!({
+                "edges": archive.edges.len(),
+                "nodes": archive.nodes.len(),
+                "observations_bytes": std::mem::size_of::<Observations>(),
+                "ndjson_bytes": bytes.len(),
+                "ndjson_bytes_per_edge": bytes.len() / archive.edges.len().max(1),
+                "capture_full": summary(full),
+                "capture_local_only": summary(local_only),
+                "encode_to_sink": summary(encode),
+                "writer_wait_idle": summary(idle),
+                "writer_wait_during_full_capture": summary(during_full),
+            })
+        );
+    }
+}

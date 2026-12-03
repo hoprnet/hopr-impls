@@ -11,8 +11,7 @@ use hopr_api::types::crypto::prelude::{Keypair, OffchainKeypair};
 use hopr_network_graph::{
     ChannelGraph,
     archive::{
-        ArchiveEdge, ArchiveExtras, ArchiveKind, ArchiveNode, GraphArchive, GraphObservation, SCHEMA_VERSION,
-        Selection,
+        ArchiveEdge, ArchiveExtras, ArchiveKind, ArchiveNode, GraphArchive, GraphObservation, SCHEMA_VERSION, Selection,
     },
 };
 use serde_json::Value;

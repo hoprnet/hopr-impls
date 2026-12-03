@@ -96,7 +96,10 @@ impl ChannelGraph {
         let nodes = keys
             .iter()
             .enumerate()
-            .map(|(n, (_, key))| ArchiveNode { n, key: key.to_string() })
+            .map(|(n, (_, key))| ArchiveNode {
+                n,
+                key: key.to_string(),
+            })
             .collect();
         // Every endpoint of a picked edge is in `wanted`, so each lookup in `position` succeeds.
         let mut edges: Vec<ArchiveEdge> = picked
@@ -165,9 +168,14 @@ mod tests {
         let row = archive
             .edges
             .iter()
-            .find(|edge| archive.nodes[edge.src].key == me.to_string() && archive.nodes[edge.dst].key == peer.to_string())
+            .find(|edge| {
+                archive.nodes[edge.src].key == me.to_string() && archive.nodes[edge.dst].key == peer.to_string()
+            })
             .context("the archive must hold the edge")?;
-        assert_eq!(serde_json::to_value(&row.observation)?, serde_json::to_value(observe(&obs))?);
+        assert_eq!(
+            serde_json::to_value(&row.observation)?,
+            serde_json::to_value(observe(&obs))?
+        );
         assert_eq!(row.extras, obs.archive_extras());
         Ok(())
     }
