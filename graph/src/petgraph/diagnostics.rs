@@ -142,27 +142,32 @@ fn path_edge(inner: &InnerGraph, source: u64, destination: u64) -> GraphEdge {
 pub(crate) fn present(inner: &InnerGraph, source: NodeIndex, destination: NodeIndex, obs: &Observations) -> GraphEdge {
     let source = inner.graph[source];
     let destination = inner.graph[destination];
-    let immediate = obs.immediate_qos();
-    let intermediate = obs.intermediate_qos();
-    let millis = |d: std::time::Duration| d.as_millis().min(u64::MAX as u128) as u64;
     GraphEdge {
         source_slot: path_id::encode(&source),
         destination_slot: path_id::encode(&destination),
         source: Some(source),
         destination: Some(destination),
         status: GraphEdgeStatus::Present,
-        observation: Some(GraphObservation {
-            balance: intermediate.and_then(|q| q.balance()).map(|v| v.to_string()),
-            is_connected: immediate.and_then(|q| q.is_connected()),
-            ack_rate: immediate.and_then(|q| q.ack_rate()),
-            immediate_probe_rate: immediate.and_then(|q| q.average_probe_rate()),
-            intermediate_probe_rate: intermediate.and_then(|q| q.average_probe_rate()),
-            immediate_latency_ms: immediate.and_then(|q| q.average_latency()).map(millis),
-            intermediate_latency_ms: intermediate.and_then(|q| q.average_latency()).map(millis),
-            score: obs.score(),
-            health: obs.health(),
-            updated_at_ms: millis(obs.last_update()),
-        }),
+        observation: Some(observe(obs)),
+    }
+}
+
+/// The diagnostic row of one edge's observations; an unobserved value stays `None`.
+pub(crate) fn observe(obs: &Observations) -> GraphObservation {
+    let immediate = obs.immediate_qos();
+    let intermediate = obs.intermediate_qos();
+    let millis = |d: std::time::Duration| d.as_millis().min(u64::MAX as u128) as u64;
+    GraphObservation {
+        balance: intermediate.and_then(|q| q.balance()).map(|v| v.to_string()),
+        is_connected: immediate.and_then(|q| q.is_connected()),
+        ack_rate: immediate.and_then(|q| q.ack_rate()),
+        immediate_probe_rate: immediate.and_then(|q| q.average_probe_rate()),
+        intermediate_probe_rate: intermediate.and_then(|q| q.average_probe_rate()),
+        immediate_latency_ms: immediate.and_then(|q| q.average_latency()).map(millis),
+        intermediate_latency_ms: intermediate.and_then(|q| q.average_latency()).map(millis),
+        score: obs.score(),
+        health: obs.health(),
+        updated_at_ms: millis(obs.last_update()),
     }
 }
 
