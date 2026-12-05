@@ -99,11 +99,19 @@ pub struct Behaviour {
     /// could then never re-dial a peer announced by hostname, although the peer has not moved.
     /// Dialing the last known IP form next to the announced address removes that dependency.
     resolved_addresses: HashMap<PeerId, HashMap<Multiaddr, Multiaddr>>,
-    /// Peers with a hostname lookup in flight, so events for one peer do not stack up lookups.
-    resolving: std::collections::HashSet<PeerId>,
+    /// Peers with a hostname lookup queued or running, with the addresses it covers. At most
+    /// one per peer, so events for one peer do not stack up lookups.
+    resolving: HashMap<PeerId, Vec<Multiaddr>>,
+    /// Feeds the lookup worker. `None` until the first lookup, so a node without hostname
+    /// peers starts no thread.
+    lookup_queue: Option<std::sync::mpsc::Sender<(PeerId, Vec<Multiaddr>)>>,
+    resolve: HostnameResolver,
     resolved_tx: futures::channel::mpsc::UnboundedSender<HostnameLookup>,
     resolved_rx: futures::channel::mpsc::UnboundedReceiver<HostnameLookup>,
 }
+
+/// Turns a hostname address into its IP form, or `None` when the lookup fails. May block.
+type HostnameResolver = std::sync::Arc<dyn Fn(&Multiaddr) -> Option<Multiaddr> + Send + Sync>;
 
 /// The outcome of a hostname lookup: the peer, and each announced address that resolved with its IP form.
 type HostnameLookup = (PeerId, Vec<(Multiaddr, Multiaddr)>);
@@ -132,7 +140,9 @@ impl Behaviour {
             not_connected_peers: HashMap::new(),
             next_dial_timer: None,
             resolved_addresses: HashMap::new(),
-            resolving: std::collections::HashSet::new(),
+            resolving: HashMap::new(),
+            lookup_queue: None,
+            resolve: std::sync::Arc::new(|multiaddress| crate::utils::resolve_dns_if_any(multiaddress).ok()),
             resolved_tx,
             resolved_rx,
         }
@@ -156,42 +166,68 @@ impl Behaviour {
             .collect()
     }
 
-    /// Looks up the peer's announced hostname addresses and reports their IP form to `poll`.
-    ///
-    /// The lookup blocks, so it runs on a thread of its own instead of the swarm task. An
-    /// address whose lookup fails is left out of the report, which keeps its last answer.
-    fn refresh_resolved_addresses(&mut self, peer: PeerId) {
-        let hostnames: Vec<Multiaddr> = self
-            .bootstrap_peers
-            .get(&peer)
+    /// The hostname addresses the peer announces now.
+    fn announced_hostnames(&self, peer: &PeerId) -> Vec<Multiaddr> {
+        self.bootstrap_peers
+            .get(peer)
             .map(|addresses| addresses.iter().filter(|a| has_hostname(a)).cloned().collect())
-            .unwrap_or_default();
-        if hostnames.is_empty() || !self.resolving.insert(peer) {
+            .unwrap_or_default()
+    }
+
+    /// Queues a lookup of the peer's announced hostname addresses; `poll` receives their IP form.
+    ///
+    /// A lookup blocks, so it must not run on the swarm task. All lookups share one worker
+    /// thread: announcements are attacker-controlled, and a name whose nameserver never
+    /// answers holds a lookup for the whole resolver timeout, so a thread per lookup would let
+    /// announcements start threads without bound. The price is that such a name delays the
+    /// lookups queued behind it. Until its lookup is done a peer is dialed as before this
+    /// existed, through its announced address alone.
+    fn refresh_resolved_addresses(&mut self, peer: PeerId) {
+        let hostnames = self.announced_hostnames(&peer);
+        if hostnames.is_empty() || self.resolving.contains_key(&peer) {
             return;
         }
-        let tx = self.resolved_tx.clone();
-        let spawned = std::thread::Builder::new()
-            .name("p2p-host-lookup".into())
-            .spawn(move || {
-                let resolved = hostnames
-                    .into_iter()
-                    .filter_map(|announced| {
-                        let resolved = crate::utils::resolve_dns_if_any(&announced).ok()?;
-                        Some((announced, resolved))
-                    })
-                    .collect();
-                // The receiver is gone only when the behaviour is, and then nobody needs the answer.
-                let _ = tx.unbounded_send((peer, resolved));
-            });
-        if let Err(error) = spawned {
-            tracing::debug!(%peer, %error, "could not start a hostname lookup");
-            self.resolving.remove(&peer);
+        if self.lookup_queue.is_none() {
+            let (queue, lookups) = std::sync::mpsc::channel::<(PeerId, Vec<Multiaddr>)>();
+            let resolve = self.resolve.clone();
+            let tx = self.resolved_tx.clone();
+            // The worker ends when the behaviour, and with it the queue's sender, is dropped.
+            let spawned = std::thread::Builder::new()
+                .name("p2p-host-lookup".into())
+                .spawn(move || {
+                    for (peer, hostnames) in lookups {
+                        let resolved = hostnames
+                            .into_iter()
+                            .filter_map(|announced| {
+                                let resolved = resolve(&announced)?;
+                                Some((announced, resolved))
+                            })
+                            .collect();
+                        if tx.unbounded_send((peer, resolved)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            match spawned {
+                Ok(_) => self.lookup_queue = Some(queue),
+                Err(error) => {
+                    tracing::debug!(%peer, %error, "could not start the hostname lookup worker");
+                    return;
+                }
+            }
+        }
+        if let Some(queue) = &self.lookup_queue
+            && queue.send((peer, hostnames.clone())).is_ok()
+        {
+            self.resolving.insert(peer, hostnames);
         }
     }
 
     /// Stores the outcome of a hostname lookup for the addresses the peer still announces.
+    ///
+    /// If the peer announced other hostname addresses while the lookup ran, they are looked up next.
     fn store_resolved_addresses(&mut self, (peer, resolved): HostnameLookup) {
-        self.resolving.remove(&peer);
+        let looked_up = self.resolving.remove(&peer);
         let Some(announced) = self.bootstrap_peers.get(&peer) else {
             return;
         };
@@ -210,6 +246,9 @@ impl Behaviour {
                 .entry(peer)
                 .or_default()
                 .insert(hostname, multiaddress);
+        }
+        if looked_up.is_some_and(|looked_up| looked_up != self.announced_hostnames(&peer)) {
+            self.refresh_resolved_addresses(peer);
         }
     }
 
@@ -360,8 +399,9 @@ impl NetworkBehaviour for Behaviour {
             libp2p::swarm::FromSwarm::ConnectionEstablished(data) => {
                 *self.connected_peers.entry(data.peer_id).or_insert(0) += 1;
                 self.cancel_dial(&data.peer_id);
-                // The dial that just succeeded shows where the peer is now, so this is the
-                // moment to refresh what its hostname resolves to.
+                // Refresh what the peer's hostname resolves to while it is reachable, so the
+                // answer is recent when the connection is lost. If DNS is out of reach the
+                // lookup fails and the stored answer stays.
                 self.refresh_resolved_addresses(data.peer_id);
             }
             libp2p::swarm::FromSwarm::ConnectionClosed(data) => {
@@ -1087,11 +1127,11 @@ mod tests {
     fn poll_until_lookup_done(b: &mut Behaviour, peer: &PeerId) {
         let mut cx = noop_context();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while b.resolving.contains(peer) && std::time::Instant::now() < deadline {
+        while b.resolving.contains_key(peer) && std::time::Instant::now() < deadline {
             let _ = b.poll(&mut cx);
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(!b.resolving.contains(peer), "the hostname lookup must report back");
+        assert!(!b.resolving.contains_key(peer), "the hostname lookup must report back");
     }
 
     /// The swarm asks the behaviour for a peer's addresses on every dial. Once a hostname has
@@ -1110,7 +1150,6 @@ mod tests {
         };
         assert_eq!(vec![announced.clone()], offered(&mut b)?, "nothing has resolved yet");
 
-        b.resolving.insert(peer);
         b.store_resolved_addresses((peer, vec![(announced.clone(), resolved.clone())]));
         assert_eq!(vec![announced.clone(), resolved.clone()], offered(&mut b)?);
 
@@ -1147,17 +1186,17 @@ mod tests {
         b.bootstrap_peers.insert(peer, vec![announced.clone()]);
         b.store_resolved_addresses((peer, vec![(announced.clone(), resolved.clone())]));
 
-        b.resolving.insert(peer);
+        b.resolving.insert(peer, vec![announced.clone()]);
         b.store_resolved_addresses((peer, vec![]));
 
         assert_eq!(vec![announced, resolved], b.dial_addresses(&peer));
         assert!(b.resolving.is_empty(), "a failed lookup must not block the next one");
     }
 
-    /// Whoever controls a hostname controls where it points, so the resolved form passes the same
-    /// check as an announced address (hoprnet/hoprnet#8588).
+    /// The IP form a hostname resolves to passes the same check as an announced IP address
+    /// (hoprnet/hoprnet#8588). The announced hostname itself is still offered, as before.
     #[test]
-    fn hostname_resolving_to_a_private_address_should_not_be_dialed() {
+    fn private_ip_form_of_a_hostname_should_not_be_stored() {
         let mut b = make_behaviour();
         let peer = PeerId::random();
         let announced = parse_multiaddress(HOSTNAME_ADDRESS);
@@ -1203,5 +1242,64 @@ mod tests {
         b.store_resolved_addresses((peer, vec![(hostname, parse_multiaddress(HOSTNAME_RESOLVED_ADDRESS))]));
         assert_eq!(vec![moved], b.dial_addresses(&peer));
         Ok(())
+    }
+
+    /// The peer announces another hostname address while the lookup of the first one runs. The
+    /// first answer is of no use any more, and the new address must still get its lookup.
+    #[test]
+    fn address_announced_during_a_lookup_should_be_looked_up_next() {
+        let mut b = make_behaviour();
+        let peer = PeerId::random();
+        let first = parse_multiaddress(HOSTNAME_ADDRESS);
+        let second = parse_multiaddress(LITERAL_HOSTNAME_ADDRESS);
+        b.resolving.insert(peer, vec![first.clone()]);
+        b.bootstrap_peers.insert(peer, vec![second.clone()]);
+
+        b.store_resolved_addresses((peer, vec![(first, parse_multiaddress("/ip4/9.9.9.9/udp/9191/quic-v1"))]));
+        assert_eq!(Some(&vec![second.clone()]), b.resolving.get(&peer));
+
+        poll_until_lookup_done(&mut b, &peer);
+        assert_eq!(
+            vec![second, parse_multiaddress(HOSTNAME_RESOLVED_ADDRESS)],
+            b.dial_addresses(&peer)
+        );
+    }
+
+    /// Announcements are attacker-controlled and a lookup can block for a resolver timeout, so
+    /// however many peers are announced by hostname, their lookups run one at a time.
+    #[test]
+    fn hostname_lookups_should_run_one_at_a_time() {
+        let running = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let most_running = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut b = make_behaviour();
+        b.resolve = {
+            let (running, most_running) = (running.clone(), most_running.clone());
+            std::sync::Arc::new(move |_| {
+                let now = running.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                most_running.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                Some(parse_multiaddress(HOSTNAME_RESOLVED_ADDRESS))
+            })
+        };
+
+        let peers: Vec<PeerId> = (0..20).map(|_| PeerId::random()).collect();
+        for peer in &peers {
+            b.bootstrap_peers
+                .insert(*peer, vec![parse_multiaddress(HOSTNAME_ADDRESS)]);
+            b.refresh_resolved_addresses(*peer);
+            // A second request for a peer whose lookup is pending adds nothing.
+            b.refresh_resolved_addresses(*peer);
+        }
+        assert_eq!(peers.len(), b.resolving.len());
+        for peer in &peers {
+            poll_until_lookup_done(&mut b, peer);
+        }
+
+        assert_eq!(1, most_running.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(peers.iter().all(|peer| {
+            b.dial_addresses(peer)
+                .contains(&parse_multiaddress(HOSTNAME_RESOLVED_ADDRESS))
+        }));
     }
 }
