@@ -145,6 +145,7 @@ where
         let node_address = signer.public().to_address();
         let queue_depth = std::sync::Arc::new(QueueDepth::default());
         let dequeued = queue_depth.clone();
+        let queue_health = write_health.clone();
 
         hopr_utils::runtime::prelude::spawn(
             receiver
@@ -158,6 +159,7 @@ where
                         let current_nonce = current_nonce.clone();
                         let nonce_gaps = nonce_gaps.clone();
                         let issued_tx_ids = issued_tx_ids.clone();
+                        let write_health = queue_health.clone();
                         async move {
                             // The nonce counter the submission selected its nonce from, set once it is read
                             let mut selected_nonce = None;
@@ -248,6 +250,11 @@ where
                             }
 
                             let outcome = submit_outcome(&submission, deduplicated);
+                            // A refusal is Blokli's answer: it never reaches the tracking stage, so it is recorded
+                            // here.
+                            if submission_was_answered(outcome) {
+                                write_health.record_answered();
+                            }
                             // Only a submission that reached Blokli has a submit duration worth reporting.
                             let submitted_in = matches!(submission, Ok(Ok(_)))
                                 .then(|| elapsed_seconds(submit_started, Instant::now()));
@@ -521,6 +528,14 @@ fn submit_outcome(
         Ok(Err(error)) if error.refusal_code().is_some() => "rpc_rejected",
         Ok(Err(_)) => "unknown",
     }
+}
+
+/// Whether a submission that did not become a tracked transaction was nevertheless answered by Blokli.
+///
+/// A refusal, before or after the broadcast attempt, is a reply from Blokli. A failure to read the gas
+/// price or the nonce, or any other transport error, never reached it and says nothing about it.
+fn submission_was_answered(outcome: &str) -> bool {
+    matches!(outcome, "refused_before_broadcast" | "rpc_rejected")
 }
 
 /// Outcome of a chain write whose tracking failed.
@@ -1062,6 +1077,36 @@ mod tests {
             submit_outcome(&Err(ConnectorError::ServerNotHealthy), false)
         );
         assert_eq!("unknown", submit_outcome(&failed(ErrorKind::Timeout), false));
+    }
+
+    #[test]
+    fn a_refusal_from_blokli_is_an_answer_but_a_failure_before_it_is_not() {
+        let refused_before_broadcast = failed(ErrorKind::HoprActionRejected {
+            operation: "open_channel".into(),
+            reason: "not_allowed".into(),
+            message: "refused".into(),
+        });
+
+        assert!(submission_was_answered(submit_outcome(
+            &refused_before_broadcast,
+            false
+        )));
+        assert!(submission_was_answered(submit_outcome(
+            &rpc_refusal("NONCE_TOO_LOW"),
+            false
+        )));
+        assert!(
+            !submission_was_answered(submit_outcome(&Err(ConnectorError::ServerNotHealthy), false)),
+            "a gas or nonce read that failed never reached Blokli"
+        );
+        assert!(
+            !submission_was_answered(submit_outcome(&Ok(Ok("tx-1".into())), false)),
+            "accepted, not yet confirmed"
+        );
+        assert!(!submission_was_answered(submit_outcome(
+            &failed(ErrorKind::Timeout),
+            false
+        )));
     }
 
     fn deadline() -> std::time::Duration {

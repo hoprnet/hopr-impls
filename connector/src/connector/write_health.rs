@@ -61,7 +61,7 @@ impl WriteHealth {
         }
     }
 
-    /// A write was confirmed or rejected: the chain answered, so the path works.
+    /// A write was confirmed, reverted or refused by Blokli: the chain answered, so the path works.
     pub(crate) fn record_answered(&self) {
         let before = std::mem::take(&mut *self.streak.lock()).unanswered;
         if before >= self.threshold() {

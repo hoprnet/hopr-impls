@@ -1348,8 +1348,9 @@ where
 impl<C, B, P, R> HoprBlockchainConnector<C, B, P, R> {
     /// Current operational state of the connector's live chain workflow.
     ///
-    /// `Running` means the required subscriptions are operational. `Degraded` covers startup,
-    /// incomplete synchronization or subscription retries. `Failed` means a required subscription
+    /// `Running` means the required subscriptions are operational and writes get an answer. `Degraded`
+    /// covers startup, incomplete synchronization, subscription retries or a stalled write path (see
+    /// [`WriteStallConfig`]). `Failed` means a required subscription
     /// ended or the connection workflow cannot run. Reconnection is required after terminal failure.
     /// Metadata and cached reads may remain available in that state.
     ///
