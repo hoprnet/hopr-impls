@@ -28,7 +28,8 @@ pub struct WriteStallConfig {
     pub threshold: u32,
     /// How long the write path is reported as stalled after the threshold is reached.
     ///
-    /// Default is 5 minutes.
+    /// Default is 5 minutes, minimum is 1 second: a shorter value, zero included, is raised to it, so
+    /// the report cannot be switched off by accident.
     #[default(Duration::from_mins(5))]
     pub hold: Duration,
     /// Longest hold, once further writes have timed out.
@@ -37,6 +38,9 @@ pub struct WriteStallConfig {
     #[default(Duration::from_mins(30))]
     pub max_hold: Duration,
 }
+
+/// The shortest hold; see [`WriteStallConfig::hold`].
+const MIN_HOLD: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Default)]
 struct Streak {
@@ -104,10 +108,8 @@ impl WriteHealth {
 
     fn hold_for(&self, unanswered: u32) -> Duration {
         let doublings = unanswered.saturating_sub(self.threshold()).min(16);
-        self.cfg
-            .hold
-            .saturating_mul(1 << doublings)
-            .min(self.cfg.max_hold.max(self.cfg.hold))
+        let hold = self.cfg.hold.max(MIN_HOLD);
+        hold.saturating_mul(1 << doublings).min(self.cfg.max_hold.max(hold))
     }
 }
 
@@ -178,6 +180,19 @@ mod tests {
         health.record_unanswered();
 
         assert!(health.is_stalled());
+    }
+
+    #[test]
+    fn write_health_should_raise_a_zero_hold_to_the_minimum_instead_of_never_reporting() {
+        let health = WriteHealth::new(WriteStallConfig {
+            threshold: 1,
+            hold: Duration::ZERO,
+            max_hold: Duration::ZERO,
+        });
+        health.record_unanswered();
+
+        assert!(health.is_stalled(), "a zero hold must not switch the report off");
+        assert_eq!(health.hold_for(1), MIN_HOLD);
     }
 
     #[test]
