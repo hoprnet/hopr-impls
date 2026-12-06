@@ -18,6 +18,7 @@ use hopr_api::{
 use tracing::Instrument;
 
 use crate::{
+    connector::write_health::WriteHealth,
     errors::{self, ConnectorError},
     metrics::{
         PHASE_SUBMIT, PHASE_TRACK, QueueDepth, elapsed_seconds, record_caller_abandoned, record_nonce,
@@ -44,6 +45,7 @@ pub struct TransactionSequencer<C, R> {
     current_nonce: moka::sync::Cache<Address, std::sync::Arc<AtomicU64>>,
     own_signer: Address,
     queue_depth: std::sync::Arc<QueueDepth>,
+    write_health: std::sync::Arc<WriteHealth>,
 }
 
 const TX_QUEUE_CAPACITY: usize = 2048;
@@ -103,7 +105,12 @@ where
     C: BlokliQueryClient + BlokliTransactionClient + Send + Sync + 'static,
     R: SignableTransaction + Clone + Send + Sync + 'static,
 {
-    pub fn new(signer: ChainKeypair, client: std::sync::Arc<C>, nonce_gap_tolerance: Duration) -> Self {
+    pub(crate) fn new(
+        signer: ChainKeypair,
+        client: std::sync::Arc<C>,
+        nonce_gap_tolerance: Duration,
+        write_health: std::sync::Arc<WriteHealth>,
+    ) -> Self {
         tracing::debug!(signer = %signer.public().to_address(), "starting transaction sequencer");
 
         let client_clone = client.clone();
@@ -274,6 +281,7 @@ where
             current_nonce: current_nonce_handle,
             own_signer: signer_addr_own,
             queue_depth,
+            write_health,
         }
     }
 }
@@ -641,11 +649,15 @@ where
                         );
                         current_nonce.invalidate(&signer_addr);
                     }
-                    record_tx_outcome(
-                        operation,
-                        PHASE_TRACK,
-                        track_failure_outcome(error, waited, timeout_until_finalized),
-                    );
+                    let outcome = track_failure_outcome(error, waited, timeout_until_finalized);
+                    record_tx_outcome(operation, PHASE_TRACK, outcome);
+                    // Only a write without a result says anything about the path; a revert is an answer.
+                    match outcome {
+                        "tracking_timeout" | "transport_error" => self.write_health.record_unanswered(),
+                        _ => self.write_health.record_answered(),
+                    }
+                } else {
+                    self.write_health.record_answered();
                 }
                 record_tx_duration(
                     operation,
@@ -1215,7 +1227,12 @@ mod tests {
             blokli_client::BlokliTestClient::new(blokli_client::BlokliTestState::default(), mutator)
                 .with_tx_simulation_delay(Duration::ZERO),
         );
-        let sequencer = TransactionSequencer::<_, NonceTx>::new(signer.clone(), client, Duration::from_hours(1));
+        let sequencer = TransactionSequencer::<_, NonceTx>::new(
+            signer.clone(),
+            client,
+            Duration::from_hours(1),
+            std::sync::Arc::new(WriteHealth::new(Default::default())),
+        );
         let wait = Duration::from_secs(10);
         let submitted_count = |count: usize| {
             let submitted = submitted.clone();
