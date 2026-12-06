@@ -30,6 +30,7 @@ use crate::{
             service_type_update_to_event, service_update_to_event,
         },
         values::CHAIN_INFO_CACHE_KEY,
+        write_health::WriteHealth,
     },
     errors::ConnectorError,
     metrics::{PHASE_TRACK, record_tx_outcome},
@@ -57,6 +58,9 @@ mod services;
 pub(crate) mod state_reads;
 mod tickets;
 mod values;
+mod write_health;
+
+pub use write_health::WriteStallConfig;
 
 type EventsChannel = (
     async_broadcast::Sender<ChainEvent>,
@@ -389,6 +393,10 @@ pub struct BlockchainConnectorConfig {
     /// Default is 2 minutes. It must exceed Blokli's unmined transaction timeout (45 s by default).
     #[default(NONCE_GAP_TOLERANCE)]
     pub nonce_gap_tolerance: Duration,
+    /// When writes that keep timing out make the connector report itself as degraded.
+    ///
+    /// See [`WriteStallConfig`] for the defaults.
+    pub write_stall: WriteStallConfig,
 }
 
 /// A connector acting as middleware between the HOPR APIs (see the [`hopr_api`] crate) and the Blokli Client API (see
@@ -408,6 +416,8 @@ pub struct HoprBlockchainConnector<C, B, P, R> {
     events: EventsChannel,
     cfg: BlockchainConnectorConfig,
     health: std::sync::Arc<AtomicChainHealthState>,
+    // Whether the writes still get an answer; reported through the chain status
+    write_health: std::sync::Arc<WriteHealth>,
 
     // KeyId <-> OffchainPublicKey mapping
     mapper: HoprKeyMapper<B>,
@@ -452,8 +462,10 @@ where
         events_tx.set_await_active(false);
 
         let client = std::sync::Arc::new(client);
+        let write_health = std::sync::Arc::new(WriteHealth::new(cfg.write_stall));
         Self {
             payload_generator,
+            write_health: write_health.clone(),
             health: std::sync::Arc::new(AtomicChainHealthState::new(ChainHealthState::WaitingForConnection)),
             graph: std::sync::Arc::new(parking_lot::RwLock::new(DiGraphMap::with_capacity_and_hasher(
                 EXPECTED_NUM_NODES,
@@ -463,7 +475,12 @@ where
             backend: backend.clone(),
             announced: Default::default(),
             connection_handle: None,
-            sequencer: TransactionSequencer::new(chain_key.clone(), client.clone(), cfg.nonce_gap_tolerance),
+            sequencer: TransactionSequencer::new(
+                chain_key.clone(),
+                client.clone(),
+                cfg.nonce_gap_tolerance,
+                write_health,
+            ),
             events: (events_tx, events_rx.deactivate()),
             client,
             chain_key,
@@ -1340,13 +1357,21 @@ impl<C, B, P, R> HoprBlockchainConnector<C, B, P, R> {
     /// [`component_status`](hopr_api::node::ComponentStatusReporter::component_status) retains the
     /// more detailed status and reason for existing callers.
     pub fn component_state(&self) -> hopr_api::ComponentState {
-        self.health.load(AtomicOrdering::Relaxed).into()
+        match self.health.load(AtomicOrdering::Relaxed).into() {
+            hopr_api::ComponentState::Running if self.write_health.is_stalled() => hopr_api::ComponentState::Degraded,
+            state => state,
+        }
     }
 }
 
 impl<B, C, P, R> hopr_api::node::ComponentStatusReporter for HoprBlockchainConnector<C, B, P, R> {
     fn component_status(&self) -> hopr_api::node::ComponentStatus {
-        self.health.load(AtomicOrdering::Relaxed).into()
+        match self.health.load(AtomicOrdering::Relaxed).into() {
+            hopr_api::node::ComponentStatus::Ready if self.write_health.is_stalled() => {
+                hopr_api::node::ComponentStatus::Degraded("chain writes are not being confirmed".into())
+            }
+            status => status,
+        }
     }
 }
 

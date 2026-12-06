@@ -22,7 +22,7 @@ use hopr_api::{
     },
 };
 use hopr_chain_connector::{
-    BlockchainConnectorConfig, create_trustless_hopr_blokli_connector,
+    BlockchainConnectorConfig, WriteStallConfig, create_trustless_hopr_blokli_connector,
     testing::{BlokliTestClient, BlokliTestStateBuilder, FullStateEmulator},
 };
 
@@ -152,6 +152,94 @@ async fn connector_should_report_degraded_when_writes_keep_timing_out() -> anyho
     assert!(
         connector.component_status().is_degraded(),
         "six writes in a row timed out while reads kept working, so the chain must be reported as degraded, got {}",
+        connector.component_status()
+    );
+    Ok(())
+}
+
+/// A stalled write path ends on its own after the hold, so that a caller that stopped writing can send the write
+/// that probes it, and a write that gets an answer clears the count: later timeouts start from zero again.
+#[tokio::test]
+async fn connector_should_recover_when_a_write_gets_an_answer_after_the_hold() -> anyhow::Result<()> {
+    const HOLD: Duration = Duration::from_millis(400);
+
+    let chain = chain()?;
+    let contracts = hopr_api::types::chain::contract_addresses_for_network("piz-palu-staging")
+        .expect("network contracts")
+        .1;
+    let cfg = BlockchainConnectorConfig {
+        write_stall: WriteStallConfig {
+            threshold: 3,
+            hold: HOLD,
+            max_hold: HOLD,
+        },
+        ..Default::default()
+    };
+    let mut connector =
+        create_trustless_hopr_blokli_connector(&chain.me, cfg, chain.client.clone(), chain.module, contracts)?;
+    connector.connect().await?;
+    let mut peers = chain.peers.iter();
+
+    let silence = Silence::start(&chain.client);
+    for peer in peers.by_ref().take(3) {
+        open_and_wait(&connector, peer).await;
+    }
+    anyhow::ensure!(
+        connector.component_status().is_degraded(),
+        "three timed out writes must degrade the chain, got {}",
+        connector.component_status()
+    );
+
+    drop(silence);
+    tokio::time::sleep(HOLD + Duration::from_millis(100)).await;
+    assert!(
+        connector.component_status().is_ready(),
+        "the report must end after the hold, got {}",
+        connector.component_status()
+    );
+
+    let probe = peers.next().expect("a peer");
+    assert!(
+        open_and_wait(&connector, probe).await,
+        "the chain answers again, so the probe write must confirm"
+    );
+
+    let _silence = Silence::start(&chain.client);
+    for peer in peers.by_ref().take(2) {
+        open_and_wait(&connector, peer).await;
+    }
+    assert!(
+        connector.component_status().is_ready(),
+        "an answered write clears the count, so two timeouts are below the threshold again, got {}",
+        connector.component_status()
+    );
+    Ok(())
+}
+
+/// Fewer timeouts than the threshold are noise, not a stall.
+#[tokio::test]
+async fn connector_should_stay_ready_below_the_stall_threshold() -> anyhow::Result<()> {
+    let chain = chain()?;
+    let contracts = hopr_api::types::chain::contract_addresses_for_network("piz-palu-staging")
+        .expect("network contracts")
+        .1;
+    let mut connector = create_trustless_hopr_blokli_connector(
+        &chain.me,
+        BlockchainConnectorConfig::default(),
+        chain.client.clone(),
+        chain.module,
+        contracts,
+    )?;
+    connector.connect().await?;
+
+    let _silence = Silence::start(&chain.client);
+    for peer in chain.peers.iter().take(2) {
+        open_and_wait(&connector, peer).await;
+    }
+
+    assert!(
+        connector.component_status().is_ready(),
+        "two timeouts are below the default threshold of three, got {}",
         connector.component_status()
     );
     Ok(())
