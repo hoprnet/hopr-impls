@@ -1,0 +1,158 @@
+//! A connector whose writes are no longer confirmed must say so.
+//!
+//! Blokli can keep answering reads and subscriptions while every transaction it accepted stays
+//! untracked, so that the connector's tracking calls time out one after another. Nothing in the
+//! subscriptions shows it. The connector is the only component that sees it, and callers such as the
+//! channel-lifecycle strategy decide whether to keep spending on the chain's reported status.
+
+// This integration test requires the `testing` feature.
+#![cfg(feature = "testing")]
+
+use std::time::Duration;
+
+use blokli_client::api::types::TransactionStatus;
+use hex_literal::hex;
+use hopr_api::{
+    chain::ChainWriteChannelOperations,
+    node::ComponentStatusReporter,
+    types::{
+        crypto::prelude::{ChainKeypair, Keypair, OffchainKeypair},
+        internal::prelude::{AccountEntry, AccountType},
+        primitive::prelude::{Address, BytesRepresentable, HoprBalance, XDaiBalance},
+    },
+};
+use hopr_chain_connector::{
+    BlockchainConnectorConfig, create_trustless_hopr_blokli_connector,
+    testing::{BlokliTestClient, BlokliTestStateBuilder, FullStateEmulator},
+};
+
+const PEERS: usize = 8;
+
+/// How long a simulated tracking call waits before it reads the transaction's status.
+const TRACKING_DELAY: Duration = Duration::from_millis(30);
+
+struct Chain {
+    client: BlokliTestClient<FullStateEmulator>,
+    peers: Vec<Address>,
+    me: ChainKeypair,
+    module: Address,
+}
+
+/// A chain simulator where the node and [`PEERS`] other accounts exist, and writes confirm.
+fn chain() -> anyhow::Result<Chain> {
+    let me = ChainKeypair::from_secret(&hex!(
+        "c14b8faa0a9b8a5fa4453664996f23a7e7de606d42297d723fc4a794f375e260"
+    ))?;
+    let account = |keys: &ChainKeypair, safe: u8, id: u32| AccountEntry {
+        public_key: *OffchainKeypair::random().public(),
+        chain_addr: keys.public().to_address(),
+        entry_type: AccountType::NotAnnounced,
+        safe_address: Some(Address::new(&[safe; Address::SIZE])),
+        key_id: id.into(),
+    };
+    let peer_keys: Vec<ChainKeypair> = (0..PEERS).map(|_| ChainKeypair::random()).collect();
+
+    let mut accounts = vec![(
+        account(&me, 1, 1),
+        HoprBalance::new_base(1000),
+        XDaiBalance::new_base(1),
+    )];
+    accounts.extend(peer_keys.iter().enumerate().map(|(i, keys)| {
+        (
+            account(keys, 2 + i as u8, 2 + i as u32),
+            HoprBalance::new_base(100),
+            XDaiBalance::new_base(1),
+        )
+    }));
+
+    let module = Address::new(&[0x11u8; Address::SIZE]);
+    let client = BlokliTestStateBuilder::default()
+        .with_accounts(accounts)
+        .with_hopr_network_chain_info("piz-palu-staging")
+        .build_dynamic_client(module)
+        .with_tx_simulation_delay(TRACKING_DELAY);
+
+    Ok(Chain {
+        client,
+        peers: peer_keys.iter().map(|keys| keys.public().to_address()).collect(),
+        me,
+        module,
+    })
+}
+
+/// Makes every transaction Blokli accepted stay unconfirmed: tracking it times out, as it does when Blokli's
+/// tracking stalls, while reads and subscriptions keep working. Dropping the guard lets writes confirm again.
+struct Silence(tokio::task::JoinHandle<()>);
+
+impl Silence {
+    fn start(client: &BlokliTestClient<FullStateEmulator>) -> Self {
+        let client = client.clone();
+        Self(tokio::spawn(async move {
+            loop {
+                client.hidden_state_update(|state| {
+                    state
+                        .active_txs
+                        .values_mut()
+                        .for_each(|tx| tx.status = TransactionStatus::Timeout);
+                });
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }))
+    }
+}
+
+impl Drop for Silence {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Opens a channel to `peer` and waits for the write to resolve either way.
+async fn open_and_wait<C>(connector: &C, peer: &Address) -> bool
+where
+    C: ChainWriteChannelOperations,
+    C::Error: std::fmt::Debug,
+{
+    match connector.open_channel(peer, 10.into()).await {
+        Ok(receipt) => receipt.await.is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// Blokli stops tracking the writes of a node that is otherwise healthy. After several writes in a row
+/// that timed out, the connector's status must not stay `Ready`.
+#[tokio::test]
+async fn connector_should_report_degraded_when_writes_keep_timing_out() -> anyhow::Result<()> {
+    let chain = chain()?;
+    let contracts = hopr_api::types::chain::contract_addresses_for_network("piz-palu-staging")
+        .expect("network contracts")
+        .1;
+    let mut connector = create_trustless_hopr_blokli_connector(
+        &chain.me,
+        BlockchainConnectorConfig::default(),
+        chain.client.clone(),
+        chain.module,
+        contracts,
+    )?;
+    connector.connect().await?;
+    anyhow::ensure!(
+        connector.component_status().is_ready(),
+        "a freshly connected connector must be ready, got {}",
+        connector.component_status()
+    );
+
+    let _silence = Silence::start(&chain.client);
+    for peer in chain.peers.iter().take(6) {
+        anyhow::ensure!(
+            !open_and_wait(&connector, peer).await,
+            "the write must have timed out while the chain is silent"
+        );
+    }
+
+    assert!(
+        connector.component_status().is_degraded(),
+        "six writes in a row timed out while reads kept working, so the chain must be reported as degraded, got {}",
+        connector.component_status()
+    );
+    Ok(())
+}
