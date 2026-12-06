@@ -161,7 +161,8 @@ async fn connector_should_report_degraded_when_writes_keep_timing_out() -> anyho
 /// that probes it, and a write that gets an answer clears the count: later timeouts start from zero again.
 #[tokio::test]
 async fn connector_should_recover_when_a_write_gets_an_answer_after_the_hold() -> anyhow::Result<()> {
-    const HOLD: Duration = Duration::from_millis(400);
+    // The shortest hold the connector accepts.
+    const HOLD: Duration = Duration::from_secs(1);
 
     let chain = chain()?;
     let contracts = hopr_api::types::chain::contract_addresses_for_network("piz-palu-staging")
