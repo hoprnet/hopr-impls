@@ -23,7 +23,7 @@ use crate::{
     HoprBlockchainReader,
     backend::Backend,
     connector::{
-        head_health::HeadHealth,
+        head_health::{HeadHealth, HeadStall},
         keys::HoprKeyMapper,
         sequencer::TransactionSequencer,
         services::{
@@ -1304,6 +1304,7 @@ where
         };
 
         self.connection_handle = Some(abort_handle);
+        self.head_health.start();
         // Only transition to Ready if still Connecting — the subscription task
         // may have already set SubscriptionEnded in a race.
         let _ = self.health.compare_exchange(
@@ -1407,7 +1408,7 @@ impl<C, B, P, R> HoprBlockchainConnector<C, B, P, R> {
     pub fn component_state(&self) -> hopr_api::ComponentState {
         match self.health.load(AtomicOrdering::Relaxed).into() {
             hopr_api::ComponentState::Running
-                if self.head_health.stalled_at().is_some() || self.write_health.is_stalled() =>
+                if self.head_health.stall().is_some() || self.write_health.is_stalled() =>
             {
                 hopr_api::ComponentState::Degraded
             }
@@ -1420,10 +1421,13 @@ impl<B, C, P, R> hopr_api::node::ComponentStatusReporter for HoprBlockchainConne
     fn component_status(&self) -> hopr_api::node::ComponentStatus {
         match self.health.load(AtomicOrdering::Relaxed).into() {
             // The head comes first: a chain that does not move explains why its writes are not confirmed.
-            hopr_api::node::ComponentStatus::Ready => match self.head_health.stalled_at() {
-                Some(block) => hopr_api::node::ComponentStatus::Degraded(
+            hopr_api::node::ComponentStatus::Ready => match self.head_health.stall() {
+                Some(HeadStall::Stuck(block)) => hopr_api::node::ComponentStatus::Degraded(
                     format!("the indexed chain head is not advancing (stuck at block {block})").into(),
                 ),
+                Some(HeadStall::Unreadable) => {
+                    hopr_api::node::ComponentStatus::Degraded("the indexed chain head cannot be read".into())
+                }
                 None if self.write_health.is_stalled() => {
                     hopr_api::node::ComponentStatus::Degraded("chain writes are not being confirmed".into())
                 }
