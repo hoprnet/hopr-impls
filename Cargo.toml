@@ -109,7 +109,3 @@ validator = { version = "0.21.0", features = ["derive"] }
 # [patch.crates-io]
 # blokli-client  = { git = "https://github.com/hoprnet/blokli-client", branch = "agent/86-unmined-diagnosis" }
 # hopr-utilities = { git = "https://github.com/hoprnet/hopr-utilities", branch = "agent/blokli-client-0.38" }
-
-# Temporary: unreleased hopr-api#187 (write_confirmation_timeout). Remove it and release hopr-api 6.2.0 before merging.
-[patch.crates-io]
-hopr-api = { git = "https://github.com/hoprnet/hopr-api", branch = "agent/chain-operation-wait" }

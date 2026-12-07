@@ -3854,7 +3854,8 @@ dependencies = [
 [[package]]
 name = "hopr-api"
 version = "6.2.0"
-source = "git+https://github.com/hoprnet/hopr-api?branch=agent%2Fchain-operation-wait#4c850056bfc7b9d9f3c1215f33f0329a4a36c8f4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e52ead83eefb810d0de559826624a4ce0b391d971f1de0dcfa7b4a875ccab02b"
 dependencies = [
  "async-trait",
  "atomic_enum",
@@ -6483,7 +6484,7 @@ dependencies = [
  "quinn-udp 0.5.16",
  "rustc-hash",
  "rustls",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -6523,7 +6524,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "tracing",
  "windows-sys 0.61.2",
 ]
@@ -6536,7 +6537,7 @@ checksum = "47091c86514c2e11452cb228dee77037334b99d92a23e4c69aa5982261f39247"
 dependencies = [
  "cfg_aliases",
  "libc",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "windows-sys 0.61.2",
 ]
 
