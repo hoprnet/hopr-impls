@@ -97,11 +97,6 @@ const GRAPH_SUBSCRIPTION: &str = "graph";
 #[cfg(feature = "telemetry")]
 const CHAIN_GAUGE_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Whether a subscription has stopped working for long enough to affect the chain health.
-///
-/// Short outages ([`Degraded`](SubscriptionStatus::Degraded)) do not count: blokli-client reconnects on its own and
-/// reports a [`Stalled`](SubscriptionStatus::Stalled) subscription once an outage has lasted its stall threshold.
-#[inline]
 /// Time a transaction waits for its confirmation: `multiplier` times the finality in block times, but never less than
 /// `floor`.
 ///
@@ -113,6 +108,11 @@ fn tx_confirm_timeout(multiplier: u32, finality: u32, expected_block_time: Durat
         .max(MIN_TX_CONFIRM_TIMEOUT)
 }
 
+/// Whether a subscription has stopped working for long enough to affect the chain health.
+///
+/// Short outages ([`Degraded`](SubscriptionStatus::Degraded)) do not count: blokli-client reconnects on its own and
+/// reports a [`Stalled`](SubscriptionStatus::Stalled) subscription once an outage has lasted its stall threshold.
+#[inline]
 fn subscription_is_failing(health: &SubscriptionHealth) -> bool {
     matches!(
         health.status,
