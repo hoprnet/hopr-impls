@@ -1425,6 +1425,7 @@ pub(crate) mod tests {
     use blokli_client::BlokliTestState;
     use hex_literal::hex;
     use hopr_api::{chain::ChainWriteTicketOperations, types::chain::contract_addresses_for_network};
+    use rstest::rstest;
 
     use super::*;
     use crate::{
@@ -1459,30 +1460,30 @@ pub(crate) mod tests {
         assert!(cfg.nonce_gap_tolerance > blokli_unmined_timeout);
     }
 
-    #[test]
-    fn tx_confirm_timeout_should_not_drop_below_the_floor() {
-        // (multiplier, finality, block time in s, floor in s, expected in s, why)
-        let cases: [(u32, u32, u64, u64, u64, &str); 7] = [
-            (4, 1, 5, 60, 60, "finality 1 is raised to the floor"),
-            (4, 3, 5, 60, 60, "finality 3 already reaches the floor"),
-            (4, 84, 5, 60, 1680, "a long finality is not capped"),
-            (8, 3, 5, 60, 120, "the channel multiplier applies"),
-            (0, 1, 5, 0, 5, "a zero multiplier counts as one"),
-            (4, 1, 1, 0, 4, "the floor can be lowered for fast test chains"),
-            (1, 1, 0, 0, 1, "never below the minimum confirm timeout"),
-        ];
-        for (multiplier, finality, block_secs, floor_secs, expected_secs, why) in cases {
-            assert_eq!(
-                Duration::from_secs(expected_secs),
-                tx_confirm_timeout(
-                    multiplier,
-                    finality,
-                    Duration::from_secs(block_secs),
-                    Duration::from_secs(floor_secs)
-                ),
-                "{why}"
-            );
-        }
+    #[rstest]
+    #[case::finality_one_is_raised_to_the_floor(4, 1, 5, 60, 60)]
+    #[case::finality_three_already_reaches_the_floor(4, 3, 5, 60, 60)]
+    #[case::a_long_finality_is_not_capped(4, 84, 5, 60, 1680)]
+    #[case::the_channel_multiplier_applies(8, 3, 5, 60, 120)]
+    #[case::a_zero_multiplier_counts_as_one(0, 1, 5, 0, 5)]
+    #[case::the_floor_can_be_lowered_for_fast_test_chains(4, 1, 1, 0, 4)]
+    #[case::never_below_the_minimum_confirm_timeout(1, 1, 0, 0, 1)]
+    fn tx_confirm_timeout_should_not_drop_below_the_floor(
+        #[case] multiplier: u32,
+        #[case] finality: u32,
+        #[case] block_secs: u64,
+        #[case] floor_secs: u64,
+        #[case] expected_secs: u64,
+    ) {
+        assert_eq!(
+            Duration::from_secs(expected_secs),
+            tx_confirm_timeout(
+                multiplier,
+                finality,
+                Duration::from_secs(block_secs),
+                Duration::from_secs(floor_secs)
+            )
+        );
     }
 
     pub type TestConnector<C> = HoprBlockchainConnector<
