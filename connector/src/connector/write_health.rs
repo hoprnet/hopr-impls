@@ -15,9 +15,9 @@ use parking_lot::Mutex;
 /// When the connector reports its write path as stalled, and for how long.
 ///
 /// A stalled write path makes callers stop writing, and a caller that stops writing cannot see the
-/// path recover. So the report ends on its own after a hold: the next write is then the probe. It
-/// reports a stall again right away if that write times out as well, and each further timeout
-/// doubles the hold, up to `max_hold`. Any write that gets an answer ends the stall.
+/// path recover. So the report ends on its own after the hold, counted from the last unanswered
+/// write: the next write is then the probe. It reports a stall again right away if that write times
+/// out as well. Any write that gets an answer ends the stall at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, smart_default::SmartDefault)]
 pub struct WriteStallConfig {
     /// Writes in a row whose tracking timed out, or failed on the transport, before the write path
@@ -32,11 +32,6 @@ pub struct WriteStallConfig {
     /// the report cannot be switched off by accident.
     #[default(Duration::from_mins(5))]
     pub hold: Duration,
-    /// Longest hold, once further writes have timed out.
-    ///
-    /// Default is 30 minutes.
-    #[default(Duration::from_mins(30))]
-    pub max_hold: Duration,
 }
 
 /// The shortest hold; see [`WriteStallConfig::hold`].
@@ -81,7 +76,7 @@ impl WriteHealth {
         if streak.unanswered >= self.threshold() {
             tracing::warn!(
                 unanswered = streak.unanswered,
-                hold = ?self.hold_for(streak.unanswered),
+                hold = ?self.hold(),
                 "chain writes are not being confirmed; reporting the chain as degraded"
             );
         }
@@ -95,9 +90,7 @@ impl WriteHealth {
     fn is_stalled_at(&self, now: Instant) -> bool {
         let streak = self.streak.lock();
         match streak.last {
-            Some(last) if streak.unanswered >= self.threshold() => {
-                now.saturating_duration_since(last) < self.hold_for(streak.unanswered)
-            }
+            Some(last) if streak.unanswered >= self.threshold() => now.saturating_duration_since(last) < self.hold(),
             _ => false,
         }
     }
@@ -106,10 +99,8 @@ impl WriteHealth {
         self.cfg.threshold.max(1)
     }
 
-    fn hold_for(&self, unanswered: u32) -> Duration {
-        let doublings = unanswered.saturating_sub(self.threshold()).min(16);
-        let hold = self.cfg.hold.max(MIN_HOLD);
-        hold.saturating_mul(1 << doublings).min(self.cfg.max_hold.max(hold))
+    fn hold(&self) -> Duration {
+        self.cfg.hold.max(MIN_HOLD)
     }
 }
 
@@ -120,11 +111,7 @@ mod tests {
     const HOLD: Duration = Duration::from_secs(60);
 
     fn health(threshold: u32) -> WriteHealth {
-        WriteHealth::new(WriteStallConfig {
-            threshold,
-            hold: HOLD,
-            max_hold: HOLD * 4,
-        })
+        WriteHealth::new(WriteStallConfig { threshold, hold: HOLD })
     }
 
     #[test]
@@ -167,11 +154,18 @@ mod tests {
     }
 
     #[test]
-    fn write_health_should_double_the_hold_with_every_further_timeout_up_to_the_maximum() {
+    fn write_health_should_keep_the_hold_flat_however_many_writes_time_out() {
         let health = health(1);
-        let holds: Vec<Duration> = (1..=5).map(|unanswered| health.hold_for(unanswered)).collect();
+        for _ in 0..10 {
+            health.record_unanswered();
+        }
+        let last = health.streak.lock().last.expect("recorded");
 
-        assert_eq!(holds, [HOLD, HOLD * 2, HOLD * 4, HOLD * 4, HOLD * 4]);
+        assert!(health.is_stalled_at(last + HOLD - Duration::from_secs(1)));
+        assert!(
+            !health.is_stalled_at(last + HOLD),
+            "further timeouts must not lengthen the hold"
+        );
     }
 
     #[test]
@@ -187,12 +181,11 @@ mod tests {
         let health = WriteHealth::new(WriteStallConfig {
             threshold: 1,
             hold: Duration::ZERO,
-            max_hold: Duration::ZERO,
         });
         health.record_unanswered();
 
         assert!(health.is_stalled(), "a zero hold must not switch the report off");
-        assert_eq!(health.hold_for(1), MIN_HOLD);
+        assert_eq!(health.hold(), MIN_HOLD);
     }
 
     #[test]
