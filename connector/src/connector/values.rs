@@ -9,7 +9,7 @@ use hopr_api::{
 
 use crate::{
     HoprBlockchainReader,
-    connector::HoprBlockchainConnector,
+    connector::{CHANNEL_CUSTOM_TIMEMOUT_MULTIPLIER, HoprBlockchainConnector, tx_confirm_timeout},
     errors::ConnectorError,
     utils::{ParsedChainInfo, model_to_chain_info, model_to_redeemed_stats},
 };
@@ -94,6 +94,16 @@ where
         let v = self.query_cached_chain_info().await?;
         Ok(v.expected_block_time * v.finality)
     }
+
+    async fn write_confirmation_timeout(&self) -> Result<Duration, Self::Error> {
+        let v = self.query_cached_chain_info().await?;
+        Ok(tx_confirm_timeout(
+            CHANNEL_CUSTOM_TIMEMOUT_MULTIPLIER,
+            v.finality,
+            v.expected_block_time,
+            self.cfg.tx_timeout_floor,
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -158,6 +168,20 @@ mod tests {
             HoprBalance::from_str("0.01 wxHOPR")?,
             connector.key_binding_fee().await?
         );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn connector_should_report_the_write_confirmation_timeout_of_channel_operations() -> anyhow::Result<()> {
+        let blokli_client = BlokliTestStateBuilder::default()
+            .with_hopr_network_chain_info("piz-palu-staging")
+            .build_static_client();
+
+        let connector = create_connector(blokli_client)?;
+
+        // The default floor is what keeps the wait above Blokli's unmined timeout, whatever the finality.
+        assert!(connector.write_confirmation_timeout().await? >= Duration::from_mins(1));
 
         Ok(())
     }

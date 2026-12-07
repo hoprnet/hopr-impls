@@ -3853,9 +3853,8 @@ dependencies = [
 
 [[package]]
 name = "hopr-api"
-version = "6.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52fa34d384c9a17f088253c7f9292f940fef017f357f044ebcf67bb28a99ad05"
+version = "6.2.0"
+source = "git+https://github.com/hoprnet/hopr-api?branch=agent%2Fchain-operation-wait#4c850056bfc7b9d9f3c1215f33f0329a4a36c8f4"
 dependencies = [
  "async-trait",
  "atomic_enum",
@@ -3863,7 +3862,7 @@ dependencies = [
  "chrono",
  "futures",
  "futures-concurrency",
- "hopr-types 6.0.0",
+ "hopr-types 6.0.1",
  "libp2p-identity",
  "num_enum",
  "serde",
@@ -4128,9 +4127,9 @@ dependencies = [
 
 [[package]]
 name = "hopr-types"
-version = "6.0.0"
+version = "6.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e977e14f1c45e9593a89566ff002db6e38f4fd4b0b979eceb679121046a174f1"
+checksum = "9a3dbe796ad822378bcf9b8ed8c6f8eaac14763ce21cadd05ed5de0344cc0944"
 dependencies = [
  "aes 0.9.4",
  "anyhow",
@@ -4211,7 +4210,7 @@ dependencies = [
  "futures-time",
  "hickory-resolver 0.26.3",
  "hopr-api",
- "hopr-types 6.0.0",
+ "hopr-types 6.0.1",
  "indexmap 2.14.2",
  "lazy_static",
  "libc",
