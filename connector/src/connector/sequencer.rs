@@ -18,6 +18,7 @@ use hopr_api::{
 use tracing::Instrument;
 
 use crate::{
+    connector::write_health::WriteHealth,
     errors::{self, ConnectorError},
     metrics::{
         PHASE_SUBMIT, PHASE_TRACK, QueueDepth, elapsed_seconds, record_caller_abandoned, record_nonce,
@@ -44,6 +45,7 @@ pub struct TransactionSequencer<C, R> {
     current_nonce: moka::sync::Cache<Address, std::sync::Arc<AtomicU64>>,
     own_signer: Address,
     queue_depth: std::sync::Arc<QueueDepth>,
+    write_health: std::sync::Arc<WriteHealth>,
 }
 
 const TX_QUEUE_CAPACITY: usize = 2048;
@@ -103,7 +105,12 @@ where
     C: BlokliQueryClient + BlokliTransactionClient + Send + Sync + 'static,
     R: SignableTransaction + Clone + Send + Sync + 'static,
 {
-    pub fn new(signer: ChainKeypair, client: std::sync::Arc<C>, nonce_gap_tolerance: Duration) -> Self {
+    pub(crate) fn new(
+        signer: ChainKeypair,
+        client: std::sync::Arc<C>,
+        nonce_gap_tolerance: Duration,
+        write_health: std::sync::Arc<WriteHealth>,
+    ) -> Self {
         tracing::debug!(signer = %signer.public().to_address(), "starting transaction sequencer");
 
         let client_clone = client.clone();
@@ -138,6 +145,7 @@ where
         let node_address = signer.public().to_address();
         let queue_depth = std::sync::Arc::new(QueueDepth::default());
         let dequeued = queue_depth.clone();
+        let queue_health = write_health.clone();
 
         hopr_utils::runtime::prelude::spawn(
             receiver
@@ -151,6 +159,7 @@ where
                         let current_nonce = current_nonce.clone();
                         let nonce_gaps = nonce_gaps.clone();
                         let issued_tx_ids = issued_tx_ids.clone();
+                        let write_health = queue_health.clone();
                         async move {
                             // The nonce counter the submission selected its nonce from, set once it is read
                             let mut selected_nonce = None;
@@ -241,6 +250,11 @@ where
                             }
 
                             let outcome = submit_outcome(&submission, deduplicated);
+                            // A refusal is Blokli's answer: it never reaches the tracking stage, so it is recorded
+                            // here.
+                            if submission_was_answered(outcome) {
+                                write_health.record_answered();
+                            }
                             // Only a submission that reached Blokli has a submit duration worth reporting.
                             let submitted_in = matches!(submission, Ok(Ok(_)))
                                 .then(|| elapsed_seconds(submit_started, Instant::now()));
@@ -274,6 +288,7 @@ where
             current_nonce: current_nonce_handle,
             own_signer: signer_addr_own,
             queue_depth,
+            write_health,
         }
     }
 }
@@ -515,6 +530,14 @@ fn submit_outcome(
     }
 }
 
+/// Whether a submission that did not become a tracked transaction was nevertheless answered by Blokli.
+///
+/// A refusal, before or after the broadcast attempt, is a reply from Blokli. A failure to read the gas
+/// price or the nonce, or any other transport error, never reached it and says nothing about it.
+fn submission_was_answered(outcome: &str) -> bool {
+    matches!(outcome, "refused_before_broadcast" | "rpc_rejected")
+}
+
 /// Outcome of a chain write whose tracking failed.
 ///
 /// A tracking timeout is its own outcome: the transaction may still confirm, so reporting it as a
@@ -641,11 +664,15 @@ where
                         );
                         current_nonce.invalidate(&signer_addr);
                     }
-                    record_tx_outcome(
-                        operation,
-                        PHASE_TRACK,
-                        track_failure_outcome(error, waited, timeout_until_finalized),
-                    );
+                    let outcome = track_failure_outcome(error, waited, timeout_until_finalized);
+                    record_tx_outcome(operation, PHASE_TRACK, outcome);
+                    // Only a write without a result says anything about the path; a revert is an answer.
+                    match outcome {
+                        "tracking_timeout" | "transport_error" => self.write_health.record_unanswered(),
+                        _ => self.write_health.record_answered(),
+                    }
+                } else {
+                    self.write_health.record_answered();
                 }
                 record_tx_duration(
                     operation,
@@ -1052,6 +1079,36 @@ mod tests {
         assert_eq!("unknown", submit_outcome(&failed(ErrorKind::Timeout), false));
     }
 
+    #[test]
+    fn a_refusal_from_blokli_is_an_answer_but_a_failure_before_it_is_not() {
+        let refused_before_broadcast = failed(ErrorKind::HoprActionRejected {
+            operation: "open_channel".into(),
+            reason: "not_allowed".into(),
+            message: "refused".into(),
+        });
+
+        assert!(submission_was_answered(submit_outcome(
+            &refused_before_broadcast,
+            false
+        )));
+        assert!(submission_was_answered(submit_outcome(
+            &rpc_refusal("NONCE_TOO_LOW"),
+            false
+        )));
+        assert!(
+            !submission_was_answered(submit_outcome(&Err(ConnectorError::ServerNotHealthy), false)),
+            "a gas or nonce read that failed never reached Blokli"
+        );
+        assert!(
+            !submission_was_answered(submit_outcome(&Ok(Ok("tx-1".into())), false)),
+            "accepted, not yet confirmed"
+        );
+        assert!(!submission_was_answered(submit_outcome(
+            &failed(ErrorKind::Timeout),
+            false
+        )));
+    }
+
     fn deadline() -> std::time::Duration {
         std::time::Duration::from_secs(60)
     }
@@ -1215,7 +1272,12 @@ mod tests {
             blokli_client::BlokliTestClient::new(blokli_client::BlokliTestState::default(), mutator)
                 .with_tx_simulation_delay(Duration::ZERO),
         );
-        let sequencer = TransactionSequencer::<_, NonceTx>::new(signer.clone(), client, Duration::from_hours(1));
+        let sequencer = TransactionSequencer::<_, NonceTx>::new(
+            signer.clone(),
+            client,
+            Duration::from_hours(1),
+            std::sync::Arc::new(WriteHealth::new(Default::default())),
+        );
         let wait = Duration::from_secs(10);
         let submitted_count = |count: usize| {
             let submitted = submitted.clone();

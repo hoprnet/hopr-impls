@@ -12,7 +12,7 @@ pub use hopr_utils::testing::blokli as testing;
 pub(crate) mod utils;
 
 pub use backend::{Backend, InMemoryBackend, TempDbBackend, TempDbError};
-pub use connector::{BlockchainConnectorConfig, HoprBlockchainConnector};
+pub use connector::{BlockchainConnectorConfig, HeadStallConfig, HoprBlockchainConnector, WriteStallConfig};
 pub use hopr_api::{
     chain as api,
     types::chain::payload::{BasicPayloadGenerator, SafePayloadGenerator},
