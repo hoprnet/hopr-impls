@@ -71,15 +71,9 @@ const MIN_CONNECTION_TIMEOUT: Duration = Duration::from_millis(100);
 /// spend the time the channel graph needs to sync.
 const REGISTRY_READ_BUDGET_DIVISOR: u32 = 4;
 const MIN_TX_CONFIRM_TIMEOUT: Duration = Duration::from_secs(1);
-/// Multiplier of the chain's block time and finality that gives the time a transaction waits for confirmation.
-///
-/// On its own it does not keep the wait longer than Blokli's unmined timeout: with finality 1 on Gnosis Chain
-/// (5 s blocks) it is 20 s. [`MIN_TX_TIMEOUT`] is what keeps the wait above that timeout.
+/// Multiplier of finality x block time for the confirmation wait. Alone it is only 20 s at finality 1 on Gnosis.
 const TX_TIMEOUT_MULTIPLIER: u32 = 4;
-/// Lower bound of the time a transaction waits for confirmation, whatever the finality.
-///
-/// It must exceed Blokli's unmined transaction timeout (45 s by default) plus the delay with which Blokli's monitor
-/// checks a transaction, otherwise the connector gives up before Blokli can report its diagnosis.
+/// Lower bound of the confirmation wait at any finality. Must exceed Blokli's unmined timeout (45 s) with margin.
 const MIN_TX_TIMEOUT: Duration = Duration::from_secs(60);
 /// Must exceed Blokli's unmined transaction timeout (45 s by default) with margin.
 const NONCE_GAP_TOLERANCE: Duration = Duration::from_mins(2);
