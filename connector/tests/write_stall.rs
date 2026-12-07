@@ -22,7 +22,7 @@ use hopr_api::{
     },
 };
 use hopr_chain_connector::{
-    BlockchainConnectorConfig, WriteStallConfig, create_trustless_hopr_blokli_connector,
+    BlockchainConnectorConfig, HeadStallConfig, WriteStallConfig, create_trustless_hopr_blokli_connector,
     testing::{BlokliTestClient, BlokliTestStateBuilder, FullStateEmulator},
 };
 
@@ -172,7 +172,6 @@ async fn connector_should_recover_when_a_write_gets_an_answer_after_the_hold() -
         write_stall: WriteStallConfig {
             threshold: 3,
             hold: HOLD,
-            max_hold: HOLD,
         },
         ..Default::default()
     };
@@ -242,6 +241,54 @@ async fn connector_should_stay_ready_below_the_stall_threshold() -> anyhow::Resu
         connector.component_status().is_ready(),
         "two timeouts are below the default threshold of three, got {}",
         connector.component_status()
+    );
+    Ok(())
+}
+
+/// While blocks keep arriving, the report names the writes. Once the head stalls as well, the stalled head is the
+/// reason given, because a chain that does not move explains why its writes are not confirmed.
+#[tokio::test]
+async fn connector_should_name_the_writes_while_the_head_advances_and_the_head_once_it_stalls() -> anyhow::Result<()> {
+    let chain = chain()?;
+    let contracts = hopr_api::types::chain::contract_addresses_for_network("piz-palu-staging")
+        .expect("network contracts")
+        .1;
+    let cfg = BlockchainConnectorConfig {
+        head_stall: HeadStallConfig {
+            poll_interval: Duration::from_millis(100),
+            stall_after: Duration::from_secs(1),
+        },
+        ..Default::default()
+    };
+    let mut connector =
+        create_trustless_hopr_blokli_connector(&chain.me, cfg, chain.client.clone(), chain.module, contracts)?;
+    connector.connect().await?;
+
+    let mining = {
+        let client = chain.client.clone();
+        tokio::spawn(async move {
+            loop {
+                client.hidden_state_update(|state| state.chain_info.block_number += 1);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+    };
+    let _silence = Silence::start(&chain.client);
+    for peer in chain.peers.iter().take(3) {
+        open_and_wait(&connector, peer).await;
+    }
+    let status = connector.component_status().to_string();
+    anyhow::ensure!(
+        status.contains("writes"),
+        "blocks keep arriving, so the writes must be named, got {status}"
+    );
+
+    mining.abort();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let status = connector.component_status().to_string();
+    assert!(
+        status.contains("head"),
+        "the head stalled as well, so it must be named, got {status}"
     );
     Ok(())
 }

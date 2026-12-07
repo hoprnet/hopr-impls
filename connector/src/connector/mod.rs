@@ -23,6 +23,7 @@ use crate::{
     HoprBlockchainReader,
     backend::Backend,
     connector::{
+        head_health::HeadHealth,
         keys::HoprKeyMapper,
         sequencer::TransactionSequencer,
         services::{
@@ -47,6 +48,7 @@ mod channel_cache_race_tests;
 mod channels;
 mod events;
 mod graph_stream;
+mod head_health;
 mod keys;
 mod reconcile;
 mod safe;
@@ -60,6 +62,7 @@ mod tickets;
 mod values;
 mod write_health;
 
+pub use head_health::HeadStallConfig;
 pub use write_health::WriteStallConfig;
 
 type EventsChannel = (
@@ -331,6 +334,25 @@ where
     Ok((entries.into_iter().collect(), service_types))
 }
 
+/// Reads the indexed chain head within `deadline` and records it.
+///
+/// A failed or late read records nothing: the head then counts as not advancing, which is what the
+/// stall check needs to see.
+async fn poll_chain_head<C>(client: std::sync::Arc<C>, head_health: std::sync::Arc<HeadHealth>, deadline: Duration)
+where
+    C: BlokliQueryClient + Send + Sync + 'static,
+{
+    match client
+        .query_chain_info()
+        .timeout(futures_time::time::Duration::from(deadline))
+        .await
+    {
+        Ok(Ok(info)) => head_health.record_head(u64::try_from(info.block_number).unwrap_or_default()),
+        Ok(Err(error)) => tracing::debug!(%error, "cannot read the chain head"),
+        Err(_) => tracing::debug!(?deadline, "reading the chain head timed out"),
+    }
+}
+
 /// Reads the replayed registry state within `budget`, giving up the suppression rather than the
 /// connection.
 ///
@@ -397,6 +419,10 @@ pub struct BlockchainConnectorConfig {
     ///
     /// See [`WriteStallConfig`] for the defaults.
     pub write_stall: WriteStallConfig,
+    /// When a chain head that stops advancing makes the connector report itself as degraded.
+    ///
+    /// See [`HeadStallConfig`] for the defaults.
+    pub head_stall: HeadStallConfig,
 }
 
 /// A connector acting as middleware between the HOPR APIs (see the [`hopr_api`] crate) and the Blokli Client API (see
@@ -418,6 +444,8 @@ pub struct HoprBlockchainConnector<C, B, P, R> {
     health: std::sync::Arc<AtomicChainHealthState>,
     // Whether the writes still get an answer; reported through the chain status
     write_health: std::sync::Arc<WriteHealth>,
+    // Whether the indexed chain head keeps advancing; reported through the chain status
+    head_health: std::sync::Arc<HeadHealth>,
 
     // KeyId <-> OffchainPublicKey mapping
     mapper: HoprKeyMapper<B>,
@@ -466,6 +494,7 @@ where
         Self {
             payload_generator,
             write_health: write_health.clone(),
+            head_health: std::sync::Arc::new(HeadHealth::new(cfg.head_stall)),
             health: std::sync::Arc::new(AtomicChainHealthState::new(ChainHealthState::WaitingForConnection)),
             graph: std::sync::Arc::new(parking_lot::RwLock::new(DiGraphMap::with_capacity_and_hasher(
                 EXPECTED_NUM_NODES,
@@ -616,6 +645,8 @@ where
             Service(ServiceEvent),
             /// Time to check the health of the subscriptions.
             HealthCheck,
+            /// Time to read the indexed chain head.
+            HeadCheck,
             /// Time to reconcile the node's own channels with Blokli.
             ReconcileChannels,
             /// Time to refresh the chain state gauges.
@@ -627,7 +658,9 @@ where
             /// Whether the value is a timer tick rather than chain data.
             fn is_tick(&self) -> bool {
                 match self {
-                    SubscribedEventType::HealthCheck | SubscribedEventType::ReconcileChannels => true,
+                    SubscribedEventType::HealthCheck
+                    | SubscribedEventType::HeadCheck
+                    | SubscribedEventType::ReconcileChannels => true,
                     #[cfg(feature = "telemetry")]
                     SubscribedEventType::MetricsRefresh => true,
                     _ => false,
@@ -637,6 +670,7 @@ where
 
         let ticket_values = self.ticket_values.clone();
         let health = self.health.clone();
+        let head_health = self.head_health.clone();
 
         // The registry subscriptions below are snapshot-first: each replays the state that
         // already exists as a `Registered` event before it reports any change. `connect` does
@@ -1002,6 +1036,11 @@ where
                 }),
             );
             let health_checks = futures::stream::select(health_checks, reconcile_ticks);
+            let head_poll_interval = head_health.poll_interval();
+            let head_ticks = futures_time::stream::interval(futures_time::time::Duration::from(head_poll_interval))
+                .map(|_| Ok::<_, SubscriptionError>(SubscribedEventType::HeadCheck));
+            let health_checks = futures::stream::select(health_checks, head_ticks);
+            let head_client = client.clone();
             #[cfg(feature = "telemetry")]
             let health_checks = (
                 health_checks,
@@ -1077,6 +1116,14 @@ where
                         *handle = graph_health.lock().clone();
                     }
                     update_chain_health(&checked_health, &current, &mut previous_health);
+                }
+                // The head read must not hold up the subscription stream either, and it has its own deadline.
+                if matches!(event_type, Ok(SubscribedEventType::HeadCheck)) {
+                    hopr_utils::runtime::prelude::spawn(poll_chain_head(
+                        head_client.clone(),
+                        head_health.clone(),
+                        head_poll_interval,
+                    ));
                 }
                 // The gauge refresh reads the chain and must not hold up the subscription stream.
                 #[cfg(feature = "telemetry")]
@@ -1155,7 +1202,7 @@ where
                             tracing::debug!(%event, "service registry changed");
                             let _ = event_tx.broadcast_direct(event).await;
                         }
-                        Ok(SubscribedEventType::HealthCheck) => {}
+                        Ok(SubscribedEventType::HealthCheck | SubscribedEventType::HeadCheck) => {}
                         Ok(SubscribedEventType::ReconcileChannels) => {
                             reconciler.spawn_pass();
                         }
@@ -1349,17 +1396,21 @@ impl<C, B, P, R> HoprBlockchainConnector<C, B, P, R> {
     /// Current operational state of the connector's live chain workflow.
     ///
     /// `Running` means the required subscriptions are operational and writes get an answer. `Degraded`
-    /// covers startup, incomplete synchronization, subscription retries or a stalled write path (see
-    /// [`WriteStallConfig`]). `Failed` means a required subscription
-    /// ended or the connection workflow cannot run. Reconnection is required after terminal failure.
-    /// Metadata and cached reads may remain available in that state.
+    /// covers startup, incomplete synchronization, subscription retries, a chain head that stopped
+    /// advancing (see [`HeadStallConfig`]) or a stalled write path (see [`WriteStallConfig`]). `Failed` means a
+    /// required subscription ended or the connection workflow cannot run. Reconnection is required after terminal
+    /// failure. Metadata and cached reads may remain available in that state.
     ///
     /// This reads the existing atomic lifecycle; diagnostic collection errors do not change it.
     /// [`component_status`](hopr_api::node::ComponentStatusReporter::component_status) retains the
     /// more detailed status and reason for existing callers.
     pub fn component_state(&self) -> hopr_api::ComponentState {
         match self.health.load(AtomicOrdering::Relaxed).into() {
-            hopr_api::ComponentState::Running if self.write_health.is_stalled() => hopr_api::ComponentState::Degraded,
+            hopr_api::ComponentState::Running
+                if self.head_health.stalled_at().is_some() || self.write_health.is_stalled() =>
+            {
+                hopr_api::ComponentState::Degraded
+            }
             state => state,
         }
     }
@@ -1368,9 +1419,16 @@ impl<C, B, P, R> HoprBlockchainConnector<C, B, P, R> {
 impl<B, C, P, R> hopr_api::node::ComponentStatusReporter for HoprBlockchainConnector<C, B, P, R> {
     fn component_status(&self) -> hopr_api::node::ComponentStatus {
         match self.health.load(AtomicOrdering::Relaxed).into() {
-            hopr_api::node::ComponentStatus::Ready if self.write_health.is_stalled() => {
-                hopr_api::node::ComponentStatus::Degraded("chain writes are not being confirmed".into())
-            }
+            // The head comes first: a chain that does not move explains why its writes are not confirmed.
+            hopr_api::node::ComponentStatus::Ready => match self.head_health.stalled_at() {
+                Some(block) => hopr_api::node::ComponentStatus::Degraded(
+                    format!("the indexed chain head is not advancing (stuck at block {block})").into(),
+                ),
+                None if self.write_health.is_stalled() => {
+                    hopr_api::node::ComponentStatus::Degraded("chain writes are not being confirmed".into())
+                }
+                None => hopr_api::node::ComponentStatus::Ready,
+            },
             status => status,
         }
     }
