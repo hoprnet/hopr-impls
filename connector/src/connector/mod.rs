@@ -71,9 +71,10 @@ const MIN_CONNECTION_TIMEOUT: Duration = Duration::from_millis(100);
 /// spend the time the channel graph needs to sync.
 const REGISTRY_READ_BUDGET_DIVISOR: u32 = 4;
 const MIN_TX_CONFIRM_TIMEOUT: Duration = Duration::from_secs(1);
-/// With Gnosis Chain (5 s blocks, finality 3) this waits 60 s, longer than Blokli's unmined timeout (45 s), so the
-/// connector sees Blokli's diagnosis instead of giving up first.
+/// Multiplier of finality x block time for the confirmation wait. Alone it is only 20 s at finality 1 on Gnosis.
 const TX_TIMEOUT_MULTIPLIER: u32 = 4;
+/// Lower bound of the confirmation wait at any finality. Must exceed Blokli's unmined timeout (45 s) with margin.
+const MIN_TX_TIMEOUT: Duration = Duration::from_secs(60);
 /// Must exceed Blokli's unmined transaction timeout (45 s by default) with margin.
 const NONCE_GAP_TOLERANCE: Duration = Duration::from_mins(2);
 const DEFAULT_SYNC_TOLERANCE_PCT: usize = 90;
@@ -95,6 +96,17 @@ const GRAPH_SUBSCRIPTION: &str = "graph";
 /// How often the chain state gauges are refreshed. Independent of the state dump interval.
 #[cfg(feature = "telemetry")]
 const CHAIN_GAUGE_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Time a transaction waits for its confirmation: `multiplier` times the finality in block times, but never less than
+/// `floor`.
+///
+/// The floor keeps the wait above Blokli's unmined timeout when the finality is low, so Blokli's diagnosis of an
+/// unmined transaction reaches the connector before it gives up.
+fn tx_confirm_timeout(multiplier: u32, finality: u32, expected_block_time: Duration, floor: Duration) -> Duration {
+    (multiplier.max(1) * finality * expected_block_time)
+        .max(floor)
+        .max(MIN_TX_CONFIRM_TIMEOUT)
+}
 
 /// Whether a subscription has stopped working for long enough to affect the chain health.
 ///
@@ -379,10 +391,16 @@ pub struct BlockchainConnectorConfig {
     /// Transaction waits for confirmation by multiplying chain's blocktime, finality, and this multiplier.
     /// Set it to higher values if transactions are failing due to timeout at the client.
     ///
-    /// Default is 4 (60 s on Gnosis Chain), minimum is 1. It should keep the wait longer than
-    /// Blokli's unmined transaction timeout, otherwise Blokli's diagnosis never reaches the connector.
+    /// Default is 4 (20 s on Gnosis Chain with finality 1), minimum is 1. The result is never shorter than
+    /// [`tx_timeout_floor`](Self::tx_timeout_floor).
     #[default(TX_TIMEOUT_MULTIPLIER)]
     pub tx_timeout_multiplier: u32,
+    /// Lower bound of the time a transaction waits for confirmation, so a low finality does not shorten it.
+    ///
+    /// Default is 60 seconds. It must exceed Blokli's unmined transaction timeout (45 s by default) with margin,
+    /// otherwise the connector gives up before Blokli's diagnosis of an unmined transaction reaches it.
+    #[default(MIN_TX_TIMEOUT)]
+    pub tx_timeout_floor: Duration,
     /// How long the local nonce may stay ahead of an unchanging on-chain pending count before
     /// it is resynced, so a lost transaction does not block the signer for good.
     ///
@@ -1298,12 +1316,15 @@ where
         operation: &'static str,
     ) -> Result<impl Future<Output = Result<ChainReceipt, ConnectorError>> + Send + 'a, ConnectorError> {
         let chain_info = self.query_cached_chain_info().await?;
-        let tx_timeout = custom_tx_multiplier.unwrap_or(self.cfg.tx_timeout_multiplier).max(1)
-            * chain_info.finality
-            * chain_info.expected_block_time;
+        let tx_timeout = tx_confirm_timeout(
+            custom_tx_multiplier.unwrap_or(self.cfg.tx_timeout_multiplier),
+            chain_info.finality,
+            chain_info.expected_block_time,
+            self.cfg.tx_timeout_floor,
+        );
         Ok(self
             .sequencer
-            .enqueue_transaction(tx_req, tx_timeout.max(MIN_TX_CONFIRM_TIMEOUT), custom_signer, operation)
+            .enqueue_transaction(tx_req, tx_timeout, custom_signer, operation)
             .await?
             .and_then(move |tx| {
                 // A confirmed transaction can still have reverted inside its Safe execution, so the
@@ -1398,6 +1419,7 @@ pub(crate) mod tests {
     use blokli_client::BlokliTestState;
     use hex_literal::hex;
     use hopr_api::{chain::ChainWriteTicketOperations, types::chain::contract_addresses_for_network};
+    use rstest::rstest;
 
     use super::*;
     use crate::{
@@ -1412,12 +1434,50 @@ pub(crate) mod tests {
     #[test]
     fn default_config_should_fit_gnosis_chain_timeouts() {
         let cfg = BlockchainConnectorConfig::default();
-        // Gnosis Chain: 5 s blocks, finality 3. Blokli's unmined timeout is 45 s by default.
+        // Gnosis Chain: 5 s blocks. Blokli's unmined timeout is 45 s by default.
         let blokli_unmined_timeout = Duration::from_secs(45);
         assert_eq!(4, cfg.tx_timeout_multiplier);
-        assert!(Duration::from_secs(5 * 3) * cfg.tx_timeout_multiplier > blokli_unmined_timeout);
+        assert_eq!(Duration::from_mins(1), cfg.tx_timeout_floor);
+        // The wait stays above Blokli's unmined timeout for every finality, from 1 block upwards.
+        for finality in 1..=10 {
+            assert!(
+                tx_confirm_timeout(
+                    cfg.tx_timeout_multiplier,
+                    finality,
+                    Duration::from_secs(5),
+                    cfg.tx_timeout_floor
+                ) > blokli_unmined_timeout,
+                "finality {finality}"
+            );
+        }
         assert_eq!(Duration::from_mins(2), cfg.nonce_gap_tolerance);
         assert!(cfg.nonce_gap_tolerance > blokli_unmined_timeout);
+    }
+
+    #[rstest]
+    #[case::finality_one_is_raised_to_the_floor(4, 1, 5, 60, 60)]
+    #[case::finality_three_already_reaches_the_floor(4, 3, 5, 60, 60)]
+    #[case::a_long_finality_is_not_capped(4, 84, 5, 60, 1680)]
+    #[case::the_channel_multiplier_applies(8, 3, 5, 60, 120)]
+    #[case::a_zero_multiplier_counts_as_one(0, 1, 5, 0, 5)]
+    #[case::the_floor_can_be_lowered_for_fast_test_chains(4, 1, 1, 0, 4)]
+    #[case::never_below_the_minimum_confirm_timeout(1, 1, 0, 0, 1)]
+    fn tx_confirm_timeout_should_not_drop_below_the_floor(
+        #[case] multiplier: u32,
+        #[case] finality: u32,
+        #[case] block_secs: u64,
+        #[case] floor_secs: u64,
+        #[case] expected_secs: u64,
+    ) {
+        assert_eq!(
+            Duration::from_secs(expected_secs),
+            tx_confirm_timeout(
+                multiplier,
+                finality,
+                Duration::from_secs(block_secs),
+                Duration::from_secs(floor_secs)
+            )
+        );
     }
 
     pub type TestConnector<C> = HoprBlockchainConnector<
