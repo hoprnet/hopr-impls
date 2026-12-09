@@ -1755,7 +1755,8 @@ dependencies = [
 [[package]]
 name = "blokli-client"
 version = "0.38.2"
-source = "git+https://github.com/hoprnet/blokli-client?branch=main#de3f3b3492143782f9e0461fd0af9191504eed14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e6ed6653889d2898c9c9367176dc1ee5641d58353c8fbf1b11a9180c66802ea5"
 dependencies = [
  "anyhow",
  "async-broadcast",
