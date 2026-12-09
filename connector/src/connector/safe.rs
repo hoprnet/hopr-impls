@@ -127,7 +127,8 @@ where
         self.check_connection_state()?;
 
         let channels = self.query_cached_chain_info().await?.info.contract_addresses.channels;
-        // The node's payload generator wraps the call in `execTransactionFromModule`, so this sets the Safe's allowance.
+        // The node's payload generator wraps the call in `execTransactionFromModule`, so this sets the Safe's
+        // allowance.
         let tx_req = self
             .payload_generator
             .approve(Address::from(<[u8; Address::SIZE]>::from(channels)), amount)?;
