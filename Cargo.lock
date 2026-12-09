@@ -1754,9 +1754,8 @@ dependencies = [
 
 [[package]]
 name = "blokli-client"
-version = "0.38.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a8cfcc781081aec5a39862d898704b5876ba28114fb01e8c61650fca413f8fda"
+version = "0.38.2"
+source = "git+https://github.com/hoprnet/blokli-client?branch=main#de3f3b3492143782f9e0461fd0af9191504eed14"
 dependencies = [
  "anyhow",
  "async-broadcast",
@@ -3853,9 +3852,9 @@ dependencies = [
 
 [[package]]
 name = "hopr-api"
-version = "6.2.0"
+version = "6.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e52ead83eefb810d0de559826624a4ce0b391d971f1de0dcfa7b4a875ccab02b"
+checksum = "09a7865571bd951fada671fea44d2ceb3a96860f84e7fc9f554236c61efb9cc5"
 dependencies = [
  "async-trait",
  "atomic_enum",
@@ -3893,7 +3892,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-chain-connector"
-version = "0.37.0"
+version = "0.37.1"
 dependencies = [
  "ahash",
  "anyhow",
@@ -6484,7 +6483,7 @@ dependencies = [
  "quinn-udp 0.5.16",
  "rustc-hash",
  "rustls",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -6524,7 +6523,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "tracing",
  "windows-sys 0.61.2",
 ]
@@ -6537,7 +6536,7 @@ checksum = "47091c86514c2e11452cb228dee77037334b99d92a23e4c69aa5982261f39247"
 dependencies = [
  "cfg_aliases",
  "libc",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "windows-sys 0.61.2",
 ]
 
