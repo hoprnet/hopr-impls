@@ -1,9 +1,13 @@
 pub mod algorithm;
+mod diagnostics;
 pub mod graph;
+mod search_diagnostics;
 pub mod traverse;
 pub mod update;
 
-pub use graph::{ChannelGraph, DEFAULT_EDGE_PENALTY, DEFAULT_MAX_PLAUSIBLE_LOOPBACK_RTT, DEFAULT_MIN_ACK_RATE};
+pub use graph::{
+    ChannelGraph, ChannelGraphConfig, DEFAULT_EDGE_PENALTY, DEFAULT_MAX_PLAUSIBLE_LOOPBACK_RTT, DEFAULT_MIN_ACK_RATE,
+};
 
 /// Encoding of nodes into [`PathId`](hopr_api::types::internal::routing::PathId) slots.
 ///
@@ -116,5 +120,29 @@ pub(crate) mod path_id {
             let other = *OffchainKeypair::random().public();
             assert_ne!(encode(&key), encode(&other), "distinct keys must not share a slot");
         }
+    }
+}
+
+#[cfg(test)]
+mod identifier_rejection_tests {
+    use hopr_api::types::crypto::prelude::{Keypair, OffchainKeypair};
+
+    use super::*;
+
+    #[test]
+    fn padding_unknown_and_colliding_slots_are_not_attributed_to_a_node() -> anyhow::Result<()> {
+        let mut graph = graph::InnerGraph::default();
+        let first = graph.graph.add_node(*OffchainKeypair::from_secret(&[1; 32])?.public());
+        let second = graph.graph.add_node(*OffchainKeypair::from_secret(&[2; 32])?.public());
+        graph.slots.insert(9, vec![first, second]);
+        assert!(path_id::resolve(&graph, 0).is_none());
+        assert!(path_id::resolve(&graph, 10).is_none());
+        assert!(
+            path_id::resolve(&graph, 9).is_none(),
+            "a collision must never select an arbitrary node"
+        );
+        graph.slots.insert(9, vec![second]);
+        assert_eq!(path_id::resolve(&graph, 9), Some(second));
+        Ok(())
     }
 }

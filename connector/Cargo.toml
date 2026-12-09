@@ -11,10 +11,13 @@ name                   = "hopr-chain-connector"
 readme                 = "README.md"
 repository.workspace   = true
 rust-version.workspace = true
-version                = "0.29.0"
+version                = "0.37.0"
 
 [features]
 runtime-tokio = ["hopr-utils/runtime-tokio"]
+serde         = ["dep:serde", "hopr-api/serde"]
+state-dump    = ["serde"]
+telemetry     = ["dep:lazy_static", "hopr-api/types-telemetry"]
 testing       = ["hopr-utils/testing-blokli"]
 
 [dependencies]
@@ -25,15 +28,16 @@ async-trait         = { workspace = true }
 atomic_enum         = { workspace = true }
 blokli-client       = { workspace = true }
 const-hex           = { workspace = true }
-dashmap             = { workspace = true }
 futures             = { workspace = true }
 futures-concurrency = { workspace = true }
 futures-time        = { workspace = true }
+lazy_static         = { workspace = true, optional = true }
 moka                = { workspace = true, features = ["future", "sync"] }
 parking_lot         = { workspace = true }
 petgraph            = { workspace = true, features = ["graphmap", "rayon"] }
 postcard            = { workspace = true }
 redb                = { workspace = true }
+serde               = { workspace = true, optional = true }
 serde_json          = { workspace = true }
 smart-default       = { workspace = true }
 tempfile            = { workspace = true }
@@ -43,6 +47,7 @@ validator           = { workspace = true }
 
 hopr-api = { workspace = true, features = [
   "chain",
+  "component",
   "node",
   "serde",
   "types-random",
@@ -60,6 +65,7 @@ hopr-utils = { workspace = true, features = [
 ] }
 insta = { workspace = true }
 lazy_static = { workspace = true }
+rstest = { workspace = true }
 test-log = { workspace = true }
 tokio = { workspace = true }
 

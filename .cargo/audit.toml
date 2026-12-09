@@ -4,11 +4,36 @@ ignore = [
   "RUSTSEC-2024-0436", # paste: unmaintained, but widely used transitive dependency
   "RUSTSEC-2026-0173", # proc-macro-error2: unmaintained, used by aquamarine and alloy
   # hickory-proto is pulled in transitively via libp2p-dns (pinned to ^0.25 by
-  # libp2p). Both advisories below can only be cleared by a major libp2p bump.
+  # libp2p). All hickory-proto advisories below can only be cleared by a major libp2p bump.
   "RUSTSEC-2026-0118", # hickory-proto: NSEC3 unbounded loop — no fixed upstream release available
   "RUSTSEC-2026-0119", # hickory-proto: O(n^2) name compression — fix (>=0.26.1) requires a libp2p major upgrade
-  # smartstring 1.0.1 is unmaintained with no patched release. It enters the tree via
-  # opentelemetry-prometheus-text-exporter 0.3.0 -> smartstring 1.0.1; drop this ignore once
-  # that exporter switches to a maintained replacement.
-  "RUSTSEC-2026-0249", # smartstring: unmaintained
+  "RUSTSEC-2026-0487", # hickory-proto: panic on malformed `alpn` value in SVCB/HTTPS records — fix (>=0.26.2) requires a libp2p major upgrade
+  "RUSTSEC-2026-0489", # hickory-proto: panic on single-quote SVCB/HTTPS parameter value — fix (>=0.26.2) requires a libp2p major upgrade
+  "RUSTSEC-2026-0490", # hickory-proto: zone file lexer panics on tokens of 4096+ characters — fix (>=0.26.2) requires a libp2p major upgrade
+  "RUSTSEC-2026-0491", # hickory-proto: memory amplification from DNS message header record counts — fix (>=0.26.2) requires a libp2p major upgrade
+  "RUSTSEC-2026-0504", # hickory-proto 0.25: inverted NSEC3 comparison in DNSSEC validation — no fixed upgrade; requires a libp2p major upgrade
+  "RUSTSEC-2026-0505", # hickory-proto 0.25: NSEC3 owner names not checked against the zone in DNSSEC validation — no fixed upgrade; requires a libp2p major upgrade
+  "RUSTSEC-2026-0511", # hickory-proto 0.25: NXDOMAIN accepted for a proven empty non-terminal in DNSSEC validation — no fixed upgrade; requires a libp2p major upgrade
+  "RUSTSEC-2026-0512", # hickory-proto 0.25: DNSSEC validation accepted an unrelated signed RRset — no fixed upgrade; requires a libp2p major upgrade
+  "RUSTSEC-2026-0514", # hickory-resolver 0.25: lookups returned records that failed DNSSEC validation — fix (>=0.26.2) requires a libp2p major upgrade
+  "RUSTSEC-2026-0530", # hickory-proto 0.25: parent-side NSEC at a zone cut accepted as proof of nonexistence in DNSSEC validation — no fixed upgrade; requires a libp2p major upgrade
+  "RUSTSEC-2026-0531", # hickory-proto 0.25: child-side NSEC/NSEC3 accepted as proof that a delegation has no DS record in DNSSEC validation — no fixed upgrade; requires a libp2p major upgrade
+  "RUSTSEC-2026-0532", # hickory-proto 0.25: parent-side NSEC3 at a zone cut accepted as proof of nonexistence in DNSSEC validation — no fixed upgrade; requires a libp2p major upgrade
+  "RUSTSEC-2026-0549", # hickory-proto 0.25: NSEC3 NODATA at a zone apex accepted without a matching NSEC3 record in DNSSEC validation — no fixed upgrade; requires a libp2p major upgrade
+  "RUSTSEC-2026-0550", # hickory-proto 0.25: unsigned NSEC or NSEC3 record used in a nonexistence proof — no fixed upgrade; requires a libp2p major upgrade
+  "RUSTSEC-2026-0551", # hickory-proto 0.25: records with a DNS class other than the query's marked secure without validation — no fixed upgrade; requires a libp2p major upgrade
+  # curve25519-dalek 4.1.3 is capped: ed25519-dalek 2.2.0, snow 0.9.6 and x25519-dalek 2.0.1
+  # all require the 4.x line, and the advisory is patched only in >=5.1.0. The other copy in
+  # the lockfile is on 5.1.0. Drop this ignore once those crates move to curve25519-dalek 5.1.
+  "RUSTSEC-2026-0620", # curve25519-dalek 4.1.3: AVX-512 scalar multiplication bug
+  # crypto-bigint 0.5.5 enters the tree via alloy -> elliptic-curve 0.13.8 -> k256 0.13.4.
+  # The fix (>=0.7.6) needs a k256/elliptic-curve major bump that alloy 2.5.0 does not pull in
+  # yet; drop this ignore once alloy moves to a k256 0.14+ line.
+  "RUSTSEC-2026-0387", # crypto-bigint 0.5.5: constant-time timing variability
+  # chrono is unmaintained with no patched release (alternatives: jiff, time). It enters the tree
+  # via blokli-client and hopr-api; drop this ignore once those crates stop depending on it.
+  "RUSTSEC-2026-0543", # chrono: unmaintained
+  # humantime (via humantime-serde in the ct crates) is flagged only because it wraps chrono;
+  # drop this ignore together with the chrono one.
+  "RUSTSEC-2026-0542", # humantime: unmaintained
 ]

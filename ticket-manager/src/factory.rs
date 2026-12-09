@@ -37,7 +37,9 @@ use crate::{
 ///
 /// The outgoing indices are **not** automatically synchronized back to the underlying store for performance reasons.
 /// The user is responsible for calling [`save_outgoing_indices`](HoprTicketFactory::save_outgoing_indices) to save
-/// the outgoing indices to the store.
+/// the outgoing indices to the store, typically periodically and once more on shutdown. The store itself must
+/// outlive the process (e.g. a [`RedbStore`](crate::RedbStore) opened on a kept file): indices that never reached
+/// a durable store are issued again after a restart, because the factory then resumes from the on-chain ticket index.
 ///
 /// This usage is typical for all kinds of nodes (Entry/Relay/Exit).
 ///
@@ -75,16 +77,12 @@ use crate::{
 /// is designed to be high-performance and to be called per each incoming packet **before** it is forwarded to a next
 /// hop.
 ///
-/// This operation acquires the read-part of an RW lock in `HoprTicketManager` (per incoming channel). This may block
-/// the hot-path only if one of the following (write) operations is performed at the same moment:
-///     1. A new incoming winning ticket is inserted into the same incoming channel queue of the `HoprTicketManager`.
-///     2. Ticket redemption has just finished in that particular channel, and the redeemed ticket is dropped from the
-///     same incoming channel queue of the `HoprTicketManager`.
-///     3. Ticket neglection has just finished in that particular channel, and the neglected ticket is dropped from the
-///     same incoming channel queue of the `HoprTicketManager`.
-///
-/// All 3 of these operations are not expected to happen very often on a single channel; therefore, high contention
-/// on the RW lock is not expected.
+/// This operation reads the channel's unrealized value from a cell in `HoprTicketManager` that each queue update
+/// refreshes. It takes no lock on the queue itself, so it does not wait for a winning-ticket insertion, a
+/// redemption or a neglection, whose store I/O runs under the queue's write lock. Only the brief map shard read
+/// and the cell's mutex are taken; the map shard is not held across store I/O, except while the first ticket of a
+/// new channel is inserted. A minimum index (the `min_index` argument of `unrealized_value`) takes the slower path
+/// that reads the queue under its read lock.
 pub struct HoprTicketFactory<S> {
     out_idx_tracker: OutgoingIndexCache,
     queue_map: std::sync::Weak<dyn UnrealizedValue + Send + Sync + 'static>,
@@ -123,20 +121,17 @@ where
     ///
     /// This operation is fast and does not immediately put the index into the [`OutgoingIndexStore`].
     ///
-    /// The returned value is always guaranteed to be greater or equal to the ticket index on the given `channel`.
+    /// The returned value is always guaranteed to be greater or equal to the ticket index on the given `channel`,
+    /// and it is never returned again for the same channel and epoch, even to concurrent callers.
     pub fn next_outgoing_ticket_index(&self, channel: &ChannelEntry) -> u64 {
-        let mut next_index = self.out_idx_tracker.next(channel.get_id(), channel.channel_epoch);
-        tracing::trace!(%channel, next_index, "next outgoing ticket index");
-
         let epoch = channel.channel_epoch;
 
-        if next_index < channel.ticket_index {
-            // Correct the value in the cache if it was lower than the ticket index on the channel.
-            // This sets the value in the cache to the next index after the ticket index on the channel.
-            self.out_idx_tracker
-                .upsert(channel.get_id(), epoch, channel.ticket_index + 1);
-            next_index = channel.ticket_index; // Still, use the channel's ticket index as the next index.
-        }
+        // Lifting the counter to the channel's ticket index (if it is behind) and taking the index
+        // must be a single operation, otherwise concurrent callers could all receive the channel's ticket index.
+        let next_index = self
+            .out_idx_tracker
+            .next_at_least(channel.get_id(), epoch, channel.ticket_index);
+        tracing::trace!(%channel, next_index, "next outgoing ticket index");
 
         // If this is the first index in this epoch,
         // remove the previous epoch from the map if any.
@@ -242,7 +237,14 @@ where
     ///
     /// ### Implementation details
     /// The `current_path_pos` indicates the position of the current hop in the multi-hop path.
-    /// It is used to determine the value of the ticket: `price * (current_path_pos - 1) / winning_prob`.
+    /// It is used to determine the value of the ticket: `(price / winning_prob) * (current_path_pos - 1)`.
+    ///
+    /// The price is divided by the winning probability once and only then integer-multiplied by the hop count.
+    /// Folding the hop count into the numerator first (i.e. `price * (current_path_pos - 1) / winning_prob`)
+    /// would truncate at a different step and prices the ticket above what path selection and the
+    /// channel-funding strategy compute, so a channel funded to exactly that floor would pass selection and
+    /// then fail the balance check here.
+    ///
     /// The function does not make sense for `current_path_pos <= 1` and returns an error if such an argument is
     /// provided.
     ///
@@ -272,18 +274,19 @@ where
             )));
         }
 
-        // The next ticket is worth: price * remaining hop count / winning probability\
-        // The check will also not allow creation of tickets with 0 winning probability.
+        // The next ticket is worth: (price / winning probability) * remaining hop count.
+        // Divide first, then multiply: the same operation order the path selector and the channel-funding
+        // strategy use, so the three agree on the required amount to the wei (hoprnet/hoprnet#8661).
+        // Dividing also rejects a non-positive winning probability, so `NEVER` fails here.
+        let single_hop_amount = price_per_hop.div_f64(winning_probability.into()).map_err(|_| {
+            TicketManagerError::Other(anyhow::anyhow!(
+                "invalid winning probability for outgoing ticket: {winning_probability}"
+            ))
+        })?;
         let amount = HoprBalance::from(
-            price_per_hop
+            single_hop_amount
                 .amount()
-                .saturating_mul(U256::from(current_path_pos - 1))
-                .div_f64(winning_probability.into())
-                .map_err(|_| {
-                    TicketManagerError::Other(anyhow::anyhow!(
-                        "invalid winning probability for outgoing ticket: {winning_probability}"
-                    ))
-                })?,
+                .saturating_mul(U256::from(current_path_pos - 1)),
         );
 
         if channel.balance.lt(&amount) {
@@ -402,6 +405,152 @@ mod tests {
         Ok(())
     }
 
+    /// The stake read on the packet decode path must not wait for a slow ticket queue write.
+    #[test]
+    fn ticket_factory_remaining_incoming_channel_stake_should_not_block_on_slow_push() -> anyhow::Result<()> {
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+            time::{Duration, Instant},
+        };
+
+        use hopr_api::chain::{ChannelId, RedeemableTicket, VerifiedTicket};
+
+        use crate::{OutgoingIndexStore, TicketQueue, TicketQueueStore, backend::MemoryTicketQueue};
+
+        #[derive(Clone, Default)]
+        struct Slow {
+            slow: Arc<AtomicBool>,
+            in_push: Arc<AtomicBool>,
+        }
+
+        struct SlowQueue(MemoryTicketQueue, Slow);
+
+        impl TicketQueue for SlowQueue {
+            type Error = <MemoryTicketQueue as TicketQueue>::Error;
+
+            fn len(&self) -> Result<usize, Self::Error> {
+                self.0.len()
+            }
+
+            fn push(&mut self, ticket: RedeemableTicket) -> Result<(), Self::Error> {
+                if self.1.slow.load(Ordering::SeqCst) {
+                    self.1.in_push.store(true, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                self.0.push(ticket)
+            }
+
+            fn pop(&mut self) -> Result<Option<RedeemableTicket>, Self::Error> {
+                self.0.pop()
+            }
+
+            fn peek(&self) -> Result<Option<RedeemableTicket>, Self::Error> {
+                self.0.peek()
+            }
+
+            fn iter_unordered(
+                &self,
+            ) -> Result<impl Iterator<Item = Result<RedeemableTicket, Self::Error>>, Self::Error> {
+                self.0.iter_unordered()
+            }
+        }
+
+        struct SlowStore(MemoryStore, Slow);
+
+        impl TicketQueueStore for SlowStore {
+            type Queue = SlowQueue;
+
+            fn open_or_create_queue(
+                &mut self,
+                channel_id: &ChannelId,
+            ) -> Result<SlowQueue, <SlowQueue as TicketQueue>::Error> {
+                Ok(SlowQueue(self.0.open_or_create_queue(channel_id)?, self.1.clone()))
+            }
+
+            fn delete_queue(
+                &mut self,
+                channel_id: &ChannelId,
+            ) -> Result<Vec<VerifiedTicket>, <SlowQueue as TicketQueue>::Error> {
+                self.0.delete_queue(channel_id)
+            }
+
+            fn iter_queues(&self) -> Result<impl Iterator<Item = ChannelId>, <SlowQueue as TicketQueue>::Error> {
+                self.0.iter_queues()
+            }
+        }
+
+        impl OutgoingIndexStore for SlowStore {
+            type Error = <MemoryStore as OutgoingIndexStore>::Error;
+
+            fn load_outgoing_index(&self, c: &ChannelId, e: u32) -> Result<Option<u64>, Self::Error> {
+                self.0.load_outgoing_index(c, e)
+            }
+
+            fn save_outgoing_index(&mut self, c: &ChannelId, e: u32, i: u64) -> Result<(), Self::Error> {
+                self.0.save_outgoing_index(c, e, i)
+            }
+
+            fn delete_outgoing_index(&mut self, c: &ChannelId, e: u32) -> Result<(), Self::Error> {
+                self.0.delete_outgoing_index(c, e)
+            }
+
+            fn iter_outgoing_indices(&self) -> Result<impl Iterator<Item = (ChannelId, u32)>, Self::Error> {
+                self.0.iter_outgoing_indices()
+            }
+        }
+
+        let slow = Slow::default();
+        let (manager, factory) =
+            crate::HoprTicketManager::new_with_factory(SlowStore(MemoryStore::default(), slow.clone()));
+        let manager = Arc::new(manager);
+
+        let src = ChainKeypair::random();
+        let dst = ChainKeypair::random();
+        let tickets = generate_owned_tickets(&src, &dst, 2, 1..=1)?;
+        let value = tickets[0].verified_ticket().amount;
+
+        let channel = ChannelEntry::builder()
+            .between(&src, &dst)
+            .balance(value * 10)
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(1)
+            .build()?;
+
+        // The first ticket creates the queue (fast), the second one goes through the occupied-channel path
+        manager.insert_incoming_ticket(tickets[0])?;
+        slow.slow.store(true, Ordering::SeqCst);
+
+        let inserter = {
+            let manager = manager.clone();
+            let ticket = tickets[1];
+            std::thread::spawn(move || manager.insert_incoming_ticket(ticket).map(|_| ()))
+        };
+        while !slow.in_push.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+
+        let started = Instant::now();
+        let stake = factory.remaining_incoming_channel_stake(&channel)?;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(30),
+            "stake read blocked for {elapsed:?}"
+        );
+        assert!(stake == channel.balance - value || stake == channel.balance - value - value);
+
+        inserter.join().expect("inserter panicked")?;
+        assert_eq!(
+            channel.balance - value - value,
+            factory.remaining_incoming_channel_stake(&channel)?
+        );
+
+        Ok(())
+    }
+
     #[test]
     fn ticket_factory_should_not_create_tickets_with_zero_winning_probability() -> anyhow::Result<()> {
         let factory = create_factory()?;
@@ -468,6 +617,66 @@ mod tests {
                 .new_multihop_ticket(&channel, 1.try_into()?, WinningProbability::ALWAYS, 10.into())
                 .is_err()
         );
+
+        Ok(())
+    }
+
+    /// A channel funded to exactly the floor that path selection (`balance_suffices`) and the channel-funding
+    /// strategy (`winning_ticket_face_value`) compute must be able to issue its next multihop ticket, and that
+    /// ticket must be worth exactly that floor.
+    ///
+    /// The floor is `hops * (price / win_prob)` — divide first, then integer-multiply by the hop count.
+    /// The factory used to compute `(price * hops) / win_prob` instead; since `div_f64` truncates, the two
+    /// orders truncate a different remainder and the factory demanded 7500000000200666150 wei while the
+    /// selector and the strategy compute 7500000000200666148, so a channel funded to the floor failed here
+    /// with a `balance of channel ... is too low: 7.50000000020066615 wxHOPR` error.
+    #[test]
+    fn ticket_factory_should_price_a_multihop_ticket_at_the_selector_floor() -> anyhow::Result<()> {
+        const HOPS: u64 = 3;
+
+        let factory = create_factory()?;
+
+        // Production economics from hoprnet/hoprnet#8661: price 1e-5 wxHOPR, winning probability 4e-6
+        let price = HoprBalance::from(10_000_000_000_000_u64);
+        let win_prob = WinningProbability::try_from_f64(4e-6)?;
+
+        // The floor as the selector and the funding strategy compute it: divide first, then multiply
+        let floor = HoprBalance::from(
+            price
+                .div_f64(win_prob.into())?
+                .amount()
+                .saturating_mul(U256::from(HOPS)),
+        );
+
+        // The test proves something only while the two orderings disagree at these economics. Spelling the
+        // old one out here makes a future change that flips the fixture's own computation (or picks inputs
+        // where both orders coincide) fail loudly instead of passing vacuously.
+        let old_order = HoprBalance::from(
+            price
+                .amount()
+                .saturating_mul(U256::from(HOPS))
+                .div_f64(win_prob.into())?,
+        );
+        assert_ne!(floor, old_order, "these economics must distinguish the two orderings");
+
+        let channel = ChannelEntry::builder()
+            .between(&ChainKeypair::random(), &ChainKeypair::random())
+            .balance(floor)
+            .ticket_index(0)
+            .status(ChannelStatus::Open)
+            .epoch(1)
+            .build()?;
+
+        // path_position counts the current hop, so 4 leaves 3 onward hops
+        let position = NonZeroU8::try_from(HOPS as u8 + 1)?;
+
+        let ticket = factory
+            .new_multihop_ticket(&channel, position, win_prob, price)?
+            .eth_challenge(Default::default())
+            .build()?;
+
+        assert_eq!(floor, ticket.amount);
+        assert_eq!(win_prob.as_encoded(), ticket.win_prob().as_encoded());
 
         Ok(())
     }
@@ -564,6 +773,80 @@ mod tests {
         assert_eq!(Some(1), factory.store.read().load_outgoing_index(channel.get_id(), 2)?);
 
         assert_eq!(1, factory.next_outgoing_ticket_index(&channel));
+
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_factory_should_hand_out_distinct_indices_to_concurrent_callers_when_behind_the_chain()
+    -> anyhow::Result<()> {
+        const THREADS: u64 = 16;
+        // The collision depends on thread interleaving, so give it many chances to show up
+        const ROUNDS: usize = 50;
+
+        let mut channel = ChannelEntry::builder()
+            .between(&ChainKeypair::random(), &ChainKeypair::random())
+            .amount(10)
+            .ticket_index(3)
+            .status(ChannelStatus::Open)
+            .epoch(1)
+            .build()?;
+
+        for _ in 0..ROUNDS {
+            let factory = create_factory()?;
+            channel.ticket_index = 3;
+            factory.sync_from_outgoing_channels(&[channel])?;
+
+            // The on-chain index moves past the local counter, as when tickets issued before a restart get redeemed
+            channel.ticket_index = 10;
+
+            let barrier = std::sync::Barrier::new(THREADS as usize);
+            let mut indices = std::thread::scope(|s| {
+                let handles = (0..THREADS)
+                    .map(|_| {
+                        s.spawn(|| {
+                            barrier.wait();
+                            factory.next_outgoing_ticket_index(&channel)
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                handles.into_iter().map(|h| h.join()).collect::<Result<Vec<_>, _>>()
+            })
+            .map_err(|_| anyhow::anyhow!("join error"))?;
+            indices.sort_unstable();
+
+            assert_eq!((10..10 + THREADS).collect::<Vec<_>>(), indices);
+        }
+
+        Ok(())
+    }
+
+    #[cfg(feature = "redb")]
+    #[test]
+    fn ticket_factory_should_resume_saved_outgoing_indices_after_reopening_the_store() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("tickets.redb");
+
+        let channel = ChannelEntry::builder()
+            .between(&ChainKeypair::random(), &ChainKeypair::random())
+            .amount(10)
+            .ticket_index(1)
+            .status(ChannelStatus::Open)
+            .epoch(1)
+            .build()?;
+
+        let factory = HoprTicketFactory::new(crate::RedbStore::new(&path)?);
+        factory.sync_from_outgoing_channels(&[channel])?;
+        for expected in 1..=5 {
+            assert_eq!(expected, factory.next_outgoing_ticket_index(&channel));
+        }
+        factory.save_outgoing_indices()?;
+        drop(factory);
+
+        // None of the issued tickets were redeemed, so the on-chain ticket index did not move
+        let factory = HoprTicketFactory::new(crate::RedbStore::new(&path)?);
+        factory.sync_from_outgoing_channels(&[channel])?;
+        assert_eq!(6, factory.next_outgoing_ticket_index(&channel));
 
         Ok(())
     }

@@ -1,15 +1,17 @@
 mod backend;
 mod connector;
+/// Optional chain-owned diagnostic collection.
+#[cfg(feature = "serde")]
+mod diagnostics;
 pub mod errors;
+mod metrics;
 mod reader;
 #[cfg(any(test, feature = "testing"))]
 pub use hopr_utils::testing::blokli as testing;
 
 pub(crate) mod utils;
 
-#[cfg(any(test, feature = "testing"))]
-pub use backend::InMemoryBackend;
-pub use backend::{Backend, TempDbBackend, TempDbError};
+pub use backend::{Backend, InMemoryBackend, TempDbBackend, TempDbError};
 pub use connector::{BlockchainConnectorConfig, HoprBlockchainConnector};
 pub use hopr_api::{
     chain as api,
@@ -271,6 +273,127 @@ where
     ))
 }
 
+/// Connector to HOPR on-chain contracts that uses a Safe as a signer and [`InMemoryBackend`].
+pub type HoprBlockchainSafeInMemoryConnector<C> = HoprBlockchainConnector<
+    C,
+    InMemoryBackend,
+    SafePayloadGenerator,
+    <SafePayloadGenerator as PayloadGenerator>::TxRequest,
+>;
+
+/// Connector to HOPR on-chain contracts that uses standard EOA as a signer and [`InMemoryBackend`].
+pub type HoprBlockchainBasicInMemoryConnector<C> = HoprBlockchainConnector<
+    C,
+    InMemoryBackend,
+    BasicPayloadGenerator,
+    <BasicPayloadGenerator as PayloadGenerator>::TxRequest,
+>;
+
+/// Same as [`create_trustless_hopr_blokli_connector`], but the returned instance uses [`InMemoryBackend`].
+///
+/// Syncing a large chain state is much faster than with [`TempDbBackend`], at the cost of keeping all
+/// accounts and channels in memory.
+pub fn create_trustless_hopr_blokli_connector_in_memory<C>(
+    chain_key: &ChainKeypair,
+    cfg: BlockchainConnectorConfig,
+    client: C,
+    module_address: Address,
+    contracts: ContractAddresses,
+) -> HoprBlockchainSafeInMemoryConnector<C>
+where
+    C: blokli_client::BlokliSubscriptionClient
+        + blokli_client::BlokliQueryClient
+        + blokli_client::BlokliTransactionClient
+        + Send
+        + Sync
+        + 'static,
+{
+    let payload_gen = SafePayloadGenerator::new(chain_key, contracts, module_address);
+
+    HoprBlockchainConnector::new(chain_key.clone(), cfg, client, InMemoryBackend::new(), payload_gen)
+}
+
+/// Same as [`create_trustless_safeless_hopr_blokli_connector`], but the returned instance uses
+/// [`InMemoryBackend`].
+pub fn create_trustless_safeless_hopr_blokli_connector_in_memory<C>(
+    chain_key: &ChainKeypair,
+    cfg: BlockchainConnectorConfig,
+    client: C,
+    contracts: ContractAddresses,
+) -> HoprBlockchainBasicInMemoryConnector<C>
+where
+    C: blokli_client::BlokliSubscriptionClient
+        + blokli_client::BlokliQueryClient
+        + blokli_client::BlokliTransactionClient
+        + Send
+        + Sync
+        + 'static,
+{
+    let payload_gen = BasicPayloadGenerator::new(chain_key.public().to_address(), contracts);
+
+    HoprBlockchainConnector::new(chain_key.clone(), cfg, client, InMemoryBackend::new(), payload_gen)
+}
+
+/// Same as [`create_trustful_hopr_blokli_connector`], but the returned instance uses [`InMemoryBackend`].
+pub async fn create_trustful_hopr_blokli_connector_in_memory<C>(
+    chain_key: &ChainKeypair,
+    cfg: BlockchainConnectorConfig,
+    client: C,
+    module_address: Address,
+) -> Result<HoprBlockchainSafeInMemoryConnector<C>, errors::ConnectorError>
+where
+    C: blokli_client::BlokliSubscriptionClient
+        + blokli_client::BlokliQueryClient
+        + blokli_client::BlokliTransactionClient
+        + Send
+        + Sync
+        + 'static,
+{
+    let info = client.query_chain_info().await?;
+    let contract_addrs = utils::parse_contract_addresses(&info.contract_addresses.0)
+        .map_err(|e| errors::ConnectorError::TypeConversion(format!("contract addresses not a valid JSON: {e}")))?;
+
+    let payload_gen = SafePayloadGenerator::new(chain_key, contract_addrs, module_address);
+
+    Ok(HoprBlockchainConnector::new(
+        chain_key.clone(),
+        cfg,
+        client,
+        InMemoryBackend::new(),
+        payload_gen,
+    ))
+}
+
+/// Same as [`create_trustful_safeless_hopr_blokli_connector`], but the returned instance uses
+/// [`InMemoryBackend`].
+pub async fn create_trustful_safeless_hopr_blokli_connector_in_memory<C>(
+    chain_key: &ChainKeypair,
+    cfg: BlockchainConnectorConfig,
+    client: C,
+) -> Result<HoprBlockchainBasicInMemoryConnector<C>, errors::ConnectorError>
+where
+    C: blokli_client::BlokliSubscriptionClient
+        + blokli_client::BlokliQueryClient
+        + blokli_client::BlokliTransactionClient
+        + Send
+        + Sync
+        + 'static,
+{
+    let info = client.query_chain_info().await?;
+    let contract_addrs = utils::parse_contract_addresses(&info.contract_addresses.0)
+        .map_err(|e| errors::ConnectorError::TypeConversion(format!("contract addresses not a valid JSON: {e}")))?;
+
+    let payload_gen = BasicPayloadGenerator::new(chain_key.public().to_address(), contract_addrs);
+
+    Ok(HoprBlockchainConnector::new(
+        chain_key.clone(),
+        cfg,
+        client,
+        InMemoryBackend::new(),
+        payload_gen,
+    ))
+}
+
 #[cfg(test)]
 mod blokli_client_tests {
     use std::time::Duration;
@@ -317,5 +440,52 @@ mod blokli_client_tests {
 
         assert_eq!(cfg.url, url());
         assert_eq!(cfg.dns_override, Some(dns_override));
+    }
+}
+
+#[cfg(feature = "serde")]
+mod state_reporting;
+
+#[cfg(test)]
+mod factory_tests {
+    use hopr_api::chain::ChainReadChannelOperations;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn trustful_and_explicit_factories_connect_with_safe_and_eoa_signers() -> anyhow::Result<()> {
+        let key = ChainKeypair::from_secret(&[31; 32])?;
+        let contracts = hopr_api::types::chain::contract_addresses_for_network("piz-palu-staging")
+            .unwrap()
+            .1;
+        let client = testing::BlokliTestStateBuilder::default().build_static_client();
+        let mut explicit_safe = create_trustless_hopr_blokli_connector(
+            &key,
+            Default::default(),
+            client.clone(),
+            Address::from([7; 20]),
+            contracts,
+        )?;
+        let mut explicit_eoa =
+            create_trustless_safeless_hopr_blokli_connector(&key, Default::default(), client.clone(), contracts)?;
+        let mut discovered_safe =
+            create_trustful_hopr_blokli_connector(&key, Default::default(), client.clone(), Address::from([7; 20]))
+                .await?;
+        let mut discovered_eoa =
+            create_trustful_safeless_hopr_blokli_connector(&key, Default::default(), client).await?;
+        explicit_safe.connect().await?;
+        explicit_eoa.connect().await?;
+        discovered_safe.connect().await?;
+        discovered_eoa.connect().await?;
+        for (address, state) in [
+            (*explicit_safe.me(), explicit_safe.component_state()),
+            (*explicit_eoa.me(), explicit_eoa.component_state()),
+            (*discovered_safe.me(), discovered_safe.component_state()),
+            (*discovered_eoa.me(), discovered_eoa.component_state()),
+        ] {
+            assert_eq!(address, key.public().to_address());
+            assert_eq!(state, hopr_api::ComponentState::Running);
+        }
+        Ok(())
     }
 }

@@ -1,6 +1,7 @@
 mod config;
+mod control;
 mod discovery;
-mod priority;
 
-pub use config::ProberConfig;
+pub use config::EgressConfig;
+pub use control::{Coverage, EgressControl, PathWeights};
 pub use discovery::FullNetworkDiscovery;

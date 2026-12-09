@@ -54,8 +54,8 @@ fn resolve_loopback_edges(
     }
 
     let mut path_id: hopr_api::ct::PathId = Default::default();
-    for (i, chunk) in path_bytes.chunks_exact(8).enumerate() {
-        path_id[i] = u64::from_le_bytes(chunk.try_into().expect("chunk is 8 bytes"));
+    for (i, chunk) in path_bytes.as_chunks::<8>().0.iter().enumerate() {
+        path_id[i] = u64::from_le_bytes(*chunk);
     }
 
     let me_val = crate::petgraph::path_id::encode(me);
@@ -92,11 +92,11 @@ fn resolve_loopback_edges(
         ) else {
             // Padding mid-path, a node removed while the probe was in flight, or a slot no node
             // claims. All three mean the sample cannot be attributed to a known edge.
-            tracing::warn!("loopback path slot does not resolve to a known node, cannot attribute");
+            tracing::trace!("loopback path slot does not resolve to a known node, cannot attribute");
             return None;
         };
         let Some(edge) = inner.graph.find_edge(from, to) else {
-            tracing::warn!(
+            tracing::trace!(
                 resolved = edges.len(),
                 expected = end_pos,
                 "loopback path edge missing from graph, cannot attribute"
@@ -167,7 +167,7 @@ fn resolve_round_trip_edges(
             crate::petgraph::path_id::resolve(inner, pair[0]),
             crate::petgraph::path_id::resolve(inner, pair[1]),
         ) else {
-            tracing::warn!("surb round-trip slot does not resolve to a known node, cannot attribute");
+            tracing::trace!("surb round-trip slot does not resolve to a known node, cannot attribute");
             return None;
         };
         // A missing edge means the path is stale; attributing the rest would credit edges the
@@ -184,7 +184,20 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
         *self.ticket_face_value.write() = Some(ticket_face_value);
     }
 
-    #[tracing::instrument(level = "debug", skip(self, update))]
+    fn record_node_health(&self, node: &hopr_api::OffchainPublicKey, health: f64) {
+        self.record_nodes_health(&[(*node, health)]);
+    }
+
+    fn record_nodes_health(&self, healths: &[(hopr_api::OffchainPublicKey, f64)]) {
+        let mut inner = self.inner.write();
+        for (node, health) in healths {
+            if let Some(idx) = inner.indices.get_by_left(node).copied() {
+                inner.set_node_health(idx, *health);
+            }
+        }
+    }
+
+    #[tracing::instrument(level = "trace", skip(self, update))]
     fn record_edge<N, P>(&self, update: MeasurableEdge<N, P>)
     where
         N: hopr_api::graph::MeasurablePeer + Send + Clone,
@@ -208,11 +221,11 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                     .unwrap_or_default()
                     .as_millis();
                 let Some(age_ms) = now_ms.checked_sub(telemetry.timestamp) else {
-                    tracing::debug!("surb round-trip timestamp in the future, dropping the report");
+                    tracing::trace!("surb round-trip timestamp in the future, dropping the report");
                     return;
                 };
                 if age_ms > crate::weight::surb_window().as_millis() {
-                    tracing::debug!(age_ms, "surb round-trip report older than the window, dropping it");
+                    tracing::trace!(age_ms, "surb round-trip report older than the window, dropping it");
                     return;
                 }
 
@@ -224,6 +237,14 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                 let Some(edges) = resolve_round_trip_edges(&inner, &self.me, &telemetry.paths) else {
                     return;
                 };
+                // Two edges (me -> X -> me) is one hop each way, which is what a neighbour ping's pong is. It
+                // needs no ticket, so a relay dropping what it should forward still answers, and its 1/1 would
+                // keep that relay's edge alive. A direct session reports the same two edges and is dropped
+                // with it: the telemetry cannot tell them apart.
+                if edges.len() == 2 {
+                    tracing::trace!("two-edge (one-hop) surb round-trip says nothing about relaying, dropping it");
+                    return;
+                }
 
                 // Every edge on the loop, unlike the loopback handler above which attributes to a
                 // single edge. That one is doing incremental latency tomography: it knows the rest
@@ -271,11 +292,11 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
 
                 let mut inner = self.inner.write();
                 let Some(_me_idx) = inner.indices.get_by_left(&self.me).copied() else {
-                    tracing::debug!("failed to resolve index of myself for loopback probe attribution");
+                    tracing::trace!("failed to resolve index of myself for loopback probe attribution");
                     return;
                 };
                 let Some(edges) = resolve_loopback_edges(&inner, &self.me, telemetry.path()) else {
-                    tracing::debug!("failed to resolve loopback path for probe attribution");
+                    tracing::trace!("failed to resolve loopback path for probe attribution");
                     return;
                 };
 
@@ -295,12 +316,12 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                     .unwrap_or_default()
                     .as_millis();
                 let Some(elapsed_ms) = now_ms.checked_sub(telemetry.timestamp()) else {
-                    tracing::debug!("loopback probe timestamp in the future, skipping attribution");
+                    tracing::trace!("loopback probe timestamp in the future, skipping attribution");
                     return;
                 };
                 let total_rtt = std::time::Duration::from_millis(elapsed_ms as u64);
                 if total_rtt > self.max_plausible_loopback_rtt {
-                    tracing::debug!(
+                    tracing::trace!(
                         rtt_ms = total_rtt.as_millis(),
                         "implausible loopback probe RTT, skipping attribution"
                     );
@@ -325,9 +346,30 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                             known_latency += lat;
                         }
                     } else {
-                        tracing::debug!("failed to find edge for loopback probe attribution");
+                        tracing::trace!("failed to find edge for loopback probe attribution");
                     }
                 }
+
+                // The loop returned over every edge on it, which is the evidence against a timeout on
+                // each. Only the target's latency is isolated above, so the others get a success with no
+                // latency: writing back the value an edge already carries would pin it. The edge back
+                // into `me` is credited too, though it is not a hop anyone chooses on the way out: it is
+                // the last edge of a return path, and a returned loop is the only unambiguous evidence it
+                // delivers. (A failed loop does not blame it, see below.) The target edge is skipped
+                // because it is recorded below; on a 2-hop loop it is also the first hop, and crediting
+                // it here would count the loop twice.
+                edges
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| i != target_idx)
+                    .for_each(|(_, &edge)| {
+                        let Some(weight) = inner.graph.edge_weight_mut(edge) else {
+                            tracing::warn!(?edge, "loopback edge vanished between resolution and crediting");
+                            return;
+                        };
+                        // A success must be recorded or the failures alone would make the edge look dead.
+                        weight.credit_loopback();
+                    });
 
                 // A saturating subtraction would turn "the known latencies already account for the
                 // whole round trip" into a measured zero — and a zero latency scores in the *fastest*
@@ -351,7 +393,7 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                             .graph
                             .edge_weight(edges[target_idx])
                             .and_then(|w| w.intermediate_qos().and_then(|q| q.average_latency()));
-                        tracing::debug!(
+                        tracing::trace!(
                             total_rtt_ms = total_rtt.as_millis(),
                             known_ms = known_latency.as_millis(),
                             "known latencies already account for the loopback RTT, no new latency to attribute"
@@ -374,7 +416,7 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                 if let Some(weight) = inner.graph.edge_weight_mut(edges[target_idx]) {
                     weight.record(EdgeWeightType::Intermediate(Ok(attributed_duration)));
                 } else {
-                    tracing::debug!("failed to find target edge for loopback probe attribution");
+                    tracing::trace!("failed to find target edge for loopback probe attribution");
                 }
             }
             MeasurableEdge::Probe(Err(hopr_api::graph::NetworkGraphError::ProbeNeighborTimeout(ref peer))) => {
@@ -401,11 +443,11 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
 
                 let mut inner = self.inner.write();
                 let Some(_me_idx) = inner.indices.get_by_left(&self.me).copied() else {
-                    tracing::debug!("failed to resolve index of myself");
+                    tracing::trace!("failed to resolve index of myself");
                     return;
                 };
                 let Some(edges) = resolve_loopback_edges(&inner, &self.me, telemetry.path()) else {
-                    tracing::debug!("failed to resolve loopback path for probe timeout, cannot attribute");
+                    tracing::trace!("failed to resolve loopback path for probe timeout, cannot attribute");
                     return;
                 };
 
@@ -420,6 +462,23 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                 if let Some(weight) = inner.graph.edge_weight_mut(edges[target_idx]) {
                     weight.record(EdgeWeightType::Intermediate(Err(())));
                 }
+
+                // Which relay on the loop dropped it is unknowable, so every edge on it takes the
+                // failure. A relay that sits on loops that never return loses ground on all of them,
+                // while a good relay also sits on loops that do return and credit it back, see the
+                // success branch. A relay that is not my neighbour can never be the last relay of a
+                // loop, so this is the only way an outcome reaches the edge into it. The edge back
+                // into `me` is left out, and so is the target edge, which recorded its failure above
+                // and would otherwise count this loop twice (on a 2-hop loop it is the first hop).
+                edges[..edges.len() - 1]
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| i != target_idx)
+                    .for_each(|(_, &edge)| {
+                        if let Some(weight) = inner.graph.edge_weight_mut(edge) {
+                            weight.record(EdgeWeightType::Intermediate(Err(())));
+                        }
+                    });
             }
             MeasurableEdge::Balance(update) => {
                 self.upsert_edge(&update.src, &update.dest, |obs: &mut Observations| {
@@ -443,7 +502,7 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
         }
     }
 
-    #[tracing::instrument(level = "debug", skip(self, update))]
+    #[tracing::instrument(level = "trace", skip(self, update))]
     fn record_node<N>(&self, update: N)
     where
         N: MeasurableNode + Clone + Send + Sync + 'static,
@@ -597,6 +656,82 @@ mod tests {
             // balancer over-mints -- so only movement away from the peak is meaningful.
             assert_in_delta!(rate, 1.0, 1e-9);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_two_edge_round_trip_should_credit_nothing() -> anyhow::Result<()> {
+        let me = pubkey_from(&SECRET_0);
+        let neighbour = pubkey_from(&SECRET_1);
+        let graph = ChannelGraph::new(me);
+        graph.add_node(neighbour);
+        graph.add_edge(&me, &neighbour)?;
+        graph.add_edge(&neighbour, &me)?;
+        let (me_i, neighbour_i) = (slot_of(&graph, &me), slot_of(&graph, &neighbour));
+
+        let paths = hopr_api::graph::ForwardAndReturnPath {
+            forward: [me_i, neighbour_i, 0, 0, 0],
+            reply: [neighbour_i, me_i, 0, 0, 0],
+        };
+        graph.record_edge::<TestNeighbor, TestPath>(hopr_api::graph::MeasurableEdge::Surb(surb(paths, 1, 1)));
+
+        for (src, dst) in [(me, neighbour), (neighbour, me)] {
+            let traffic = graph
+                .edge(&src, &dst)
+                .context("edge should exist")?
+                .intermediate_qos()
+                .and_then(|q| q.traffic_rate());
+            assert_eq!(traffic, None, "a pong must not read as relayed traffic");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_graph_should_reject_starvation_params_that_would_starve_every_relay_or_none() {
+        let me = pubkey_from(&SECRET_0);
+        for min_return_rate in [f64::NAN, f64::INFINITY, 0.0, -0.1, 1.5] {
+            let params = crate::StarvationParams {
+                min_loopbacks_for_rate: 3,
+                min_return_rate,
+            };
+            assert!(
+                ChannelGraph::new(me).with_starvation(params).is_err(),
+                "a return rate of {min_return_rate} must be rejected"
+            );
+        }
+        let params = crate::StarvationParams {
+            min_loopbacks_for_rate: 0,
+            min_return_rate: 0.5,
+        };
+        assert!(ChannelGraph::new(me).with_starvation(params).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_graph_should_hand_its_starvation_params_to_the_edges_it_creates() -> anyhow::Result<()> {
+        use hopr_api::graph::traits::{EdgeObservableWrite, EdgeWeightType};
+
+        let me = pubkey_from(&SECRET_0);
+        let other = pubkey_from(&SECRET_1);
+        // One loop in four returned: a quarter, under the half this graph asks of a relay.
+        let graph = ChannelGraph::new(me).with_starvation(crate::StarvationParams {
+            min_loopbacks_for_rate: 3,
+            min_return_rate: 0.5,
+        });
+        let graph = graph.map_err(|e| anyhow::anyhow!(e))?;
+        graph.add_node(other);
+        graph.add_edge(&me, &other)?;
+        graph.upsert_edge(&me, &other, |obs| {
+            obs.record(EdgeWeightType::Intermediate(Ok(std::time::Duration::from_millis(40))));
+            for _ in 0..3 {
+                obs.record(EdgeWeightType::Intermediate(Err(())));
+            }
+        });
+
+        let edge = graph.edge(&me, &other).context("edge should exist")?;
+        assert!(
+            edge.is_starved(),
+            "the graph's own params must reach the edges it creates"
+        );
         Ok(())
     }
 
@@ -1096,9 +1231,9 @@ mod tests {
             25
         );
 
-        // me→a should NOT have intermediate QoS from this probe
+        // me→a is credited too: the loop returned over it
         let obs_me_a = graph.edge(&me, &a).context("edge me→a should exist")?;
-        assert!(obs_me_a.intermediate_qos().is_none());
+        assert!(obs_me_a.intermediate_qos().is_some());
 
         Ok(())
     }
@@ -1136,11 +1271,11 @@ mod tests {
             25
         ); // no preceding intermediate latencies, so full RTT is attributed
 
-        // Earlier edges should NOT have intermediate QoS from this probe
+        // Earlier edges are credited too: the loop returned over them
         let obs_me_a = graph.edge(&me, &a).context("edge me→a should exist")?;
-        assert!(obs_me_a.intermediate_qos().is_none());
+        assert!(obs_me_a.intermediate_qos().is_some());
         let obs_a_b = graph.edge(&a, &b).context("edge a→b should exist")?;
-        assert!(obs_a_b.intermediate_qos().is_none());
+        assert!(obs_a_b.intermediate_qos().is_some());
 
         Ok(())
     }
@@ -1739,6 +1874,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn loopback_timeout_should_also_mark_the_first_hop_edge_as_failing() -> anyhow::Result<()> {
+        // A loop that never returns is evidence against the relay we chose as first hop, which the
+        // `edges[len - 2]` attribution never reaches: the first-hop decision reads me→a.
+        let me = pubkey_from(&SECRET_0);
+        let a = pubkey_from(&SECRET_1);
+        let b = pubkey_from(&SECRET_2);
+
+        let graph = ChannelGraph::new(me);
+        graph.add_node(a);
+        graph.add_node(b);
+        graph.add_edge(&me, &a)?;
+        graph.add_edge(&a, &b)?;
+        graph.add_edge(&b, &me)?;
+
+        for _ in 0..3 {
+            send_loopback_timeout(&graph, &[me, a, b, me]);
+        }
+
+        let obs = graph.edge(&me, &a).context("edge me→a should exist")?;
+        let qos = obs
+            .intermediate_qos()
+            .context("a loop through a that never returned must reach me→a")?;
+        assert_eq!(
+            qos.average_probe_rate(),
+            Some(0.0),
+            "every loop through a failed, so me→a is measured dead"
+        );
+        assert_eq!(qos.score(), Some(0.0), "a measured-dead edge scores zero, not absent");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn loopback_success_should_credit_the_first_hop_edge_without_moving_its_latency() -> anyhow::Result<()> {
+        // Failures alone would make a relay on lossy loops look dead. A returning loop is the
+        // counter-evidence, and it carries no latency for the first hop, so the edge's own
+        // latency (here its neighbor-probe RTT) is credited rather than the loop's total.
+        let me = pubkey_from(&SECRET_0);
+        let a = pubkey_from(&SECRET_1);
+        let b = pubkey_from(&SECRET_2);
+
+        let graph = ChannelGraph::new(me);
+        graph.add_node(a);
+        graph.add_node(b);
+        graph.add_edge(&me, &a)?;
+        graph.add_edge(&a, &b)?;
+        graph.add_edge(&b, &me)?;
+
+        graph.upsert_edge(&me, &a, |obs| {
+            use hopr_api::graph::traits::EdgeObservableWrite;
+            obs.record(hopr_api::graph::traits::EdgeWeightType::Immediate(Ok(
+                std::time::Duration::from_millis(60),
+            )));
+        });
+
+        send_loopback(&graph, &[me, a, b, me], 200);
+
+        let obs = graph.edge(&me, &a).context("edge me→a should exist")?;
+        let qos = obs.intermediate_qos().context("a returning loop must reach me→a")?;
+        assert_eq!(qos.average_probe_rate(), Some(1.0), "the loop through a returned");
+        assert_eq!(
+            qos.average_latency(),
+            None,
+            "a credit carries no timing: the ping's value must not be copied into the loop stream"
+        );
+        assert_eq!(
+            obs.immediate_qos()
+                .and_then(|q| q.average_latency())
+                .map(|l| l.as_millis()),
+            Some(60),
+            "and the ping keeps what it measured"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn loopback_timeout_should_record_failed_intermediate_on_target_edge() -> anyhow::Result<()> {
         // Loopback: me(0) → a(1) → b(2) → me(0)
         // PathId nodes: [me=0, a=1, b=2, me=0, 0]
@@ -1766,9 +1978,12 @@ mod tests {
             "failed probe should lower success rate"
         );
 
-        // me→a should NOT have intermediate QoS
+        // me→a, the first hop, is marked failing too
         let obs_me_a = graph.edge(&me, &a).context("edge me→a should exist")?;
-        assert!(obs_me_a.intermediate_qos().is_none());
+        let qos_me_a = obs_me_a
+            .intermediate_qos()
+            .context("first hop should record the failed loop")?;
+        assert!(qos_me_a.average_probe_rate().expect("probed") < 1.0);
 
         Ok(())
     }
@@ -1801,11 +2016,16 @@ mod tests {
         assert!(qos.average_latency().is_none());
         assert!(qos.average_probe_rate().expect("probed") < 1.0);
 
-        // Earlier edges should NOT have intermediate QoS
+        // Every edge on the loop takes the failure, except the one back into me
         let obs_me_a = graph.edge(&me, &a).context("edge me→a should exist")?;
-        assert!(obs_me_a.intermediate_qos().is_none());
+        assert!(obs_me_a.intermediate_qos().is_some());
         let obs_a_b = graph.edge(&a, &b).context("edge a→b should exist")?;
-        assert!(obs_a_b.intermediate_qos().is_none());
+        assert!(obs_a_b.intermediate_qos().is_some());
+        let obs_c_me = graph.edge(&c, &me).context("edge c→me should exist")?;
+        assert!(
+            obs_c_me.intermediate_qos().is_none(),
+            "the edge back into me is not a hop anyone chooses"
+        );
 
         Ok(())
     }
@@ -1853,6 +2073,140 @@ mod tests {
             "single-edge timeout should not produce intermediate measurement"
         );
 
+        Ok(())
+    }
+
+    #[derive(Clone)]
+    struct LogCounts {
+        level: tracing::Level,
+        events: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        spans: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl LogCounts {
+        fn new(level: tracing::Level) -> Self {
+            Self {
+                level,
+                events: Default::default(),
+                spans: Default::default(),
+            }
+        }
+
+        fn events(&self) -> usize {
+            self.events.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn spans(&self) -> usize {
+            self.spans.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl tracing::Subscriber for LogCounts {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= self.level
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            let id = self.spans.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            tracing::span::Id::from_u64(id as u64)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, _: &tracing::Event<'_>) {
+            self.events.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn routine_and_stale_reports_do_not_flood_info_or_debug() -> anyhow::Result<()> {
+        use hopr_api::graph::traits::EdgeNetworkObservableRead;
+        for level in [tracing::Level::INFO, tracing::Level::DEBUG] {
+            let logs = LogCounts::new(level);
+            let _subscriber = tracing::subscriber::set_default(logs.clone());
+            let (graph, exit, relay, me) = round_trip_graph()?;
+            let paths = hopr_api::graph::ForwardAndReturnPath {
+                forward: [slot_of(&graph, &me), slot_of(&graph, &exit), 0, 0, 0],
+                reply: [
+                    slot_of(&graph, &exit),
+                    slot_of(&graph, &relay),
+                    slot_of(&graph, &me),
+                    0,
+                    0,
+                ],
+            };
+            // Nodes/edges may disappear while their probes or SURB reports are in flight.
+            graph.remove_node(&relay);
+            for _ in 0..1000 {
+                graph.record_edge::<TestNeighbor, TestPath>(MeasurableEdge::Probe(Err(
+                    NetworkGraphError::ProbeNeighborTimeout(Box::new(exit)),
+                )));
+                graph.record_edge::<TestNeighbor, TestPath>(MeasurableEdge::ConnectionStatus {
+                    peer: exit,
+                    connected: false,
+                });
+                graph.record_edge::<TestNeighbor, TestPath>(MeasurableEdge::Balance(Box::new(
+                    hopr_api::graph::EdgeBalanceUpdate {
+                        src: me,
+                        dest: exit,
+                        balance: Some(1000u64.into()),
+                    },
+                )));
+                graph.record_edge::<TestNeighbor, TestPath>(MeasurableEdge::Surb(surb_stamped(paths, 4, 3, 0)));
+                graph.record_edge::<TestNeighbor, TestPath>(MeasurableEdge::Surb(surb_stamped(paths, 4, 3, u128::MAX)));
+                graph.record_edge::<TestNeighbor, TestPath>(MeasurableEdge::Surb(surb(paths, 4, 3)));
+                send_loopback_timeout(&graph, &[me, exit, relay, me]);
+            }
+            assert_eq!(logs.events(), 0, "per-report events leaked at {level}");
+            assert_eq!(logs.spans(), 0, "per-report spans leaked at {level}");
+            // The existing read API still exposes the fields needed by a node snapshot.
+            let observation = graph.edge(&me, &exit).context("local edge")?;
+            let immediate = observation.immediate_qos().context("immediate observations")?;
+            assert_eq!(immediate.is_connected(), Some(false));
+            assert_eq!(immediate.average_probe_rate(), Some(0.0));
+            assert_eq!(
+                observation.intermediate_qos().and_then(|q| q.balance()),
+                Some(1000u64.into())
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn trace_preserves_report_details_and_debug_preserves_malformed_path_warnings() -> anyhow::Result<()> {
+        let (graph, exit, relay, me) = round_trip_graph()?;
+        let paths = hopr_api::graph::ForwardAndReturnPath {
+            forward: [slot_of(&graph, &me), slot_of(&graph, &exit), 0, 0, 0],
+            reply: [
+                slot_of(&graph, &exit),
+                slot_of(&graph, &relay),
+                slot_of(&graph, &me),
+                0,
+                0,
+            ],
+        };
+        let trace = LogCounts::new(tracing::Level::TRACE);
+        tracing::subscriber::with_default(trace.clone(), || {
+            graph.record_edge::<TestNeighbor, TestPath>(MeasurableEdge::Surb(surb_stamped(paths, 4, 3, u128::MAX)));
+        });
+        if tracing::level_filters::STATIC_MAX_LEVEL >= tracing::level_filters::LevelFilter::TRACE {
+            assert!(trace.events() > 0);
+            assert!(trace.spans() > 0);
+        }
+        let debug = LogCounts::new(tracing::Level::DEBUG);
+        tracing::subscriber::with_default(debug.clone(), || {
+            let mut invalid = paths;
+            invalid.forward[0] = slot_of(&graph, &exit);
+            graph.record_edge::<TestNeighbor, TestPath>(MeasurableEdge::Surb(surb(invalid, 4, 3)));
+        });
+        assert_eq!(debug.events(), 1, "malformed path warning should remain visible");
+        assert_eq!(debug.spans(), 0);
         Ok(())
     }
 }

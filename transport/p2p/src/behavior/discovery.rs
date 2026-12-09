@@ -12,11 +12,12 @@ use futures::{
     FutureExt,
     stream::{BoxStream, Stream, StreamExt},
 };
+use hopr_api::{Multiaddr, PeerId};
+use hopr_utils::network_types::prelude::is_public_address;
 use libp2p::{
-    Multiaddr, PeerId,
     core::Endpoint,
     swarm::{
-        ConnectionDenied, ConnectionId, DialFailure, NetworkBehaviour, ToSwarm, dial_opts::DialOpts,
+        ConnectionDenied, ConnectionId, DialError, DialFailure, NetworkBehaviour, ToSwarm, dial_opts::DialOpts,
         dummy::ConnectionHandler,
     },
 };
@@ -67,6 +68,7 @@ fn initial_backoff() -> backon::ExponentialBackoff {
         .with_max_delay(std::time::Duration::from_secs(120))
         .with_factor(1.5)
         .with_jitter()
+        .without_max_times()
         .build()
 }
 
@@ -80,15 +82,20 @@ pub struct Behaviour {
         >,
     >,
     bootstrap_peers: HashMap<PeerId, Vec<Multiaddr>>,
+    /// When `false`, announced addresses that are not publicly routable are dropped.
+    allow_private_addresses: bool,
     connected_peers: HashMap<PeerId, usize>,
     next_dial_attempts: BinaryHeap<Reverse<Delayed<PeerId>>>,
+    /// Mirrors the peers currently in `next_dial_attempts` for O(1) membership
+    /// checks, so a batch of first announcements does not perform O(n²) heap scans.
+    queued_dials: std::collections::HashSet<PeerId>,
     not_connected_peers: HashMap<PeerId, backon::ExponentialBackoff>,
     /// Wakes `poll` when the earliest scheduled dial falls due; nothing else would.
     next_dial_timer: Option<(std::time::Instant, futures_timer::Delay)>,
 }
 
 impl Behaviour {
-    pub fn new<T>(me: PeerId, external_discovery_events: T) -> Self
+    pub fn new<T>(me: PeerId, external_discovery_events: T, allow_private_addresses: bool) -> Self
     where
         T: Stream<Item = PeerDiscovery> + Send + 'static,
     {
@@ -96,20 +103,61 @@ impl Behaviour {
             me,
             events: Box::pin(external_discovery_events),
             bootstrap_peers: HashMap::new(),
+            allow_private_addresses,
             pending_events: VecDeque::new(),
             connected_peers: HashMap::new(),
             next_dial_attempts: BinaryHeap::with_capacity(1500),
+            queued_dials: std::collections::HashSet::with_capacity(1500),
             not_connected_peers: HashMap::new(),
             next_dial_timer: None,
         }
     }
 
+    /// Drops announced addresses this node must not dial.
+    ///
+    /// Announcements arrive from the chain and are therefore attacker-controlled: dialing
+    /// a loopback, link-local, or private address turns connect success or failure into an
+    /// internal reachability oracle for that `host:port`.
+    fn dialable_addresses(&self, peer: PeerId, multiaddresses: Vec<Multiaddr>) -> Vec<Multiaddr> {
+        multiaddresses
+            .into_iter()
+            .filter(|multiaddress| {
+                let keep = self.allow_private_addresses || is_public_address(multiaddress);
+                if !keep {
+                    tracing::trace!(%peer, %multiaddress, "Private/local announced peer address ignored");
+                }
+                keep
+            })
+            .collect()
+    }
+
+    fn has_known_address(&self, peer: &PeerId) -> bool {
+        self.bootstrap_peers
+            .get(peer)
+            .is_some_and(|addresses| !addresses.is_empty())
+    }
+
+    fn has_scheduled_dial(&self, peer: &PeerId) -> bool {
+        self.queued_dials.contains(peer)
+    }
+
+    fn cancel_dial(&mut self, peer: &PeerId) {
+        self.not_connected_peers.remove(peer);
+        self.queued_dials.remove(peer);
+        self.next_dial_attempts.retain(|entry| entry.0.item != *peer);
+    }
+
     fn schedule_dial_with(&mut self, peer: PeerId, mut backoff: backon::ExponentialBackoff) {
+        if !self.has_known_address(&peer) || self.has_scheduled_dial(&peer) {
+            return;
+        }
+
         let duration = backoff.next().unwrap_or_else(|| {
             tracing::debug!(%peer, "failed to get next backoff duration, using 10s");
             std::time::Duration::from_secs(10)
         });
         self.not_connected_peers.insert(peer, backoff);
+        self.queued_dials.insert(peer);
         self.next_dial_attempts.push(Reverse(Delayed {
             release_at: std::time::Instant::now() + duration,
             item: peer,
@@ -152,9 +200,9 @@ impl NetworkBehaviour for Behaviour {
     fn handle_established_inbound_connection(
         &mut self,
         connection_id: libp2p::swarm::ConnectionId,
-        peer: libp2p::PeerId,
-        local_addr: &libp2p::Multiaddr,
-        remote_addr: &libp2p::Multiaddr,
+        peer: PeerId,
+        local_addr: &Multiaddr,
+        remote_addr: &Multiaddr,
     ) -> Result<libp2p::swarm::THandler<Self>, libp2p::swarm::ConnectionDenied> {
         Some(Self::ConnectionHandler {}).ok_or_else(|| {
             libp2p::swarm::ConnectionDenied::new(crate::errors::P2PError::Logic(format!(
@@ -199,8 +247,8 @@ impl NetworkBehaviour for Behaviour {
     fn handle_established_outbound_connection(
         &mut self,
         connection_id: libp2p::swarm::ConnectionId,
-        peer: libp2p::PeerId,
-        addr: &libp2p::Multiaddr,
+        peer: PeerId,
+        addr: &Multiaddr,
         role_override: libp2p::core::Endpoint,
         port_use: libp2p::core::transport::PortUse,
     ) -> Result<libp2p::swarm::THandler<Self>, libp2p::swarm::ConnectionDenied> {
@@ -217,7 +265,7 @@ impl NetworkBehaviour for Behaviour {
         match event {
             libp2p::swarm::FromSwarm::ConnectionEstablished(data) => {
                 *self.connected_peers.entry(data.peer_id).or_insert(0) += 1;
-                self.not_connected_peers.remove(&data.peer_id);
+                self.cancel_dial(&data.peer_id);
             }
             libp2p::swarm::FromSwarm::ConnectionClosed(data) => {
                 let v = self.connected_peers.entry(data.peer_id).or_insert(0);
@@ -241,12 +289,17 @@ impl NetworkBehaviour for Behaviour {
                 tracing::debug!(?peer_id, %error, "Failed to dial peer");
 
                 // on a failed dial get the next scheduled dial using the backoff,
-                // but only if the peer hasn't already connected via an inbound
-                // connection that raced with our outbound dial attempt.
+                // but only if the peer isn't connected, has a known address, the
+                // failure is transient (not `DialError::NoAddresses`), and no dial
+                // is already queued; otherwise cancel any pending retry until the
+                // peer is announced again.
                 if let Some(peer) = peer_id {
-                    if self.connected_peers.contains_key(&peer) {
-                        self.not_connected_peers.remove(&peer);
-                    } else {
+                    if self.connected_peers.contains_key(&peer)
+                        || matches!(error, DialError::NoAddresses)
+                        || !self.has_known_address(&peer)
+                    {
+                        self.cancel_dial(&peer);
+                    } else if !self.has_scheduled_dial(&peer) {
                         let backoff = self.not_connected_peers.remove(&peer).unwrap_or_else(|| {
                             tracing::debug!(%peer, "no backoff for a failed dial, creating new backoff");
                             initial_backoff()
@@ -261,7 +314,7 @@ impl NetworkBehaviour for Behaviour {
 
     fn on_connection_handler_event(
         &mut self,
-        _peer_id: libp2p::PeerId,
+        _peer_id: PeerId,
         _connection_id: libp2p::swarm::ConnectionId,
         _event: libp2p::swarm::THandlerOutEvent<Self>,
     ) {
@@ -287,6 +340,8 @@ impl NetworkBehaviour for Behaviour {
                 && peer != self.me
             {
                 tracing::debug!(%peer, addresses = ?&multiaddresses, "Announcement");
+
+                let multiaddresses = self.dialable_addresses(peer, multiaddresses);
 
                 for multiaddress in &multiaddresses {
                     self.pending_events.push_back(ToSwarm::NewExternalAddrOfPeer {
@@ -328,15 +383,32 @@ impl NetworkBehaviour for Behaviour {
                 .expect("The value should be present within the same access")
                 .0
                 .item;
+            // The entry has left the heap: dispatched, skipped, or cancelled below.
+            self.queued_dials.remove(&peer);
 
             // Skip stale entries (peer reconnected or was otherwise unscheduled)
             if !self.not_connected_peers.contains_key(&peer) {
                 continue;
             }
 
+            // Dial only the addresses HOPR discovery announced for this peer. Passing
+            // explicit addresses leaves `extend_addresses_through_behaviour` at its
+            // default of `false`, so other behaviours (e.g. autonat's address cache,
+            // which may hold a peer-advertised loopback address pointing at us) cannot
+            // inject additional dial targets.
+            //
+            // A scheduled peer always has a non-empty `bootstrap_peers` entry
+            // (`schedule_dial_with` enforces `has_known_address`). Guard the invariant
+            // anyway: dialing with an empty address set would fail `NoAddresses` and be
+            // silently cancelled, so surface it as a warning and drop the schedule.
+            let Some(addresses) = self.bootstrap_peers.get(&peer).cloned().filter(|a| !a.is_empty()) else {
+                tracing::warn!(%peer, "scheduled dial for a peer without a known address, dropping schedule");
+                self.cancel_dial(&peer);
+                continue;
+            };
             tracing::trace!(%peer, "attempting a new dial attempt item");
             self.pending_events.push_back(ToSwarm::Dial {
-                opts: DialOpts::peer_id(peer).build(),
+                opts: DialOpts::peer_id(peer).addresses(addresses).build(),
             });
         }
 
@@ -351,20 +423,40 @@ impl NetworkBehaviour for Behaviour {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context;
     use futures::stream;
     use libp2p::{
-        Multiaddr,
         core::{ConnectedPoint, Endpoint},
         swarm::{
-            ConnectionId, DialError, FromSwarm,
+            ConnectionId, FromSwarm,
             behaviour::{ConnectionClosed, ConnectionEstablished, DialFailure},
         },
     };
 
     use super::*;
 
+    const PUBLIC_ADDRESS: &str = "/ip4/8.8.8.8/tcp/9000";
+    const LOOPBACK_ADDRESS: &str = "/ip4/127.0.0.1/tcp/9000";
+    const LINK_LOCAL_ADDRESS: &str = "/ip4/169.254.169.254/tcp/9000";
+
     fn make_behaviour() -> Behaviour {
-        Behaviour::new(PeerId::random(), stream::empty())
+        Behaviour::new(PeerId::random(), stream::empty(), false)
+    }
+
+    /// Behaviour that accepts private addresses, as configured for local test clusters.
+    fn make_permissive_behaviour<T>(events: T) -> Behaviour
+    where
+        T: Stream<Item = PeerDiscovery> + Send + 'static,
+    {
+        Behaviour::new(PeerId::random(), events, true)
+    }
+
+    fn parse_multiaddress(multiaddress: &str) -> Multiaddr {
+        multiaddress.parse().expect("valid multiaddress literal")
+    }
+
+    fn noop_context() -> std::task::Context<'static> {
+        std::task::Context::from_waker(std::task::Waker::noop())
     }
 
     fn connected_point() -> ConnectedPoint {
@@ -397,11 +489,10 @@ mod tests {
         }));
     }
 
-    fn simulate_dial_failure(b: &mut Behaviour, peer: PeerId) {
-        let error = DialError::NoAddresses;
+    fn simulate_dial_failure(b: &mut Behaviour, peer: PeerId, error: &DialError) {
         b.on_swarm_event(FromSwarm::DialFailure(DialFailure {
             peer_id: Some(peer),
-            error: &error,
+            error,
             connection_id: ConnectionId::new_unchecked(0),
         }));
     }
@@ -414,6 +505,29 @@ mod tests {
         if !b.connected_peers.contains_key(&peer) && !b.not_connected_peers.contains_key(&peer) {
             b.schedule_dial_with(peer, initial_backoff());
         }
+    }
+
+    #[test]
+    fn initial_backoff_continues_at_max_delay() {
+        let max_delay = std::time::Duration::from_secs(120);
+        let delays = initial_backoff().take(20).collect::<Vec<_>>();
+
+        assert_eq!(
+            delays.len(),
+            20,
+            "peer discovery backoff must not stop producing delays"
+        );
+
+        let mut base_delay = std::time::Duration::from_secs(3);
+        for (attempt, delay) in delays.into_iter().enumerate() {
+            assert!(
+                delay >= base_delay && delay < base_delay.saturating_mul(2),
+                "attempt {attempt} delay {delay:?} must include jitter based on {base_delay:?}"
+            );
+            base_delay = base_delay.mul_f32(1.5).min(max_delay);
+        }
+
+        assert_eq!(base_delay, max_delay);
     }
 
     // ── regression: announce must not re-enqueue dial for a connected peer ──
@@ -468,28 +582,274 @@ mod tests {
         // Peer connects inbound while our outbound dial is in flight.
         simulate_established(&mut b, peer);
         // Outbound dial fails after the inbound connection is up.
-        simulate_dial_failure(&mut b, peer);
+        simulate_dial_failure(&mut b, peer, &DialError::NoAddresses);
 
         assert!(
             !b.not_connected_peers.contains_key(&peer),
             "DialFailure for an already-connected peer must not re-enqueue a dial"
         );
+        assert!(
+            b.next_dial_attempts.iter().all(|entry| entry.0.item != peer),
+            "DialFailure for an already-connected peer must cancel queued dials"
+        );
     }
 
-    /// A dial failure for a peer that is genuinely not connected must reschedule.
+    /// A transient dial failure for a known peer that is genuinely not connected must reschedule.
     #[test]
     fn dial_failure_reschedules_genuinely_disconnected_peer() {
         let mut b = make_behaviour();
         let peer = PeerId::random();
+        let address = "/ip4/127.0.0.1/tcp/9000".parse().unwrap();
 
-        // Queue the peer for dialing (as if it was announced but never connected).
+        b.bootstrap_peers.insert(peer, vec![address]);
+        // Keep the backoff as it would be while the emitted dial is in flight.
         b.not_connected_peers.insert(peer, initial_backoff());
-        simulate_dial_failure(&mut b, peer);
+        simulate_dial_failure(&mut b, peer, &DialError::Transport(vec![]));
 
         assert!(
             b.not_connected_peers.contains_key(&peer),
             "DialFailure for a disconnected peer must reschedule a dial attempt"
         );
+        assert_eq!(b.next_dial_attempts.len(), 1);
+    }
+
+    #[test]
+    fn dial_failure_without_address_does_not_schedule_retry() {
+        let mut b = make_behaviour();
+        let peer = PeerId::random();
+
+        simulate_dial_failure(&mut b, peer, &DialError::Transport(vec![]));
+
+        assert!(!b.not_connected_peers.contains_key(&peer));
+        assert!(b.next_dial_attempts.is_empty());
+    }
+
+    #[test]
+    fn no_addresses_dial_failure_cancels_retry_until_announce() {
+        let peer = PeerId::random();
+        let address: Multiaddr = "/ip4/127.0.0.1/tcp/9000".parse().unwrap();
+        let (announcements_tx, announcements_rx) = futures::channel::mpsc::unbounded();
+        let mut b = make_permissive_behaviour(announcements_rx);
+
+        b.not_connected_peers.insert(peer, initial_backoff());
+        b.next_dial_attempts.push(Reverse(Delayed {
+            release_at: std::time::Instant::now(),
+            item: peer,
+        }));
+
+        simulate_dial_failure(&mut b, peer, &DialError::NoAddresses);
+
+        assert!(!b.not_connected_peers.contains_key(&peer));
+        assert!(b.next_dial_attempts.is_empty());
+
+        announcements_tx
+            .unbounded_send(PeerDiscovery::Announce(peer, vec![address]))
+            .unwrap();
+        let waker = futures::task::noop_waker_ref();
+        let mut cx = std::task::Context::from_waker(waker);
+        let _ = b.poll(&mut cx);
+
+        assert!(b.not_connected_peers.contains_key(&peer));
+        assert_eq!(b.next_dial_attempts.len(), 1);
+    }
+
+    // ── regression hoprnet/hoprnet#8588: private announced addresses must not be dialed ──
+
+    /// Chain announcements are attacker-controlled, so a private-only announcement must
+    /// leave no trace: the dial outcome would otherwise reveal internal reachability.
+    #[test]
+    fn discovery_should_ignore_private_announcement_when_private_addresses_disallowed() -> anyhow::Result<()> {
+        let (announcements_tx, announcements_rx) = futures::channel::mpsc::unbounded();
+        let mut b = Behaviour::new(PeerId::random(), announcements_rx, false);
+        let peer = PeerId::random();
+
+        announcements_tx
+            .unbounded_send(PeerDiscovery::Announce(
+                peer,
+                vec![
+                    parse_multiaddress(LOOPBACK_ADDRESS),
+                    parse_multiaddress(LINK_LOCAL_ADDRESS),
+                ],
+            ))
+            .context("announcement channel must accept the event")?;
+
+        let mut cx = noop_context();
+        assert!(
+            b.poll(&mut cx).is_pending(),
+            "a private-only announcement must not emit any swarm event"
+        );
+        assert!(
+            !b.has_known_address(&peer),
+            "a private-only announcement must not be stored"
+        );
+        assert!(
+            !b.not_connected_peers.contains_key(&peer),
+            "a private-only announcement must not schedule a dial"
+        );
+        assert!(b.next_dial_attempts.is_empty(), "no dial attempt may be queued");
+        Ok(())
+    }
+
+    /// A mixed announcement keeps and dials only the public addresses.
+    #[test]
+    fn discovery_should_keep_only_public_addresses_when_announcement_is_mixed() -> anyhow::Result<()> {
+        let (announcements_tx, announcements_rx) = futures::channel::mpsc::unbounded();
+        let mut b = Behaviour::new(PeerId::random(), announcements_rx, false);
+        let peer = PeerId::random();
+        let public_address = parse_multiaddress(PUBLIC_ADDRESS);
+
+        announcements_tx
+            .unbounded_send(PeerDiscovery::Announce(
+                peer,
+                vec![parse_multiaddress(LOOPBACK_ADDRESS), public_address.clone()],
+            ))
+            .context("announcement channel must accept the event")?;
+
+        let mut cx = noop_context();
+        match b.poll(&mut cx) {
+            std::task::Poll::Ready(ToSwarm::NewExternalAddrOfPeer { peer_id, address }) => {
+                assert_eq!(peer_id, peer);
+                assert_eq!(
+                    address, public_address,
+                    "only the public address may be announced to the swarm"
+                );
+            }
+            _ => panic!("expected the public address to be announced to the swarm"),
+        }
+
+        assert_eq!(
+            b.bootstrap_peers.get(&peer),
+            Some(&vec![public_address]),
+            "only the public address may be stored for dialing"
+        );
+        assert!(
+            b.not_connected_peers.contains_key(&peer),
+            "a peer with a public address must be queued for dialing"
+        );
+        assert!(
+            b.pending_events.is_empty(),
+            "the private address must not be emitted as a peer address"
+        );
+        Ok(())
+    }
+
+    /// Local test clusters allow private addresses, so announcements must still be dialed.
+    #[test]
+    fn discovery_should_dial_private_announcement_when_private_addresses_allowed() -> anyhow::Result<()> {
+        let (announcements_tx, announcements_rx) = futures::channel::mpsc::unbounded();
+        let mut b = make_permissive_behaviour(announcements_rx);
+        let peer = PeerId::random();
+        let loopback_address = parse_multiaddress(LOOPBACK_ADDRESS);
+
+        announcements_tx
+            .unbounded_send(PeerDiscovery::Announce(peer, vec![loopback_address.clone()]))
+            .context("announcement channel must accept the event")?;
+
+        let mut cx = noop_context();
+        assert!(
+            matches!(
+                b.poll(&mut cx),
+                std::task::Poll::Ready(ToSwarm::NewExternalAddrOfPeer { .. })
+            ),
+            "the private address must be announced to the swarm"
+        );
+        assert_eq!(
+            b.bootstrap_peers.get(&peer),
+            Some(&vec![loopback_address]),
+            "the private address must be stored for dialing"
+        );
+
+        // Make the scheduled dial due immediately instead of waiting out the backoff.
+        let mut next_dial = b.next_dial_attempts.pop().context("a dial must be scheduled")?.0;
+        next_dial.release_at = std::time::Instant::now();
+        b.next_dial_attempts.push(Reverse(next_dial));
+
+        match b.poll(&mut cx) {
+            std::task::Poll::Ready(ToSwarm::Dial { opts }) => assert_eq!(opts.get_peer_id(), Some(peer)),
+            _ => panic!("expected a dial for the announced private peer"),
+        }
+        Ok(())
+    }
+
+    /// Stream protocols asking for a peer's addresses must not receive filtered ones either.
+    #[test]
+    fn discovery_should_offer_only_public_addresses_when_private_addresses_disallowed() -> anyhow::Result<()> {
+        let (announcements_tx, announcements_rx) = futures::channel::mpsc::unbounded();
+        let mut b = Behaviour::new(PeerId::random(), announcements_rx, false);
+        let peer = PeerId::random();
+        let public_address = parse_multiaddress(PUBLIC_ADDRESS);
+
+        announcements_tx
+            .unbounded_send(PeerDiscovery::Announce(
+                peer,
+                vec![parse_multiaddress(LOOPBACK_ADDRESS), public_address.clone()],
+            ))
+            .context("announcement channel must accept the event")?;
+
+        let mut cx = noop_context();
+        let _ = b.poll(&mut cx);
+
+        let offered = b
+            .handle_pending_outbound_connection(ConnectionId::new_unchecked(0), Some(peer), &[], Endpoint::Dialer)
+            .expect("outbound connections are not denied by discovery");
+
+        assert_eq!(
+            offered,
+            vec![public_address],
+            "only the public address may be offered for outbound connections"
+        );
+        Ok(())
+    }
+
+    // ── regression #31: dials carry only announced addresses ────────────────
+
+    /// Smoke test: a scheduled dial for a peer with a known announced address is
+    /// emitted for that peer.
+    ///
+    /// This does not, on its own, guard the #31 fix: `DialOpts` addresses and the
+    /// `extend_addresses_through_behaviour` flag are `pub(crate)` to libp2p-swarm,
+    /// so the address set this test cares about is not inspectable here. The fix's
+    /// guarantee rests on that flag defaulting to `false` when explicit addresses
+    /// are supplied (libp2p-swarm 0.47.1); the reconnection path is covered
+    /// end-to-end by `disconnected_peer_reconnects_via_announced_address`.
+    #[test]
+    fn scheduled_dial_with_address_emits_dial_for_peer() {
+        let mut b = make_behaviour();
+        let peer = PeerId::random();
+        let address: Multiaddr = "/ip4/127.0.0.1/tcp/9000".parse().unwrap();
+
+        b.bootstrap_peers.insert(peer, vec![address]);
+        b.not_connected_peers.insert(peer, initial_backoff());
+        b.next_dial_attempts.push(Reverse(Delayed {
+            release_at: std::time::Instant::now(),
+            item: peer,
+        }));
+
+        let waker = futures::task::noop_waker_ref();
+        let mut cx = std::task::Context::from_waker(waker);
+
+        match b.poll(&mut cx) {
+            std::task::Poll::Ready(ToSwarm::Dial { opts }) => {
+                assert_eq!(opts.get_peer_id(), Some(peer));
+            }
+            _ => panic!("expected a Dial for the scheduled peer"),
+        }
+    }
+
+    #[test]
+    fn repeated_dial_failures_leave_one_pending_retry() {
+        let mut b = make_behaviour();
+        let peer = PeerId::random();
+        let address = "/ip4/127.0.0.1/tcp/9000".parse().unwrap();
+
+        b.bootstrap_peers.insert(peer, vec![address]);
+        b.not_connected_peers.insert(peer, initial_backoff());
+
+        simulate_dial_failure(&mut b, peer, &DialError::Transport(vec![]));
+        simulate_dial_failure(&mut b, peer, &DialError::Transport(vec![]));
+
+        assert!(b.not_connected_peers.contains_key(&peer));
+        assert_eq!(b.next_dial_attempts.len(), 1);
     }
 
     // ── regression: repeated announces for disconnected peer must not accumulate ──
@@ -528,7 +888,9 @@ mod tests {
     fn connection_closed_schedules_reconnect() {
         let mut b = make_behaviour();
         let peer = PeerId::random();
+        let address = "/ip4/127.0.0.1/tcp/9000".parse().unwrap();
 
+        b.bootstrap_peers.insert(peer, vec![address]);
         simulate_established(&mut b, peer);
         simulate_closed(&mut b, peer, 0);
 
@@ -536,6 +898,18 @@ mod tests {
             b.not_connected_peers.contains_key(&peer),
             "after disconnect with no remaining connections, peer must be queued for reconnect"
         );
+    }
+
+    #[test]
+    fn connection_closed_without_address_does_not_schedule_reconnect() {
+        let mut b = make_behaviour();
+        let peer = PeerId::random();
+
+        simulate_established(&mut b, peer);
+        simulate_closed(&mut b, peer, 0);
+
+        assert!(!b.not_connected_peers.contains_key(&peer));
+        assert!(b.next_dial_attempts.is_empty());
     }
 
     #[test]
@@ -565,10 +939,13 @@ mod tests {
         }
 
         let mut b = make_behaviour();
+        let peer = PeerId::random();
+        b.bootstrap_peers
+            .insert(peer, vec!["/ip4/127.0.0.1/tcp/9000".parse().unwrap()]);
         let backoff = backon::ExponentialBuilder::new()
             .with_min_delay(std::time::Duration::from_millis(100))
             .build();
-        b.schedule_dial_with(PeerId::random(), backoff);
+        b.schedule_dial_with(peer, backoff);
 
         let flag = std::sync::Arc::new(WakeFlag(false.into()));
         let waker = std::task::Waker::from(flag.clone());

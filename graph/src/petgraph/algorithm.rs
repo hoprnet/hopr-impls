@@ -113,6 +113,98 @@ where
     C: Clone + PartialOrd + 'a,
     F: Fn(C, &<<G as IntoEdgeReferences>::EdgeRef as EdgeRef>::Weight, usize) -> C + 'a,
 {
+    all_simple_paths_multi_where(
+        graph,
+        from,
+        to,
+        excluded_nodes,
+        min_intermediate_nodes,
+        max_intermediate_nodes,
+        initial_cost,
+        min_cost,
+        cost_fn,
+        |_| true,
+    )
+}
+
+/// As [`all_simple_paths_multi`], but an edge for which `edge_allowed` is `false` is never walked.
+///
+/// A filter rather than a rejecting cost: the cost type is generic, so there is no value to return
+/// that is certain to fall below `min_cost`.
+#[allow(clippy::too_many_arguments)]
+pub fn all_simple_paths_multi_where<'a, TargetColl, G, S, F, C, P>(
+    graph: G,
+    from: G::NodeId,
+    to: &'a HashSet<G::NodeId, S>,
+    excluded_nodes: Option<&'a HashSet<G::NodeId, S>>,
+    min_intermediate_nodes: usize,
+    max_intermediate_nodes: Option<usize>,
+    initial_cost: C,
+    min_cost: Option<C>,
+    cost_fn: F,
+    edge_allowed: P,
+) -> impl Iterator<Item = (TargetColl, C)> + 'a
+where
+    G: NodeCount + IntoEdgesDirected + 'a,
+    <G as IntoEdgesDirected>::EdgesDirected: 'a,
+    G::NodeId: Eq + Hash,
+    TargetColl: FromIterator<G::NodeId>,
+    S: BuildHasher + Default,
+    C: Clone + PartialOrd + 'a,
+    F: Fn(C, &<<G as IntoEdgeReferences>::EdgeRef as EdgeRef>::Weight, usize) -> C + 'a,
+    P: Fn(&<<G as IntoEdgeReferences>::EdgeRef as EdgeRef>::Weight) -> bool + 'a,
+{
+    all_simple_paths_multi_observed(
+        graph,
+        from,
+        to,
+        excluded_nodes,
+        min_intermediate_nodes,
+        max_intermediate_nodes,
+        initial_cost,
+        min_cost,
+        move |c, w, i, _, _| cost_fn(c, w, i),
+        edge_allowed,
+        |_, _, _| {},
+    )
+}
+
+/// Decisions made by the DFS, not inferred later from graph state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BranchDecision {
+    Cycle,
+    Excluded,
+    BelowMinimum,
+    TargetTooEarly,
+    DepthLimit,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn all_simple_paths_multi_observed<'a, TargetColl, G, S, F, C, P, O>(
+    graph: G,
+    from: G::NodeId,
+    to: &'a HashSet<G::NodeId, S>,
+    excluded_nodes: Option<&'a HashSet<G::NodeId, S>>,
+    min_intermediate_nodes: usize,
+    max_intermediate_nodes: Option<usize>,
+    initial_cost: C,
+    min_cost: Option<C>,
+    cost_fn: F,
+    edge_allowed: P,
+    mut observe: O,
+) -> impl Iterator<Item = (TargetColl, C)> + 'a
+where
+    G: NodeCount + IntoEdgesDirected + 'a,
+    <G as IntoEdgesDirected>::EdgesDirected: 'a,
+    G::NodeId: Eq + Hash,
+    TargetColl: FromIterator<G::NodeId>,
+    S: BuildHasher + Default,
+    C: Clone + PartialOrd + 'a,
+    F: Fn(C, &<<G as IntoEdgeReferences>::EdgeRef as EdgeRef>::Weight, usize, G::NodeId, G::NodeId) -> C + 'a,
+    P: Fn(&<<G as IntoEdgeReferences>::EdgeRef as EdgeRef>::Weight) -> bool + 'a,
+    O: FnMut(&IndexSet<G::NodeId, S>, &<G as IntoEdgeReferences>::EdgeRef, BranchDecision) + 'a,
+{
     let max_nodes = if let Some(l) = max_intermediate_nodes {
         l + 2
     } else {
@@ -142,18 +234,35 @@ where
                 // Excluded nodes checked separately — not inserted into `visited` — so they
                 // never appear in the yielded path. Excluding `from` is a no-op since it's
                 // already in `visited` at position 0.
-                if visited.contains(&child) || excluded_nodes.is_some_and(|excl| excl.contains(&child)) {
+                if visited.contains(&child) {
+                    observe(&visited, &edge, BranchDecision::Cycle);
+                    continue;
+                }
+                if excluded_nodes.is_some_and(|excl| excl.contains(&child)) {
+                    observe(&visited, &edge, BranchDecision::Excluded);
+                    continue;
+                }
+
+                // Last, since the predicate can be costly (the starved verdict reads the evidence windows).
+                if !edge_allowed(edge.weight()) {
                     continue;
                 }
 
                 // initialized by `from` so is always at least len 1
                 let current_nodes = visited.len();
-                let new_cost = cost_fn(costs.last().unwrap().clone(), edge.weight(), current_nodes - 1);
+                let new_cost = cost_fn(
+                    costs.last().unwrap().clone(),
+                    edge.weight(),
+                    current_nodes - 1,
+                    edge.source(),
+                    child,
+                );
 
                 // Prune branch if cost drops below threshold
                 if let Some(ref min) = min_cost
                     && new_cost < *min
                 {
+                    observe(&visited, &edge, BranchDecision::BelowMinimum);
                     continue;
                 }
 
@@ -165,6 +274,13 @@ where
                         visited.iter().cloned().chain(Some(child)).collect::<TargetColl>(),
                         new_cost.clone(),
                     ));
+                }
+
+                if to.contains(&child) && (current_nodes + 1) < min_nodes {
+                    observe(&visited, &edge, BranchDecision::TargetTooEarly);
+                }
+                if current_nodes >= (max_nodes - 1) && !to.contains(&child) {
+                    observe(&visited, &edge, BranchDecision::DepthLimit);
                 }
 
                 // Expand the search only if within max length and unexplored target nodes remain

@@ -9,7 +9,7 @@ use hopr_api::{
         primitive::prelude::{Address, BytesRepresentable},
     },
 };
-use redb::{ReadableDatabase, TableDefinition};
+use redb::{ReadableDatabase, ReadableTable, TableDefinition};
 
 /// Errors from the temporary database backend.
 #[derive(Debug, thiserror::Error)]
@@ -42,6 +42,12 @@ impl From<redb::TableError> for TempDbError {
 
 impl From<redb::StorageError> for TempDbError {
     fn from(error: redb::StorageError) -> Self {
+        Self::Database(error.into())
+    }
+}
+
+impl From<redb::SetDurabilityError> for TempDbError {
+    fn from(error: redb::SetDurabilityError) -> Self {
         Self::Database(error.into())
     }
 }
@@ -87,6 +93,15 @@ impl TempDbBackend {
             _tmp: std::sync::Arc::new(file),
         })
     }
+
+    /// Begins a write that is not flushed to disk on commit.
+    ///
+    /// The database lives in a temporary file deleted on exit, so a flush protects nothing.
+    fn begin_write(&self) -> Result<redb::WriteTransaction, TempDbError> {
+        let mut write_tx = self.db.begin_write()?;
+        write_tx.set_durability(redb::Durability::None)?;
+        Ok(write_tx)
+    }
 }
 
 const ACCOUNTS_TABLE_DEF: TableDefinition<u32, Vec<u8>> = TableDefinition::new("id_accounts");
@@ -97,8 +112,22 @@ const KEY_TO_ID: TableDefinition<[u8; OffchainPublicKey::SIZE], u32> = TableDefi
 impl super::Backend for TempDbBackend {
     type Error = TempDbError;
 
+    fn count_announced_accounts(&self, me: &Address) -> Result<u64, Self::Error> {
+        let tx = self.db.begin_read()?;
+        let accounts = tx.open_table(ACCOUNTS_TABLE_DEF)?;
+        let mut count = 0;
+        for entry in accounts.iter()? {
+            let (_, value) = entry?;
+            let account: AccountEntry = postcard::from_bytes(&value.value())?;
+            if account.chain_addr != *me && account.has_announced_with_routing_info() {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
     fn insert_account(&self, account: AccountEntry) -> Result<Option<AccountEntry>, Self::Error> {
-        let write_tx = self.db.begin_write()?;
+        let write_tx = self.begin_write()?;
         let old_value = {
             let mut accounts = write_tx.open_table(ACCOUNTS_TABLE_DEF)?;
             let old_value = accounts
@@ -132,7 +161,7 @@ impl super::Backend for TempDbBackend {
     }
 
     fn insert_channel(&self, channel: ChannelEntry) -> Result<Option<ChannelEntry>, Self::Error> {
-        let write_tx = self.db.begin_write()?;
+        let write_tx = self.begin_write()?;
         let old_value = {
             let mut channels = write_tx.open_table(CHANNELS_TABLE_DEF)?;
             let channel_id: [u8; ChannelId::SIZE] = channel.get_id().into();
@@ -364,5 +393,29 @@ mod tests {
         assert_eq!(by_addr, Some(account));
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod error_conversion_tests {
+    use super::*;
+
+    #[test]
+    fn database_failures_preserve_their_error_category_and_message() {
+        let failures = [
+            TempDbError::from(redb::DatabaseError::DatabaseAlreadyOpen),
+            TempDbError::from(redb::TransactionError::Storage(redb::StorageError::Corrupted(
+                "transaction".into(),
+            ))),
+            TempDbError::from(redb::TableError::TableDoesNotExist("channels".into())),
+            TempDbError::from(redb::StorageError::Corrupted("storage".into())),
+            TempDbError::from(redb::CommitError::Storage(redb::StorageError::Corrupted(
+                "commit".into(),
+            ))),
+        ];
+        for failure in failures {
+            assert!(matches!(failure, TempDbError::Database(_)));
+            assert!(failure.to_string().starts_with("database error:"));
+        }
     }
 }

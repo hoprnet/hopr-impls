@@ -22,17 +22,25 @@
 #[cfg(feature = "petgraph")]
 pub mod petgraph;
 
+pub mod correlation;
+#[cfg(feature = "petgraph")]
+mod diagnostics;
 pub mod errors;
 #[cfg(feature = "graph-api")]
 pub mod render;
+#[cfg(all(feature = "serde", feature = "petgraph"))]
+mod state_dump;
 pub mod weight;
 
 use hopr_api::OffchainPublicKey;
 #[cfg(feature = "petgraph")]
-pub use petgraph::traverse::{MAX_LOOPBACK_HOPS, MIN_LOOPBACK_HOPS};
+pub use petgraph::traverse::{FocusRelevance, FocusedLoopback, MAX_LOOPBACK_HOPS, MIN_LOOPBACK_HOPS};
 #[cfg(feature = "petgraph")]
 pub use petgraph::*;
-pub use weight::Observations;
+pub use weight::{
+    DEFAULT_MIN_LOOPBACK_RETURN_RATE, DEFAULT_MIN_LOOPBACKS_FOR_RATE, LOOPBACK_WINDOW, MAX_LOOPBACK_WINDOW,
+    MIN_LOOPBACK_WINDOW, Observations, PROBE_SUCCESS_AVERAGING_WINDOW, StarvationParams, validate_loopback_window,
+};
 
 /// A thread-safe, shareable handle to a [`ChannelGraph`].
 ///
@@ -48,5 +56,22 @@ pub struct GraphNode(OffchainPublicKey);
 impl From<GraphNode> for OffchainPublicKey {
     fn from(val: GraphNode) -> Self {
         val.0
+    }
+}
+
+#[cfg(all(feature = "serde", feature = "petgraph"))]
+mod state_reporting;
+
+#[cfg(test)]
+mod node_tests {
+    use hopr_api::types::crypto::prelude::{Keypair, OffchainKeypair};
+
+    use super::*;
+
+    #[test]
+    fn graph_node_conversion_preserves_the_public_key() -> anyhow::Result<()> {
+        let key = *OffchainKeypair::from_secret(&[3; 32])?.public();
+        assert_eq!(OffchainPublicKey::from(GraphNode(key)), key);
+        Ok(())
     }
 }
