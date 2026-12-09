@@ -1,7 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use blokli_client::api::{BlokliQueryClient, BlokliSubscriptionClient, BlokliTransactionClient};
-use futures::{FutureExt, StreamExt, future::BoxFuture, stream::BoxStream};
+use futures::{FutureExt, future::BoxFuture};
 use hopr_api::{
     chain::{ChainReceipt, ChainValues, DeployedSafe, SafeSelector},
     types::{chain::prelude::PayloadGenerator, crypto::prelude::Keypair, primitive::prelude::*},
@@ -108,6 +108,17 @@ where
             .await?
             .boxed())
     }
+}
+
+#[async_trait::async_trait]
+impl<B, C, P> hopr_api::chain::ChainWriteSafeAllowanceOperations for HoprBlockchainConnector<C, B, P, P::TxRequest>
+where
+    B: Send + Sync + 'static,
+    C: BlokliQueryClient + BlokliTransactionClient + Send + Sync + 'static,
+    P: PayloadGenerator + Send + Sync + 'static,
+    P::TxRequest: Send + Sync + 'static,
+{
+    type Error = ConnectorError;
 
     async fn set_safe_allowance<'a>(
         &'a self,
@@ -116,41 +127,18 @@ where
         self.check_connection_state()?;
 
         let channels = self.query_cached_chain_info().await?.info.contract_addresses.channels;
-        // The payload generator of a node wraps the call in `execTransactionFromModule`,
-        // so the allowance of the node's Safe is set, not the one of the node's own key.
+        // The node's payload generator wraps the call in `execTransactionFromModule`, so this sets the Safe's allowance.
         let tx_req = self
             .payload_generator
             .approve(Address::from(<[u8; Address::SIZE]>::from(channels)), amount)?;
         tracing::debug!(%amount, "setting safe allowance for channels");
 
-        Ok(self.send_tx(tx_req, None, None).await?.boxed())
+        Ok(self.send_tx(tx_req, None, None, "set_safe_allowance").await?.boxed())
     }
 }
 
-/// Delay before looking up the node's Safe again, or before re-subscribing to its allowance.
-pub(crate) const SAFE_ALLOWANCE_RETRY_DELAY: Duration = Duration::from_secs(30);
-
-/// Converts a `safeHoprApproval` item from Blokli into `(owner, spender, allowance)`.
-fn model_to_safe_approval(
-    model: blokli_client::api::types::SafeHoprApproval,
-) -> Result<(Address, Address, HoprBalance), ConnectorError> {
-    Ok((
-        model
-            .owner
-            .parse()
-            .map_err(|_| ConnectorError::TypeConversion(format!("invalid approval owner: {}", model.owner)))?,
-        model
-            .spender
-            .parse()
-            .map_err(|_| ConnectorError::TypeConversion(format!("invalid approval spender: {}", model.spender)))?,
-        model.allowance.0.parse().map_err(|_| {
-            ConnectorError::TypeConversion(format!("invalid approval allowance: {}", model.allowance.0))
-        })?,
-    ))
-}
-
-/// Looks up the Safe that the node `me` is registered with.
-async fn registered_safe<C: BlokliQueryClient>(client: &C, me: Address) -> Option<Address> {
+/// The Safe that the node `me` is registered with, if any.
+pub(crate) async fn registered_safe<C: BlokliQueryClient>(client: &C, me: Address) -> Option<Address> {
     match client
         .query_safe(blokli_client::api::SafeSelector::RegisteredNode(me.into()))
         .await
@@ -163,98 +151,14 @@ async fn registered_safe<C: BlokliQueryClient>(client: &C, me: Address) -> Optio
     }
 }
 
-enum SafeAllowanceState {
-    /// The Safe of the node is not known yet, or the subscription has ended.
-    Resolve,
-    /// Receiving the allowance updates of the given Safe.
-    Subscribed(
-        Address,
-        BoxStream<
-            'static,
-            Result<blokli_client::api::types::SafeHoprApproval, blokli_client::errors::BlokliClientError>,
-        >,
-    ),
-}
-
-/// Streams the wxHOPR allowance that the Safe of the node `me` grants to the `channels` contract.
-///
-/// Yields `(safe, allowance)` every time the allowance takes a new value, starting with the current one.
-/// The stream never ends: until the node is registered with a Safe, it looks the Safe up again every
-/// `retry_delay`; when Blokli ends the subscription (for example on lag or reorg), it subscribes again.
-pub(crate) fn safe_allowance_updates<C>(
-    client: Arc<C>,
-    me: Address,
-    channels: Address,
-    retry_delay: Duration,
-) -> impl futures::Stream<Item = (Address, HoprBalance)> + Send + 'static
-where
-    C: BlokliQueryClient + BlokliSubscriptionClient + Send + Sync + 'static,
-{
-    let updates = futures::stream::unfold(SafeAllowanceState::Resolve, move |mut state| {
-        let client = client.clone();
-        async move {
-            loop {
-                state = match state {
-                    SafeAllowanceState::Resolve => match registered_safe(client.as_ref(), me).await {
-                        Some(safe) => match client.subscribe_safe_hopr_approval(safe.into()) {
-                            Ok(approvals) => SafeAllowanceState::Subscribed(safe, approvals.boxed()),
-                            Err(error) => {
-                                tracing::warn!(%safe, %error, "failed to subscribe to the safe allowance");
-                                futures_time::task::sleep(retry_delay.into()).await;
-                                SafeAllowanceState::Resolve
-                            }
-                        },
-                        None => {
-                            futures_time::task::sleep(retry_delay.into()).await;
-                            SafeAllowanceState::Resolve
-                        }
-                    },
-                    SafeAllowanceState::Subscribed(safe, mut approvals) => match approvals.next().await {
-                        Some(approval) => {
-                            match approval.map_err(ConnectorError::from).and_then(model_to_safe_approval) {
-                                Ok((owner, spender, allowance)) if owner == safe && spender == channels => {
-                                    return Some(((safe, allowance), SafeAllowanceState::Subscribed(safe, approvals)));
-                                }
-                                // Blokli only sends updates of the given Safe for the configured Channels
-                                // contract; anything else means a misconfigured or incompatible Blokli.
-                                Ok((owner, spender, _)) => {
-                                    tracing::warn!(%safe, %owner, %spender, %channels, "ignoring unexpected safe allowance update");
-                                }
-                                Err(error) => tracing::warn!(%safe, %error, "safe allowance update failed"),
-                            }
-                            SafeAllowanceState::Subscribed(safe, approvals)
-                        }
-                        None => {
-                            tracing::warn!(%safe, "safe allowance subscription ended, subscribing again");
-                            futures_time::task::sleep(retry_delay.into()).await;
-                            SafeAllowanceState::Resolve
-                        }
-                    },
-                }
-            }
-        }
-    });
-    distinct_safe_allowances(updates)
-}
-
-/// A reconnect may resolve a different Safe with the same allowance.
-fn distinct_safe_allowances(
-    updates: impl futures::Stream<Item = (Address, HoprBalance)>,
-) -> impl futures::Stream<Item = (Address, HoprBalance)> {
-    updates
-        .scan(None, |previous: &mut Option<(Address, HoprBalance)>, update| {
-            let changed = previous.replace(update) != Some(update);
-            futures::future::ready(Some(changed.then_some(update)))
-        })
-        .filter_map(futures::future::ready)
-}
-
 #[cfg(test)]
 mod tests {
+    use futures::StreamExt;
     use hex_literal::hex;
     use hopr_api::{
         chain::{
-            ChainEvent, ChainEvents, ChainReadSafeOperations, ChainWriteChannelOperations, ChainWriteSafeOperations,
+            ChainEvent, ChainEvents, ChainReadSafeOperations, ChainWriteChannelOperations,
+            ChainWriteSafeAllowanceOperations,
         },
         types::{crypto::prelude::*, internal::prelude::*},
     };
@@ -266,45 +170,6 @@ mod tests {
     };
 
     const SAFE_1: [u8; Address::SIZE] = [1u8; Address::SIZE];
-
-    #[tokio::test]
-    async fn allowance_deduplication_preserves_safe_changes_and_zero_allowance() {
-        let first = Address::from(SAFE_1);
-        let second = Address::from([2u8; Address::SIZE]);
-        let amount = HoprBalance::new_base(100);
-        let zero = HoprBalance::zero();
-        let input = [
-            (first, amount),
-            (first, amount),
-            (second, amount),
-            (second, zero),
-            (second, zero),
-        ];
-        let updates: Vec<_> = distinct_safe_allowances(futures::stream::iter(input)).collect().await;
-        assert_eq!(updates, [(first, amount), (second, amount), (second, zero)]);
-    }
-
-    #[test]
-    fn allowance_conversion_rejects_invalid_owner_spender_and_amount() {
-        let valid = blokli_client::api::types::SafeHoprApproval {
-            owner: Address::from(SAFE_1).to_string(),
-            spender: Address::from([2u8; Address::SIZE]).to_string(),
-            allowance: blokli_client::api::types::TokenValueString("100 wxHOPR".into()),
-        };
-        assert!(model_to_safe_approval(valid.clone()).is_ok());
-        let mut invalid_owner = valid.clone();
-        invalid_owner.owner = "invalid".into();
-        let mut invalid_spender = valid.clone();
-        invalid_spender.spender = "invalid".into();
-        let mut invalid_amount = valid;
-        invalid_amount.allowance.0 = "invalid".into();
-        for invalid in [invalid_owner, invalid_spender, invalid_amount] {
-            assert!(matches!(
-                model_to_safe_approval(invalid),
-                Err(ConnectorError::TypeConversion(_))
-            ));
-        }
-    }
 
     /// Two accounts with Safes and an open channel from the first to the second.
     fn approval_test_state(allowance: HoprBalance) -> anyhow::Result<(BlokliTestStateBuilder, ChannelEntry)> {
@@ -452,6 +317,14 @@ mod tests {
         })
         .await?;
         assert_eq!(next, Some((Address::from(SAFE_1), HoprBalance::zero())));
+
+        // An allowance that cannot be parsed is skipped; later updates still arrive.
+        for allowance in ["invalid", "1 wxHOPR"] {
+            connector
+                .client()
+                .update_safe_allowance(&SAFE_1, blokli_client::api::types::TokenValueString(allowance.into()));
+        }
+        safe_allowance_changed(&mut events, HoprBalance::new_base(1)).await?;
 
         Ok(())
     }
