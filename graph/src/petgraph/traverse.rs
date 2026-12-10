@@ -296,36 +296,15 @@ impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
             })
             .collect()
         })();
-        search.returned_path = paths.first().map(|p| p.1);
-        search.returned_path_nodes = paths.first().map(|p| {
-            std::iter::once(search.source.clone())
-                .chain(p.0.iter().map(ToString::to_string))
-                .take(5)
-                .collect()
-        });
-        if let Some(nodes) = &mut search.returned_path_nodes
-            && nodes.len() < 5
-        {
-            nodes.push(destination.to_string());
-        }
-        search.returned_paths_omitted = paths.len().saturating_sub(1);
-        if take_count == Some(0) && search.outcome == "no_eligible_paths" {
-            search.outcome = "zero_limit";
-        }
-        let elapsed = started.elapsed();
-        let elapsed_us = elapsed.as_micros().min(u64::MAX as u128) as u64;
-        let reason = if paths.is_empty() { search.outcome } else { "completed" };
-        span.record("returned_count", paths.len() as u64)
-            .record("elapsed_us", elapsed_us)
-            .record("reason", reason);
-        tracing::trace!(
-            event = "graph_traversal_completed",
-            returned_count = paths.len(),
-            elapsed_us,
-            reason,
-            "graph traversal completed"
+        self.finish_search(
+            search,
+            started,
+            Some(&span),
+            paths.len(),
+            paths.first().map(|p| (p.0.as_slice(), p.1)),
+            Some(destination),
+            take_count,
         );
-        self.searches.record(search, paths.len(), elapsed);
         paths
     }
 
@@ -380,31 +359,15 @@ impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
                 &mut search,
             )
         })();
-        search.returned_path = paths.first().map(|p| p.1);
-        search.returned_path_nodes = paths.first().map(|p| {
-            std::iter::once(search.source.clone())
-                .chain(p.0.iter().map(ToString::to_string))
-                .take(5)
-                .collect()
-        });
-        search.returned_paths_omitted = paths.len().saturating_sub(1);
-        if take_count == Some(0) && search.outcome == "no_eligible_paths" {
-            search.outcome = "zero_limit";
-        }
-        let elapsed = started.elapsed();
-        let elapsed_us = elapsed.as_micros().min(u64::MAX as u128) as u64;
-        let reason = if paths.is_empty() { search.outcome } else { "completed" };
-        span.record("returned_count", paths.len() as u64)
-            .record("elapsed_us", elapsed_us)
-            .record("reason", reason);
-        tracing::trace!(
-            event = "graph_traversal_completed",
-            returned_count = paths.len(),
-            elapsed_us,
-            reason,
-            "graph traversal completed"
+        self.finish_search(
+            search,
+            started,
+            Some(&span),
+            paths.len(),
+            paths.first().map(|p| (p.0.as_slice(), p.1)),
+            None,
+            take_count,
         );
-        self.searches.record(search, paths.len(), elapsed);
         paths
     }
 
@@ -510,36 +473,72 @@ impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
             };
             vec![]
         })();
-        search.returned_path = paths.first().map(|p| p.1);
-        search.returned_path_nodes = paths.first().map(|p| {
-            std::iter::once(search.source.clone())
-                .chain(p.0.iter().map(ToString::to_string))
-                .take(5)
-                .collect()
-        });
-        search.returned_paths_omitted = paths.len().saturating_sub(1);
-        if take_count == Some(0) && search.outcome == "no_eligible_paths" {
-            search.outcome = "zero_limit";
-        }
-        let elapsed = started.elapsed();
-        let elapsed_us = elapsed.as_micros().min(u64::MAX as u128) as u64;
-        let reason = if paths.is_empty() { search.outcome } else { "completed" };
-        span.record("returned_count", paths.len() as u64)
-            .record("elapsed_us", elapsed_us)
-            .record("reason", reason);
-        tracing::trace!(
-            event = "graph_traversal_completed",
-            returned_count = paths.len(),
-            elapsed_us,
-            reason,
-            "graph traversal completed"
+        self.finish_search(
+            search,
+            started,
+            Some(&span),
+            paths.len(),
+            paths.first().map(|p| (p.0.as_slice(), p.1)),
+            None,
+            take_count,
         );
-        self.searches.record(search, paths.len(), elapsed);
         paths
     }
 }
 
 impl ChannelGraph {
+    /// Finalizes a traversal's [`SearchRecord`], updates its tracing span if one was entered, and
+    /// records the completed search into the diagnostics journal.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_search(
+        &self,
+        mut search: SearchRecord,
+        started: Instant,
+        span: Option<&tracing::Span>,
+        returned_count: usize,
+        first_path: Option<(&[OffchainPublicKey], PathId)>,
+        append_destination: Option<&OffchainPublicKey>,
+        take_count: Option<usize>,
+    ) {
+        search.returned_path = first_path.map(|(_, path_id)| path_id);
+        search.returned_path_nodes = first_path.map(|(nodes, _)| {
+            std::iter::once(search.source.clone())
+                .chain(nodes.iter().map(ToString::to_string))
+                .take(5)
+                .collect()
+        });
+        if let Some(dest) = append_destination
+            && let Some(nodes) = &mut search.returned_path_nodes
+            && nodes.len() < 5
+        {
+            nodes.push(dest.to_string());
+        }
+        search.returned_paths_omitted = returned_count.saturating_sub(1);
+        if take_count == Some(0) && search.outcome == "no_eligible_paths" {
+            search.outcome = "zero_limit";
+        }
+        let elapsed = started.elapsed();
+        if let Some(span) = span {
+            let elapsed_us = elapsed.as_micros().min(u64::MAX as u128) as u64;
+            let reason = if returned_count == 0 {
+                search.outcome
+            } else {
+                "completed"
+            };
+            span.record("returned_count", returned_count as u64)
+                .record("elapsed_us", elapsed_us)
+                .record("reason", reason);
+            tracing::trace!(
+                event = "graph_traversal_completed",
+                returned_count,
+                elapsed_us,
+                reason,
+                "graph traversal completed"
+            );
+        }
+        self.searches.record(search, returned_count, elapsed);
+    }
+
     fn begin_search(
         &self,
         kind: &'static str,
@@ -877,20 +876,18 @@ impl FocusedLoopback for ChannelGraph {
             }
             ranked
         })();
-        search.returned_path = paths.first().map(|p| p.1);
-        search.returned_path_nodes = paths.first().map(|p| {
-            std::iter::once(search.source.clone())
-                .chain(p.0.iter().map(ToString::to_string))
-                .take(5)
-                .collect()
-        });
-        search.returned_paths_omitted = paths.len().saturating_sub(1);
         if !(MIN_LOOPBACK_HOPS..=MAX_LOOPBACK_HOPS).contains(&hops) {
             search.outcome = "invalid_hops";
-        } else if take_count == Some(0) {
-            search.outcome = "zero_limit";
         }
-        self.searches.record(search, paths.len(), started.elapsed());
+        self.finish_search(
+            search,
+            started,
+            None,
+            paths.len(),
+            paths.first().map(|p| (p.0.as_slice(), p.1)),
+            None,
+            take_count,
+        );
         paths
     }
 }

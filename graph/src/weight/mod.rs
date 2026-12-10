@@ -1,3 +1,6 @@
+mod link;
+mod loopback;
+
 use hopr_api::graph::{
     EdgeImmediateProtocolObservable, EdgeLinkObservable,
     traits::{
@@ -5,111 +8,16 @@ use hopr_api::graph::{
         EdgeTransportMeasurement, EdgeWeightType,
     },
 };
-use hopr_utils::statistics::{ExponentialMovingAverage, WindowedRatio};
-
-/// Probes an edge needs before its success rate is more than its most recent outcome.
-///
-/// This is the averaging window of `TransportLinkMeasurement`'s probe success rate, the longest
-/// average an edge keeps. Probing that stops re-probing a connected neighbour before this many
-/// samples would stop on noise rather than on a measurement, so a caller that decides how many
-/// stable samples it waits for must not go below this value.
-pub const PROBE_SUCCESS_AVERAGING_WINDOW: usize = 5;
-
-/// A representation of a individual neighbor link measurement
-#[derive(Debug, Copy, Clone, Default, PartialEq)]
-pub struct TransportLinkMeasurement {
-    /// `None` until a probe has succeeded. The average cannot express "no samples yet" on its own —
-    /// an untouched EMA reads `0.0`, which is also a legitimate measured latency — so absence is
-    /// carried by the `Option` rather than by a parallel counter that could disagree with it.
-    latency_average: Option<ExponentialMovingAverage<3>>,
-    probe_success_rate: ExponentialMovingAverage<{ PROBE_SUCCESS_AVERAGING_WINDOW }>,
-    /// Recorded probe outcomes, successful or not. The EMA cannot express "no samples yet":
-    /// an all-failed stream holds exactly `0.0`, the same as its initial value.
-    samples: u64,
-}
-
-impl TransportLinkMeasurement {
-    /// A success that carries no timing: counts toward the rate and leaves the latency average alone.
-    fn credit(&mut self) {
-        self.samples = self.samples.saturating_add(1);
-        self.probe_success_rate.update(1.0);
-    }
-}
-
-impl TransportLinkMeasurement {
-    /// Probe outcomes recorded for this link, successful or not.
-    ///
-    /// Unlike [`EdgeLinkObservable::average_probe_rate`] this tells "measured and failing" from
-    /// "never measured", which is what a caller needs to decide whether a peer has been sampled
-    /// enough to be left alone. It is a lifetime total: a caller that needs a count since some
-    /// earlier point must take the difference.
-    ///
-    /// Interim: the count belongs in the interface rather than here, see hopr-api#178, and this
-    /// accessor goes when it lands (hopr-impls#120).
-    pub fn probe_samples(&self) -> u64 {
-        self.samples
-    }
-}
-
-impl EdgeLinkObservable for TransportLinkMeasurement {
-    fn record(&mut self, measurement: EdgeTransportMeasurement) {
-        self.samples = self.samples.saturating_add(1);
-        if let Ok(latency) = measurement {
-            // Sub-millisecond resolution: the intermediate latency is a `saturating_sub` residual
-            // that legitimately lands at or near zero, and truncating it to whole milliseconds
-            // would store `0` — read back as "never measured" and scored as such.
-            self.latency_average
-                .get_or_insert_default()
-                .update(latency.as_secs_f64() * 1000.0);
-            self.probe_success_rate.update(1.0);
-        } else {
-            self.probe_success_rate.update(0.0);
-        }
-    }
-
-    /// `None` until a probe has succeeded. Presence, not magnitude: a measured zero is a real
-    /// latency and must not read as an absent one.
-    fn average_latency(&self) -> Option<std::time::Duration> {
-        self.latency_average
-            .map(|avg| std::time::Duration::from_secs_f64(avg.get().max(0.0) / 1000.0))
-    }
-
-    fn average_probe_rate(&self) -> Option<f64> {
-        (self.samples > 0).then(|| self.probe_success_rate.get())
-    }
-
-    /// `None` until a probe has been recorded; `Some(0.0)` once measured and found unusable.
-    fn score(&self) -> Option<f64> {
-        self.average_probe_rate()
-            .map(|rate| rate * self.average_latency().map_or(NO_LATENCY_DATA_FLOOR, latency_score))
-    }
-}
-
-/// Half-score latency for the smooth continuous latency curve (`1.0 / (1.0 + ms / 100.0)`).
-///
-/// At 0 ms the multiplier is 1.0; at 100 ms it equals `DEFAULT_EDGE_PENALTY` (0.5); strictly
-/// decreasing across the entire domain with no step-band cliffs or blind spots.
-const LATENCY_HALF_SCORE_MS: f64 = 100.0;
-
-/// Latency multiplier for an intermediate edge that carries delivery evidence (SURBs or un-timed
-/// loopback credits) without any latency measurement on either stream. Matches 100 ms (`0.5`), so
-/// any measured link faster than 100 ms outranks an unmeasured-latency SURB-only link.
-const UNMEASURED_LATENCY_SCORE: f64 = 0.5;
-
-/// What a *measured* latency is worth. The lower the latency, the more useful the link.
-///
-/// Takes a `Duration` rather than an `Option` deliberately. What the absence of a latency costs is
-/// the caller's decision, not this function's: a link that was probed and never answered has earned
-/// [`NO_LATENCY_DATA_FLOOR`], while an intermediate edge known only from SURB round-trips has no
-/// latency to report *by construction* and falls back to the immediate latency or
-/// [`UNMEASURED_LATENCY_SCORE`].
-fn latency_score(latency: std::time::Duration) -> f64 {
-    let ms = latency.as_secs_f64() * 1000.0;
-    1.0 / (1.0 + ms.max(0.0) / LATENCY_HALF_SCORE_MS)
-}
-
-/// Latency factor for a link whose probes produced no timing at all.
-const NO_LATENCY_DATA_FLOOR: f64 = 0.05;
+use hopr_utils::statistics::WindowedRatio;
+use link::{MinLatencyWindow, UNMEASURED_LATENCY_SCORE, latency_score};
+pub use link::{PROBE_SUCCESS_AVERAGING_WINDOW, TransportLinkMeasurement};
+use loopback::LoopbackWindow;
+pub use loopback::{
+    DEFAULT_MIN_LOOPBACK_RETURN_RATE, DEFAULT_MIN_LOOPBACKS_FOR_RATE, LOOPBACK_WINDOW, MAX_LOOPBACK_WINDOW,
+    MIN_LOOPBACK_WINDOW, StarvationParams, validate_loopback_window,
+};
+#[cfg(test)]
+use loopback::{LOOPBACK_BUCKET_WIDTH, LOOPBACK_BUCKETS};
 
 /// Observations related to a specific peer in the network.
 #[derive(Debug, Copy, Clone, Default, PartialEq)]
@@ -406,40 +314,6 @@ const MIN_SURB_PEAK_FLOOR: f64 = 0.10;
 const SURB_HEALTHY_FLOOR: f64 = 0.5;
 
 /// Window size for the intermediate latency minimum estimator.
-///
-/// HOPR relays inject strictly positive random exponential mixing delays (RFC-0006 §4). Taking
-/// the minimum of the last `INTERMEDIATE_LATENCY_WINDOW` residual samples strips random mixing
-/// spikes while converging to true congestion within five samples.
-const INTERMEDIATE_LATENCY_WINDOW: usize = 5;
-
-/// Fixed-size sliding window keeping the minimum residual latency of the last few loopback probes.
-#[derive(Debug, Copy, Clone, Default, PartialEq)]
-struct MinLatencyWindow {
-    samples_ms: [f64; INTERMEDIATE_LATENCY_WINDOW],
-    count: u8,
-    next: u8,
-}
-
-impl MinLatencyWindow {
-    fn record(&mut self, latency: std::time::Duration) {
-        self.samples_ms[usize::from(self.next)] = latency.as_secs_f64() * 1000.0;
-        self.next = (self.next + 1) % INTERMEDIATE_LATENCY_WINDOW as u8;
-        self.count = self.count.saturating_add(1).min(INTERMEDIATE_LATENCY_WINDOW as u8);
-    }
-
-    fn min(&self) -> Option<std::time::Duration> {
-        if self.count == 0 {
-            return None;
-        }
-        let min_ms = self.samples_ms[..usize::from(self.count)]
-            .iter()
-            .copied()
-            .fold(f64::INFINITY, f64::min);
-        min_ms
-            .is_finite()
-            .then(|| std::time::Duration::from_secs_f64(min_ms.max(0.0) / 1000.0))
-    }
-}
 
 /// Tracks whether an active SURB collapse has been verified by a subsequent loopback return.
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
@@ -489,241 +363,6 @@ struct SurbPeak {
     at: std::time::Instant,
 }
 
-/// Width of one loopback bucket.
-const LOOPBACK_BUCKET_WIDTH: std::time::Duration = std::time::Duration::from_secs(5);
-/// Buckets in the loopback window: 60 s of evidence by default.
-///
-/// Loops are sent once per probing round, 30 s by default, and a lost one is recorded after the 3 s
-/// probe timeout. The window has to span more than one round, or the evidence is gone for most of
-/// the time between rounds. Two rounds is the shortest span that bridges the gap with room for a
-/// late round; a longer one only delays noticing that a relay stopped returning, because the last
-/// good loop stays counted until it expires.
-const LOOPBACK_BUCKETS: usize = 12;
-
-/// How far back loopback outcomes over an edge are still counted, unless the graph is built with another
-/// [`ChannelGraphConfig::loopback_window`](crate::ChannelGraphConfig::loopback_window).
-///
-/// The probing interval must stay well inside it: a loop is sent once per round, so with a longer
-/// interval the evidence expires between rounds and a failing relay reads as unprobed instead of
-/// dead. The loopback generator's own configuration is checked against it.
-pub const LOOPBACK_WINDOW: std::time::Duration =
-    std::time::Duration::from_secs(LOOPBACK_BUCKET_WIDTH.as_secs() * LOOPBACK_BUCKETS as u64);
-
-/// Shortest configurable loopback window: twelve buckets of one second.
-pub const MIN_LOOPBACK_WINDOW: std::time::Duration = std::time::Duration::from_secs(LOOPBACK_BUCKETS as u64);
-
-/// Longest configurable loopback window. A longer one only delays noticing a dead relay by that much.
-pub const MAX_LOOPBACK_WINDOW: std::time::Duration = std::time::Duration::from_hours(1);
-
-/// Rejects a loopback window outside [`MIN_LOOPBACK_WINDOW`]..=[`MAX_LOOPBACK_WINDOW`].
-pub fn validate_loopback_window(window: std::time::Duration) -> Result<(), String> {
-    if (MIN_LOOPBACK_WINDOW..=MAX_LOOPBACK_WINDOW).contains(&window) {
-        Ok(())
-    } else {
-        Err(format!(
-            "loopback window must be between {MIN_LOOPBACK_WINDOW:?} and {MAX_LOOPBACK_WINDOW:?}, got {window:?}"
-        ))
-    }
-}
-
-/// Loops over an edge from which the return rate, not a single returned loop, judges its relay. Three, not
-/// more: a sparse network sees few loops per edge, and a dropping relay should not stay usable for want of
-/// a sample.
-pub const DEFAULT_MIN_LOOPBACKS_FOR_RATE: u32 = 3;
-
-/// Return rate below which a relay with enough loops is starved. Never zero: a dropping relay still returns
-/// the odd loop (on piz-palu-prod they peaked at 0.09, working first hops stayed above 0.25).
-pub const DEFAULT_MIN_LOOPBACK_RETURN_RATE: f64 = 0.1;
-
-/// How unlikely the loops lost in a row over an edge must be, at the edge's own return rate, before they end
-/// the in-flight floor of [`TransportIntermediates::average_probe_rate_at`].
-///
-/// A relay that has just died keeps the loops it returned in the window for up to [`LOOPBACK_WINDOW`], and
-/// while they read as delivering the floor keeps the edge routable. Loops lost in a row end the floor sooner,
-/// but only once the edge's own loss no longer explains them: on a lossless edge with ten or more returned
-/// loops in the window the first lost loop does, while an edge that returns a quarter of its loops (the working
-/// first hops above) needs about ten in a row. By construction a run that long comes by chance on fewer than one
-/// loop in twenty.
-const LOST_RUN_SIGNIFICANCE: f64 = 0.05;
-
-/// How the loops over an edge judge its relay. Built from the path planner's configuration by whoever
-/// constructs the graph, see [`ChannelGraph::with_starvation`](crate::ChannelGraph::with_starvation).
-#[derive(Debug, Copy, Clone, PartialEq)]
-#[cfg_attr(
-    feature = "serde",
-    derive(serde::Serialize, serde::Deserialize),
-    serde(default, deny_unknown_fields)
-)]
-pub struct StarvationParams {
-    /// Loops in the window from which the return rate judges the relay. Below it, a single returned loop
-    /// keeps the relay and none starves it.
-    pub min_loopbacks_for_rate: u32,
-    /// Return rate below which a relay with at least `min_loopbacks_for_rate` loops is starved. In `(0, 1]`.
-    pub min_return_rate: f64,
-}
-
-impl Default for StarvationParams {
-    fn default() -> Self {
-        Self {
-            min_loopbacks_for_rate: DEFAULT_MIN_LOOPBACKS_FOR_RATE,
-            min_return_rate: DEFAULT_MIN_LOOPBACK_RETURN_RATE,
-        }
-    }
-}
-
-impl StarvationParams {
-    /// Rejects values that would silently disable or invert the verdict.
-    pub fn validate(&self) -> Result<(), String> {
-        if self.min_loopbacks_for_rate == 0 {
-            return Err("min_loopbacks_for_rate must be at least 1".into());
-        }
-        if !(self.min_return_rate > 0.0 && self.min_return_rate <= 1.0) {
-            return Err(format!(
-                "min_return_rate must be in (0, 1], got {}: zero never starves a relay that returns the odd loop",
-                self.min_return_rate
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// One bucket of loopback outcomes over an edge, tagged with which bucket of time it is.
-#[derive(Debug, Copy, Clone, Default, PartialEq)]
-struct LoopbackBucket {
-    slot: u64,
-    sent: u32,
-    returned: u32,
-}
-
-/// Loopbacks over an edge that returned, against all of them, over the last window (60 s by default).
-///
-/// Every loop that crosses the edge counts once, returned or failed, so the rate is returned over returned
-/// plus failed. A window rather than a moving average: a relay none of whose loops returned reads exactly
-/// zero. Below [`StarvationParams::min_loopbacks_for_rate`] loops one returned loop is evidence enough, since
-/// an edge may see only one per probing round; from there on the rate has to reach
-/// [`StarvationParams::min_return_rate`], because a dropping relay still returns the odd loop.
-#[derive(Debug, Copy, Clone, PartialEq)]
-struct LoopbackWindow {
-    epoch: std::time::Instant,
-    /// Span of one bucket: the window over [`LOOPBACK_BUCKETS`].
-    bucket_width: std::time::Duration,
-    buckets: [LoopbackBucket; LOOPBACK_BUCKETS],
-    /// Loops lost in a row since the latest one that came back.
-    lost_run: u32,
-}
-
-impl LoopbackWindow {
-    fn new(epoch: std::time::Instant) -> Self {
-        Self::with_window(epoch, LOOPBACK_WINDOW)
-    }
-
-    /// A window that counts outcomes for `window` instead of [`LOOPBACK_WINDOW`].
-    ///
-    /// `window` must pass [`validate_loopback_window`], or the bucket width is zero.
-    fn with_window(epoch: std::time::Instant, window: std::time::Duration) -> Self {
-        Self {
-            epoch,
-            bucket_width: window / LOOPBACK_BUCKETS as u32,
-            buckets: [LoopbackBucket::default(); LOOPBACK_BUCKETS],
-            lost_run: 0,
-        }
-    }
-
-    /// Whether the loops lost in a row since the latest one that came back are more than the edge's return
-    /// rate explains, at [`LOST_RUN_SIGNIFICANCE`].
-    ///
-    /// The rate is that of the window's loops before the run, smoothed as `(returned + 0.5) / (before + 1)` so
-    /// that a few returned loops do not read as a perfect link: after five, one lost loop is still plausible
-    /// and it takes a second.
-    fn lost_run_implausible_at(&self, now: std::time::Instant) -> bool {
-        if self.lost_run == 0 {
-            return false;
-        }
-        let (sent, returned) = self.counts_at(now);
-        let before = sent.saturating_sub(self.lost_run);
-        let rate = ((f64::from(returned) + 0.5) / (f64::from(before) + 1.0)).min(1.0);
-        let run = i32::try_from(self.lost_run).unwrap_or(i32::MAX);
-        (1.0 - rate).powi(run) < LOST_RUN_SIGNIFICANCE
-    }
-
-    fn slot_of(&self, now: std::time::Instant) -> u64 {
-        let slot = now.saturating_duration_since(self.epoch).as_nanos() / self.bucket_width.as_nanos();
-        u64::try_from(slot).unwrap_or(u64::MAX)
-    }
-
-    fn record_at(&mut self, returned: bool, now: std::time::Instant) {
-        let slot = self.slot_of(now);
-        let bucket = &mut self.buckets[(slot % LOOPBACK_BUCKETS as u64) as usize];
-        // The bucket belongs to an earlier lap of the ring: its outcomes are out of the window.
-        if bucket.slot != slot {
-            *bucket = LoopbackBucket {
-                slot,
-                ..LoopbackBucket::default()
-            };
-        }
-        bucket.sent = bucket.sent.saturating_add(1);
-        if returned {
-            bucket.returned = bucket.returned.saturating_add(1);
-        }
-        self.lost_run = if returned { 0 } else { self.lost_run.saturating_add(1) };
-    }
-
-    /// Loops that crossed the edge in the window, and how many of them returned.
-    fn counts_at(&self, now: std::time::Instant) -> (u32, u32) {
-        let current = self.slot_of(now);
-        self.buckets
-            .iter()
-            .filter(|bucket| {
-                bucket.sent > 0 && bucket.slot <= current && bucket.slot + LOOPBACK_BUCKETS as u64 > current
-            })
-            .fold((0u32, 0u32), |(sent, returned), bucket| {
-                (
-                    sent.saturating_add(bucket.sent),
-                    returned.saturating_add(bucket.returned),
-                )
-            })
-    }
-
-    /// `None` when no loopback crossed the edge in the window.
-    fn rate_at(&self, now: std::time::Instant) -> Option<f64> {
-        let (sent, returned) = self.counts_at(now);
-        (sent > 0).then(|| f64::from(returned) / f64::from(sent))
-    }
-
-    /// Whether the loops over the edge say its relay delivers, or `None` without any.
-    fn delivers_at(&self, now: std::time::Instant, params: StarvationParams) -> Option<bool> {
-        let (sent, returned) = self.counts_at(now);
-        if sent == 0 {
-            return None;
-        }
-        // A dropping relay still returns the odd loop. Once the window holds enough loops the return rate
-        // judges the relay; below that, one returned loop is all that can be asked.
-        if sent >= params.min_loopbacks_for_rate {
-            return Some(f64::from(returned) / f64::from(sent) >= params.min_return_rate);
-        }
-        Some(returned > 0)
-    }
-
-    /// The exact instant the newest active bucket in the window expires, or `None` when the window
-    /// holds no active buckets.
-    fn expiry_at(&self, now: std::time::Instant) -> Option<std::time::Instant> {
-        let current = self.slot_of(now);
-        let newest_slot = self
-            .buckets
-            .iter()
-            .filter(|bucket| {
-                bucket.sent > 0 && bucket.slot <= current && bucket.slot + LOOPBACK_BUCKETS as u64 > current
-            })
-            .map(|bucket| bucket.slot)
-            .max()?;
-        let expiry_slot = newest_slot.saturating_add(LOOPBACK_BUCKETS as u64);
-        let nanos = u128::from(expiry_slot).saturating_mul(self.bucket_width.as_nanos());
-        let secs = u64::try_from(nanos / 1_000_000_000).ok()?;
-        let subsec_nanos = (nanos % 1_000_000_000) as u32;
-        self.epoch.checked_add(std::time::Duration::new(secs, subsec_nanos))
-    }
-}
-
 impl Default for TransportIntermediates {
     fn default() -> Self {
         let now = std::time::Instant::now();
@@ -762,7 +401,7 @@ impl TransportIntermediates {
     /// [`StarvationParams::min_return_rate`].
     pub(crate) fn delivers_at(&self, now: std::time::Instant) -> Option<bool> {
         [
-            self.traffic_rate_at(now).map(|rate| rate > 0.0),
+            self.surb_delivery_rate_at(now).map(|rate| rate > 0.0),
             self.loopback.delivers_at(now, self.starvation),
         ]
         .into_iter()
@@ -873,14 +512,9 @@ impl TransportIntermediates {
     }
 
     /// How real traffic over this edge is coming back, relative to its own best, or `None` without
-    /// traffic. Same as [`Self::surb_delivery_rate`].
+    /// traffic. Alias for [`Self::surb_delivery_rate`].
     pub fn traffic_rate(&self) -> Option<f64> {
-        self.traffic_rate_at(std::time::Instant::now())
-    }
-
-    /// [`Self::traffic_rate`] against a caller-supplied clock.
-    pub(crate) fn traffic_rate_at(&self, now: std::time::Instant) -> Option<f64> {
-        self.surb_delivery_rate_at(now)
+        self.surb_delivery_rate()
     }
 
     /// Folds one reporting interval of SURB round-trips into the window.
@@ -1554,7 +1188,7 @@ mod tests {
         let now = record_slices(&mut m, now + TEST_SLICE, 2, 100, 0);
 
         assert_eq!(
-            m.traffic_rate_at(now),
+            m.surb_delivery_rate_at(now),
             Some(0.0),
             "SURBs minted and none returned: traffic is dead long before the next loopback round"
         );
@@ -1567,7 +1201,7 @@ mod tests {
         let mut m = fast_slices(epoch);
         let now = deliver_healthily(&mut m, epoch);
 
-        assert!(m.traffic_rate_at(now).is_some_and(|rate| rate > 0.0));
+        assert!(m.surb_delivery_rate_at(now).is_some_and(|rate| rate > 0.0));
     }
 
     #[test]
@@ -1583,7 +1217,7 @@ mod tests {
         }
         assert_eq!(m.loopback_rate_at(now), Some(0.0));
         assert!(
-            m.traffic_rate_at(now).is_some_and(|rate| rate > 0.0),
+            m.surb_delivery_rate_at(now).is_some_and(|rate| rate > 0.0),
             "failed probes must not change what traffic says"
         );
     }
@@ -1613,7 +1247,7 @@ mod tests {
         let mut m = fast_slices(epoch);
         let now = record_slices(&mut m, epoch, 4, 100, 0);
 
-        assert_eq!(m.traffic_rate_at(now), Some(0.0));
+        assert_eq!(m.surb_delivery_rate_at(now), Some(0.0));
     }
 
     #[test]
@@ -1621,11 +1255,11 @@ mod tests {
         let epoch = std::time::Instant::now();
         let mut m = fast_slices(epoch);
         let now = record_slices(&mut m, epoch, 4, 100, 0);
-        assert_eq!(m.traffic_rate_at(now), Some(0.0));
+        assert_eq!(m.surb_delivery_rate_at(now), Some(0.0));
 
         let later = record_slices(&mut m, now, 1, 100, 50);
         assert!(
-            m.traffic_rate_at(later).is_some_and(|rate| rate > 0.0),
+            m.surb_delivery_rate_at(later).is_some_and(|rate| rate > 0.0),
             "a returning edge must recover"
         );
     }
@@ -1639,7 +1273,7 @@ mod tests {
 
         let idle = now + TEST_SLICE * 4;
         assert!(
-            m.traffic_rate_at(idle).is_none_or(|rate| rate > 0.0),
+            m.surb_delivery_rate_at(idle).is_none_or(|rate| rate > 0.0),
             "an idle edge must not be starved"
         );
     }
@@ -2478,7 +2112,7 @@ mod loopback_window_tests {
         let later = t0 + std::time::Duration::from_secs(30);
         intermediates.record_surb_round_trips_at(10, 0, later);
 
-        assert_eq!(intermediates.traffic_rate_at(later), Some(0.0));
+        assert_eq!(intermediates.surb_delivery_rate_at(later), Some(0.0));
         assert!(
             intermediates.loopback_rate_at(later).is_some_and(|rate| rate > 0.0),
             "the loops are still in their window"
@@ -2502,7 +2136,7 @@ mod loopback_window_tests {
         let later = t0 + LOOPBACK_WINDOW + std::time::Duration::from_secs(5);
         intermediates.record_surb_round_trips_at(10, 0, later);
 
-        assert_eq!(intermediates.traffic_rate_at(later), Some(0.0));
+        assert_eq!(intermediates.surb_delivery_rate_at(later), Some(0.0));
         assert_eq!(
             intermediates.loopback_rate_at(later),
             None,

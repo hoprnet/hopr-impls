@@ -512,6 +512,52 @@ struct LoopbackCandidate {
     has_unmeasured_latency: bool,
 }
 
+/// Focus and exploration buckets for a single priority tier (unmeasured or measured).
+#[derive(Default)]
+struct TierBuckets {
+    forward: Vec<WeightedRoute>,
+    returning: Vec<WeightedRoute>,
+    all: Vec<WeightedRoute>,
+}
+
+impl TierBuckets {
+    fn push_focused(&mut self, relevance: FocusRelevance, route: WeightedRoute) {
+        match relevance {
+            FocusRelevance::Forward => self.forward.push(route),
+            FocusRelevance::Return => self.returning.push(route),
+        }
+    }
+
+    fn into_pass(
+        self,
+        has_focus: bool,
+        best_cap: usize,
+        explore_share: f64,
+        recent: &HashSet<PathId>,
+    ) -> Vec<WeightedRoute> {
+        let prefer_fresh = |items: Vec<WeightedRoute>| -> Vec<WeightedRoute> {
+            let (fresh, seen): (Vec<_>, Vec<_>) = items
+                .into_iter()
+                .partition(|(route, _)| route_path_id(route).is_none_or(|id| !recent.contains(&id)));
+            if fresh.is_empty() { seen } else { fresh }
+        };
+        let by_weight = |mut paths: Vec<WeightedRoute>| {
+            paths.sort_by(|left, right| right.1.total_cmp(&left.1));
+            paths
+        };
+
+        let all = prefer_fresh(self.all);
+        let ranked = if has_focus {
+            let mut ranked = by_weight(prefer_fresh(self.forward));
+            ranked.extend(by_weight(prefer_fresh(self.returning)));
+            ranked
+        } else {
+            by_weight(all.clone())
+        };
+        split_pass(ranked, all, best_cap, explore_share)
+    }
+}
+
 /// Loopback probing on its own: which path to measure next.
 ///
 /// Knows nothing about neighbors, and shares no state with them. It keeps the persistent cursor
@@ -568,52 +614,37 @@ where
     fn rebuild_pass(&mut self, control: &ControlState) {
         let mut anomalies: Vec<WeightedRoute> = Vec::new();
         let mut anomaly_ids: HashSet<PathId> = HashSet::new();
-
-        let mut unmeasured_all = Vec::new();
-        let mut unmeasured_forward = Vec::new();
-        let mut unmeasured_returning = Vec::new();
-
-        let mut measured_all = Vec::new();
-        let mut measured_forward = Vec::new();
-        let mut measured_returning = Vec::new();
-
+        let mut unmeasured = TierBuckets::default();
+        let mut measured = TierBuckets::default();
         let mut evidence = HashSet::new();
 
         for hops in LOOPBACK_HOP_COUNTS {
             if let Some(exits) = control.focus.as_deref() {
-                let focused = self.graph.focused_loopback(hops, Some(LOOPBACK_SAMPLE), exits);
-                for (path, path_id, relevance) in focused {
+                for (path, path_id, relevance) in self.graph.focused_loopback(hops, Some(LOOPBACK_SAMPLE), exits) {
                     if let Some(candidate) = self.weigh_candidate(path, path_id, &control.weights, &mut evidence) {
                         if candidate.has_anomaly {
                             if anomaly_ids.insert(candidate.path_id) {
                                 anomalies.push(candidate.route);
                             }
-                            continue;
+                        } else if candidate.has_unmeasured_latency {
+                            unmeasured.push_focused(relevance, candidate.route);
+                        } else {
+                            measured.push_focused(relevance, candidate.route);
                         }
-                        let bucket = match (candidate.has_unmeasured_latency, relevance) {
-                            (true, FocusRelevance::Forward) => &mut unmeasured_forward,
-                            (true, FocusRelevance::Return) => &mut unmeasured_returning,
-                            (false, FocusRelevance::Forward) => &mut measured_forward,
-                            (false, FocusRelevance::Return) => &mut measured_returning,
-                        };
-                        bucket.push(candidate.route);
                     }
                 }
             }
 
-            let simple = self.graph.simple_loopback_to_self(hops, Some(LOOPBACK_SAMPLE));
-            for (path, path_id) in simple {
+            for (path, path_id) in self.graph.simple_loopback_to_self(hops, Some(LOOPBACK_SAMPLE)) {
                 if let Some(candidate) = self.weigh_candidate(path, path_id, &control.weights, &mut evidence) {
                     if candidate.has_anomaly {
                         if anomaly_ids.insert(candidate.path_id) {
                             anomalies.push(candidate.route);
                         }
-                        continue;
-                    }
-                    if candidate.has_unmeasured_latency {
-                        unmeasured_all.push(candidate.route);
+                    } else if candidate.has_unmeasured_latency {
+                        unmeasured.all.push(candidate.route);
                     } else {
-                        measured_all.push(candidate.route);
+                        measured.all.push(candidate.route);
                     }
                 }
             }
@@ -629,48 +660,9 @@ where
         let explore_share = 1.0 - self.cfg.best_path_share;
         let has_focus = control.focus.is_some();
 
-        let build_tier = |forward: Vec<WeightedRoute>,
-                          returning: Vec<WeightedRoute>,
-                          all: Vec<WeightedRoute>,
-                          recent: &HashSet<PathId>|
-         -> Vec<WeightedRoute> {
-            let prefer_fresh = |items: Vec<WeightedRoute>| -> Vec<WeightedRoute> {
-                let (fresh, seen): (Vec<_>, Vec<_>) = items
-                    .into_iter()
-                    .partition(|(route, _)| route_path_id(route).is_none_or(|id| !recent.contains(&id)));
-                if fresh.is_empty() { seen } else { fresh }
-            };
-            let forward = prefer_fresh(forward);
-            let returning = prefer_fresh(returning);
-            let all = prefer_fresh(all);
-
-            let by_weight = |mut paths: Vec<WeightedRoute>| {
-                paths.sort_by(|left, right| right.1.total_cmp(&left.1));
-                paths
-            };
-            let ranked = if has_focus {
-                let mut ranked = by_weight(forward);
-                ranked.extend(by_weight(returning));
-                ranked
-            } else {
-                by_weight(all.clone())
-            };
-            split_pass(ranked, all, best_cap, explore_share)
-        };
-
         let mut paths = weighted_shuffle(anomalies);
-        paths.extend(build_tier(
-            unmeasured_forward,
-            unmeasured_returning,
-            unmeasured_all,
-            &self.recently_probed,
-        ));
-        paths.extend(build_tier(
-            measured_forward,
-            measured_returning,
-            measured_all,
-            &self.recently_probed,
-        ));
+        paths.extend(unmeasured.into_pass(has_focus, best_cap, explore_share, &self.recently_probed));
+        paths.extend(measured.into_pass(has_focus, best_cap, explore_share, &self.recently_probed));
 
         tracing::debug!(paths = paths.len(), explore_share, "rebuilt loopback probe pass");
 
