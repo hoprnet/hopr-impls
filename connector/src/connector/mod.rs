@@ -661,7 +661,7 @@ where
 
         // shortcut: the Safe is looked up once per connection, a node registered with a Safe later gets its
         // allowance updates after the next connect.
-        let my_safe = safe::registered_safe(client.as_ref(), me).await;
+        let my_safe = safe::registered_safe(client.as_ref(), me).await?;
 
         // Counts of the accounts and open channels received so far, for the timeout report.
         let sync_progress = std::sync::Arc::new((AtomicU32::new(0), AtomicU32::new(0)));

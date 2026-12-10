@@ -4,7 +4,11 @@ use blokli_client::api::{BlokliQueryClient, BlokliSubscriptionClient, BlokliTran
 use futures::{FutureExt, future::BoxFuture};
 use hopr_api::{
     chain::{ChainReceipt, ChainValues, DeployedSafe, SafeSelector},
-    types::{chain::prelude::PayloadGenerator, crypto::prelude::Keypair, primitive::prelude::*},
+    types::{
+        chain::{payload::SafePayloadGenerator, prelude::PayloadGenerator},
+        crypto::prelude::Keypair,
+        primitive::prelude::*,
+    },
 };
 
 use crate::{Backend, HoprBlockchainConnector, HoprBlockchainReader, errors::ConnectorError};
@@ -110,13 +114,13 @@ where
     }
 }
 
+// Only the Safe payload generator wraps `approve` in the Safe module; the basic one would approve from the node's EOA.
 #[async_trait::async_trait]
-impl<B, C, P> hopr_api::chain::ChainWriteSafeAllowanceOperations for HoprBlockchainConnector<C, B, P, P::TxRequest>
+impl<B, C> hopr_api::chain::ChainWriteSafeAllowanceOperations
+    for HoprBlockchainConnector<C, B, SafePayloadGenerator, <SafePayloadGenerator as PayloadGenerator>::TxRequest>
 where
     B: Send + Sync + 'static,
     C: BlokliQueryClient + BlokliTransactionClient + Send + Sync + 'static,
-    P: PayloadGenerator + Send + Sync + 'static,
-    P::TxRequest: Send + Sync + 'static,
 {
     type Error = ConnectorError;
 
@@ -127,8 +131,6 @@ where
         self.check_connection_state()?;
 
         let channels = self.query_cached_chain_info().await?.info.contract_addresses.channels;
-        // The node's payload generator wraps the call in `execTransactionFromModule`, so this sets the Safe's
-        // allowance.
         let tx_req = self
             .payload_generator
             .approve(Address::from(<[u8; Address::SIZE]>::from(channels)), amount)?;
@@ -138,18 +140,15 @@ where
     }
 }
 
-/// The Safe that the node `me` is registered with, if any.
-pub(crate) async fn registered_safe<C: BlokliQueryClient>(client: &C, me: Address) -> Option<Address> {
-    match client
+/// The Safe that the node `me` is registered with, if any. A failed lookup is an error, not a missing Safe.
+pub(crate) async fn registered_safe<C: BlokliQueryClient>(
+    client: &C,
+    me: Address,
+) -> Result<Option<Address>, ConnectorError> {
+    let safes = client
         .query_safe(blokli_client::api::SafeSelector::RegisteredNode(me.into()))
-        .await
-    {
-        Ok(safes) => safes.first().and_then(|safe| safe.address.parse().ok()),
-        Err(error) => {
-            tracing::warn!(%error, "failed to look up the safe of the node");
-            None
-        }
-    }
+        .await?;
+    Ok(safes.first().and_then(|safe| safe.address.parse().ok()))
 }
 
 #[cfg(test)]
