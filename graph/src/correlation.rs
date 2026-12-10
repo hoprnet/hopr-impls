@@ -25,9 +25,11 @@ pub struct SearchContext {
     /// Target exit node for this candidate-set computation, propagated into split sub-queries
     /// (such as `compute_paths_spread` and Phase-2 `simple_paths_from`) so affiliation exclusion
     /// always checks against the true exit.
+    #[serde(skip)]
     pub exit: Option<OffchainPublicKey>,
     /// When `true`, temporarily bypasses affiliation exclusion (used by callers performing a
     /// whole-query fallback retry after strict exclusion yields zero paths).
+    #[serde(skip)]
     pub relax_affiliation: bool,
 }
 impl SearchContext {

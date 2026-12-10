@@ -216,8 +216,10 @@ fn pairwise_relay_distinctness_should_exclude_relays_affiliated_with_earlier_hop
 
     // With `enforce_distinct_relays = false` (exit-only): allows both paths since neither relay
     // shares affiliation with `exit`.
-    let mut exit_only_cfg = AffiliationConfig::default();
-    exit_only_cfg.enforce_distinct_relays = false;
+    let exit_only_cfg = AffiliationConfig {
+        enforce_distinct_relays: false,
+        ..AffiliationConfig::default()
+    };
     let net_exit_only = Net::from_json_with_affiliation(json, exit_only_cfg)?;
     net_exit_only.set_affiliation("exit", NodeAffiliation::default().with_safe(addr(1)));
     net_exit_only.set_affiliation("r1", NodeAffiliation::default().with_safe(addr(2)));
@@ -317,8 +319,10 @@ fn exhaustion_should_respect_hard_vs_soft_fallback_and_scoped_relaxation() -> an
     }"#;
 
     // Hard exclusion (`fallback_when_exhausted = false`): returns empty when sole relay is affiliated.
-    let mut hard_cfg = AffiliationConfig::default();
-    hard_cfg.fallback_when_exhausted = false;
+    let hard_cfg = AffiliationConfig {
+        fallback_when_exhausted: false,
+        ..AffiliationConfig::default()
+    };
     let net_hard = Net::from_json_with_affiliation(json, hard_cfg)?;
     net_hard.set_affiliation("exit", NodeAffiliation::default().with_safe(addr(42)));
     net_hard.set_affiliation("r1", NodeAffiliation::default().with_safe(addr(42)));
@@ -365,8 +369,10 @@ fn exhaustion_should_respect_hard_vs_soft_fallback_and_scoped_relaxation() -> an
 
 #[test]
 fn affiliation_updates_node_removal_loopback_and_arc_delegation_should_be_consistent() -> anyhow::Result<()> {
-    let mut hard_cfg = AffiliationConfig::default();
-    hard_cfg.fallback_when_exhausted = false;
+    let hard_cfg = AffiliationConfig {
+        fallback_when_exhausted: false,
+        ..AffiliationConfig::default()
+    };
     let net = Net::from_json_with_affiliation(
         r#"{
           "me": "me",
@@ -411,9 +417,11 @@ fn affiliation_updates_node_removal_loopback_and_arc_delegation_should_be_consis
 
 #[test]
 fn affiliation_exclusion_can_be_disabled_via_config() -> anyhow::Result<()> {
-    let mut disabled = AffiliationConfig::default();
-    disabled.enabled = false;
-    disabled.fallback_when_exhausted = false;
+    let disabled = AffiliationConfig {
+        enabled: false,
+        fallback_when_exhausted: false,
+        ..AffiliationConfig::default()
+    };
     let net = Net::from_json_with_affiliation(
         r#"{
           "me": "me",

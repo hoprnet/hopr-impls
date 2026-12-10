@@ -202,6 +202,7 @@ where
         min_cost,
         move |c, w, i, _, _| cost_fn(c, w, i),
         edge_allowed,
+        |_, _| true,
         EdgeOrder::<fn(&_) -> f64>::Uniform,
         |_, _, _| {},
     )
@@ -219,7 +220,7 @@ pub(crate) enum BranchDecision {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn all_simple_paths_multi_observed<'a, TargetColl, G, S, F, C, P, W, O>(
+pub(crate) fn all_simple_paths_multi_observed<'a, TargetColl, G, S, F, C, P, N, W, O>(
     graph: G,
     from: G::NodeId,
     to: &'a HashSet<G::NodeId, S>,
@@ -231,6 +232,7 @@ pub(crate) fn all_simple_paths_multi_observed<'a, TargetColl, G, S, F, C, P, W, 
     min_cost: Option<C>,
     cost_fn: F,
     edge_allowed: P,
+    node_allowed: N,
     edge_order: EdgeOrder<W>,
     mut observe: O,
 ) -> impl Iterator<Item = (TargetColl, C)> + 'a
@@ -243,6 +245,7 @@ where
     C: Clone + PartialOrd + 'a,
     F: Fn(C, &<<G as IntoEdgeReferences>::EdgeRef as EdgeRef>::Weight, usize, G::NodeId, G::NodeId) -> C + 'a,
     P: Fn(&<<G as IntoEdgeReferences>::EdgeRef as EdgeRef>::Weight) -> bool + 'a,
+    N: Fn(&IndexSet<G::NodeId, S>, G::NodeId) -> bool + 'a,
     W: Fn(&<<G as IntoEdgeReferences>::EdgeRef as EdgeRef>::Weight) -> f64 + 'a,
     O: FnMut(&IndexSet<G::NodeId, S>, &<G as IntoEdgeReferences>::EdgeRef, BranchDecision) + 'a,
 {
@@ -281,6 +284,7 @@ where
                 }
                 if excluded_nodes.is_some_and(|excl| excl.contains(&child))
                     || allowed_nodes.is_some_and(|allowed| !allowed.contains(&child))
+                    || !node_allowed(&visited, child)
                 {
                     observe(&visited, &edge, BranchDecision::Excluded);
                     continue;
