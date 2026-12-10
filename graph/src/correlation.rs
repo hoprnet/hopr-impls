@@ -22,6 +22,13 @@ pub struct SearchContext {
     pub selection_id: u64,
     pub search_id: u64,
     pub phase: &'static str,
+    /// Target exit node for this candidate-set computation, propagated into split sub-queries
+    /// (such as `compute_paths_spread` and Phase-2 `simple_paths_from`) so affiliation exclusion
+    /// always checks against the true exit.
+    pub exit: Option<OffchainPublicKey>,
+    /// When `true`, temporarily bypasses affiliation exclusion (used by callers performing a
+    /// whole-query fallback retry after strict exclusion yields zero paths).
+    pub relax_affiliation: bool,
 }
 impl SearchContext {
     pub fn new(selection_id: u64, phase: &'static str) -> Self {
@@ -29,7 +36,21 @@ impl SearchContext {
             selection_id,
             search_id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             phase,
+            exit: None,
+            relax_affiliation: false,
         }
+    }
+
+    /// Associates this search scope with `exit` for exit-affiliation relay exclusion.
+    pub fn with_exit(mut self, exit: OffchainPublicKey) -> Self {
+        self.exit = Some(exit);
+        self
+    }
+
+    /// Bypasses affiliation exclusion within this scope for an unconstrained fallback retry.
+    pub fn with_relaxed_affiliation(mut self) -> Self {
+        self.relax_affiliation = true;
+        self
     }
 }
 
