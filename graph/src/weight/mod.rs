@@ -35,6 +35,7 @@ pub struct Observations {
 
 impl Observations {
     /// An edge whose loops are judged by `starvation` and counted for `window`.
+    #[cfg_attr(not(feature = "petgraph"), allow(dead_code))]
     pub(crate) fn with_loopback_params(starvation: StarvationParams, window: std::time::Duration) -> Self {
         Self {
             starvation,
@@ -54,11 +55,13 @@ impl Observations {
             .get_or_insert_with(|| TransportIntermediates::with_params(starvation, window))
     }
 
+    #[cfg_attr(not(feature = "petgraph"), allow(dead_code))]
     pub(crate) fn set_health(&mut self, health: Option<f64>) {
         self.health = health;
     }
 
     /// Credits a returned loopback to this edge without a latency; see [`TransportIntermediates::credit_loopback`].
+    #[cfg_attr(not(feature = "petgraph"), allow(dead_code))]
     pub(crate) fn credit_loopback(&mut self) {
         self.last_update = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -70,6 +73,7 @@ impl Observations {
     /// Whether the graph has judged this edge dead: nothing has come back over it, by traffic or by
     /// loopback. Production routing leaves such an edge out; probing still walks it, because a returning
     /// loop is the only way it can be seen to recover.
+    #[cfg_attr(not(feature = "petgraph"), allow(dead_code))]
     pub(crate) fn is_starved(&self) -> bool {
         self.intermediate_probe
             .is_some_and(|i| i.relay_starved_at(std::time::Instant::now()))
@@ -283,6 +287,7 @@ const SURB_BUCKET_WIDTH: std::time::Duration = std::time::Duration::from_secs(2)
 const SURB_BUCKETS: usize = 12;
 
 /// Span the SURB window covers, i.e. how far back delivery evidence is still counted.
+#[cfg_attr(not(feature = "petgraph"), allow(dead_code))]
 pub(crate) const fn surb_window() -> std::time::Duration {
     std::time::Duration::from_secs(SURB_BUCKET_WIDTH.as_secs() * SURB_BUCKETS as u64)
 }
@@ -312,8 +317,6 @@ const MIN_SURB_PEAK_FLOOR: f64 = 0.10;
 /// Below this floor, probing must not treat the edge as covered by healthy SURBs and instead
 /// prioritizes loopback verification to isolate the failing relay.
 const SURB_HEALTHY_FLOOR: f64 = 0.5;
-
-/// Window size for the intermediate latency minimum estimator.
 
 /// Tracks whether an active SURB collapse has been verified by a subsequent loopback return.
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
@@ -626,6 +629,7 @@ impl TransportIntermediates {
     /// A loop that returned over this edge. The edge was not timed on its own, so only the rates move:
     /// writing the latency it already carries back would pin a stale value, and a loop's round trip
     /// cannot be split between its edges.
+    #[cfg_attr(not(feature = "petgraph"), allow(dead_code))]
     fn credit_loopback(&mut self) {
         self.loopback.record_at(true, std::time::Instant::now());
         self.link.credit();

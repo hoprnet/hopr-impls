@@ -606,4 +606,61 @@ mod tests {
         let err = zero.validate().unwrap_err();
         assert!(err.field_errors().contains_key("neighbor_recheck_age"), "{err}");
     }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn deserializing_neighbor_recheck_age_should_accept_duration_and_none_and_reject_zero() -> anyhow::Result<()> {
+        struct OptStr<'a>(Option<&'a str>);
+
+        impl<'de> serde::de::IntoDeserializer<'de, serde::de::value::Error> for OptStr<'de> {
+            type Deserializer = Self;
+
+            fn into_deserializer(self) -> Self::Deserializer {
+                self
+            }
+        }
+
+        impl<'de> serde::de::Deserializer<'de> for OptStr<'de> {
+            type Error = serde::de::value::Error;
+
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+
+            fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+                match self.0 {
+                    Some(s) => visitor.visit_borrowed_str(s),
+                    None => visitor.visit_none(),
+                }
+            }
+
+            fn deserialize_option<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+                match self.0 {
+                    Some(s) => visitor.visit_some(serde::de::value::StrDeserializer::<Self::Error>::new(s)),
+                    None => visitor.visit_none(),
+                }
+            }
+        }
+
+        let parse = |val: Option<&str>| {
+            let map = [("neighbor_recheck_age", OptStr(val))];
+            EgressConfig::deserialize(serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new(
+                map.into_iter(),
+            ))
+            .map_err(|e| e.to_string())
+        };
+
+        let custom = parse(Some("45s")).map_err(anyhow::Error::msg)?;
+        assert_eq!(custom.neighbor_recheck_age, Some(std::time::Duration::from_secs(45)));
+
+        let zero_err = parse(Some("0s")).unwrap_err();
+        assert!(zero_err.contains("neighbor_recheck_age"), "{zero_err}");
+
+        let disabled = parse(None).map_err(anyhow::Error::msg)?;
+        assert_eq!(disabled.neighbor_recheck_age, None);
+
+        Ok(())
+    }
 }

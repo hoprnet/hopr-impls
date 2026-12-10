@@ -484,7 +484,7 @@ where
         // The further below its threshold a peer sits, the more often it is reprobed, so the deepest
         // deficit leads the sample, followed by stale peers oldest-first.
         degraded.sort_by(|left, right| right.1.total_cmp(&left.1));
-        stale.sort_by(|left, right| right.1.cmp(&left.1));
+        stale.sort_by_key(|left| std::cmp::Reverse(left.1));
 
         let sample = uniform_shuffle(fresh)
             .into_iter()

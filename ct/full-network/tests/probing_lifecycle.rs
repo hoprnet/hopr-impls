@@ -185,18 +185,21 @@ async fn pre_connection_probing_should_bootstrap_neighbors_then_map_two_and_thre
                 },
                 path_id,
             )) => {
-                if path.as_ref().len() == 2 {
+                let hops = path.as_ref().len();
+                if hops == 2 {
                     saw_2hop = true;
-                } else if path.as_ref().len() == 3 {
+                } else if hops == 3 {
                     saw_3hop = true;
                 }
+                // Simulate realistic per-edge RTT (~40ms per edge: 120ms for 2-hop, 160ms for 3-hop).
+                let simulated_rtt_ms = ((hops + 1) as u128) * 40;
                 let bytes: Vec<u8> = path_id.iter().flat_map(|s| s.to_le_bytes()).collect();
                 graph.record_edge(MeasurableEdge::Probe(Ok(EdgeTransportTelemetry::<
                     NeighborTelemetry,
                     LoopTelemetry,
                 >::Loopback(LoopTelemetry {
                     path: bytes,
-                    timestamp_ms: now_ms().saturating_sub(80),
+                    timestamp_ms: now_ms().saturating_sub(simulated_rtt_ms),
                 }))));
             }
             _ => {}

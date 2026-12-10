@@ -24,6 +24,7 @@ pub struct TransportLinkMeasurement {
 
 impl TransportLinkMeasurement {
     /// A success that carries no timing: counts toward the rate and leaves the latency average alone.
+    #[cfg_attr(not(feature = "petgraph"), allow(dead_code))]
     pub(super) fn credit(&mut self) {
         self.samples = self.samples.saturating_add(1);
         self.probe_success_rate.update(1.0);
@@ -105,6 +106,8 @@ pub(super) fn latency_score(latency: std::time::Duration) -> f64 {
 /// Latency factor for a link whose probes produced no timing at all.
 const NO_LATENCY_DATA_FLOOR: f64 = 0.05;
 
+/// Window size for the intermediate latency minimum estimator.
+///
 /// HOPR relays inject strictly positive random exponential mixing delays (RFC-0006 §4). Taking
 /// the minimum of the last `INTERMEDIATE_LATENCY_WINDOW` residual samples strips random mixing
 /// spikes while converging to true congestion within five samples.
