@@ -107,7 +107,8 @@ pub(crate) struct ControlState {
 pub struct EgressControl {
     state: Arc<watch::Sender<ControlState>>,
     coverage: Arc<CoverageCounters>,
-    wake: Arc<Notify>,
+    wake_neighbors: Arc<Notify>,
+    wake_loopbacks: Arc<Notify>,
 }
 
 impl Default for EgressControl {
@@ -115,7 +116,8 @@ impl Default for EgressControl {
         Self {
             state: Arc::new(watch::channel(ControlState::default()).0),
             coverage: Arc::new(CoverageCounters::default()),
-            wake: Arc::new(Notify::new()),
+            wake_neighbors: Arc::new(Notify::new()),
+            wake_loopbacks: Arc::new(Notify::new()),
         }
     }
 }
@@ -129,18 +131,23 @@ impl EgressControl {
         self.coverage.clone()
     }
 
-    pub(crate) fn wake_handle(&self) -> Arc<Notify> {
-        self.wake.clone()
+    pub(crate) fn wake_neighbors_handle(&self) -> Arc<Notify> {
+        self.wake_neighbors.clone()
     }
 
-    /// Tells an idle probe stream to re-examine the graph.
+    pub(crate) fn wake_loopbacks_handle(&self) -> Arc<Notify> {
+        self.wake_loopbacks.clone()
+    }
+
+    /// Tells idle probe streams (both neighbor and loopback) to re-examine the graph.
     ///
     /// The graph is read through `NetworkGraphView`, which has no change notification and gives
     /// the generator no clock, so an idle stream cannot notice on its own that a neighbour
     /// disconnected or that a recorded outcome dropped its rate. Whoever records those
     /// observations calls this after writing them, and the next pull sees the new state.
     pub fn wake_probing(&self) {
-        self.wake.notify_one();
+        self.wake_neighbors.notify_one();
+        self.wake_loopbacks.notify_one();
     }
 
     /// Caps the loopback best set to `cap` paths, `None` to keep the plain `best_set_size` cap.

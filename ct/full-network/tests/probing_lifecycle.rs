@@ -87,6 +87,7 @@ fn test_cfg() -> EgressConfig {
         readd_probability: 0.0,
         best_path_share: 0.9,
         best_set_size: 100,
+        neighbor_recheck_age: Some(Duration::from_secs(300)),
     }
 }
 
@@ -578,5 +579,48 @@ async fn wake_probing_should_wake_both_idle_neighbor_and_idle_loopback_streams()
 
     assert!(saw_neighbor_b, "neighbor stream must wake on wake_probing()");
     assert!(saw_loopback_ab, "loopback stream must wake on wake_probing()");
+    Ok(())
+}
+
+// ── C4: Stale connected neighbor re-probing ──────────────────────────────
+
+#[tokio::test]
+async fn stale_connected_neighbor_should_be_reprobed_after_recheck_age() -> anyhow::Result<()> {
+    let (me, peer) = (random_key(), random_key());
+    let graph = Arc::new(ChannelGraph::new(me));
+
+    let cfg = EgressConfig {
+        neighbor_recheck_age: Some(Duration::from_millis(60)),
+        readd_probability: 0.0,
+        ..test_cfg()
+    };
+
+    fund_edge(&graph, &me, &peer, true);
+    measure_neighbor(&graph, &me, &peer, cfg.stable_samples);
+
+    let discovery = FullNetworkDiscovery::new(me, cfg, graph.clone());
+    let control = discovery.control();
+    let stream = discovery.build();
+    pin_mut!(stream);
+
+    // While fresh (<60ms), the measured connected neighbor stays quiet.
+    assert!(
+        timeout(Duration::from_millis(20), stream.next()).await.is_err(),
+        "a freshly measured connected neighbor must not be immediately re-probed"
+    );
+
+    // Wait past `neighbor_recheck_age`, then wake probing: the stale neighbor must be re-probed.
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    control.wake_probing();
+
+    let probe = timeout(STEP_TIMEOUT, stream.next())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("stream ended"))?;
+    match probe {
+        ProbeRouting::Neighbor(DestinationRouting::Forward { destination, .. }) => {
+            assert_eq!(*destination, NodeId::from(peer));
+        }
+        other => anyhow::bail!("expected neighbor re-probe for stale peer, got {other:?}"),
+    }
     Ok(())
 }

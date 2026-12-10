@@ -82,6 +82,14 @@ pub struct EgressConfig {
     /// Most paths the best set holds. At least 1.
     #[default(default_best_set_size())]
     pub best_set_size: usize,
+
+    /// Maximum age of a measured connected neighbor's last observation before it is re-probed.
+    ///
+    /// Keeps stale latency or liveness measurements on long-lived connections from persisting
+    /// indefinitely even when `readd_probability` is zero. `None` disables age-based re-probing;
+    /// `Some(Duration::ZERO)` is rejected.
+    #[default(default_neighbor_recheck_age())]
+    pub neighbor_recheck_age: Option<std::time::Duration>,
 }
 
 impl EgressConfig {
@@ -195,6 +203,14 @@ impl EgressConfig {
             );
         }
 
+        if self.neighbor_recheck_age.is_some_and(|age| age.is_zero()) {
+            errors.add(
+                "neighbor_recheck_age",
+                ValidationError::new("zero_neighbor_recheck_age")
+                    .with_message("neighbor_recheck_age must be greater than zero when set".into()),
+            );
+        }
+
         if errors.is_empty() { Ok(()) } else { Err(errors) }
     }
 }
@@ -240,6 +256,8 @@ struct EgressConfigFields {
     best_path_share: f64,
     #[serde(default = "default_best_set_size")]
     best_set_size: usize,
+    #[serde(default = "default_neighbor_recheck_age", with = "humantime_serde")]
+    neighbor_recheck_age: Option<std::time::Duration>,
 }
 
 /// Rejects anything outside `[0, 1]`.
@@ -287,6 +305,7 @@ impl TryFrom<EgressConfigFields> for EgressConfig {
             readd_probability: fields.readd_probability,
             best_path_share: fields.best_path_share,
             best_set_size: fields.best_set_size,
+            neighbor_recheck_age: fields.neighbor_recheck_age,
         };
 
         cfg.validate().map(|()| cfg).map_err(|errors| errors.to_string())
@@ -322,6 +341,11 @@ const fn default_best_path_share() -> f64 {
 #[inline]
 const fn default_best_set_size() -> usize {
     100
+}
+
+#[inline]
+const fn default_neighbor_recheck_age() -> Option<std::time::Duration> {
+    Some(std::time::Duration::from_secs(300))
 }
 
 #[inline]
@@ -565,5 +589,21 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn zero_neighbor_recheck_age_should_be_invalid_while_none_disables_it() {
+        let disabled = EgressConfig {
+            neighbor_recheck_age: None,
+            ..Default::default()
+        };
+        assert!(disabled.validate().is_ok());
+
+        let zero = EgressConfig {
+            neighbor_recheck_age: Some(std::time::Duration::ZERO),
+            ..Default::default()
+        };
+        let err = zero.validate().unwrap_err();
+        assert!(err.field_errors().contains_key("neighbor_recheck_age"), "{err}");
     }
 }
