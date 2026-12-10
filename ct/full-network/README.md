@@ -1,42 +1,56 @@
 # hopr-ct-full-network
 
-Full implementation of the Telemetry functionality as specified in the HOPR RFCs along with optional noise (cover traffic) generation
+Pull-driven network probing and optional cover-traffic (`noise`) generator for the [HOPR](https://hoprnet.org/) mixnet, paired with
+`hopr-network-graph`.
 
-Part of the [HOPR](https://hoprnet.org/) protocol implementation.
+## Architecture and specification
 
-## Steering egress traffic at runtime
+- Workspace overview: [`docs/overview.md`](../../docs/overview.md)
+- Subsystem spec and test matrix: [`docs/spec.md`](../../docs/spec.md)
+- Decision records: [`docs/decisions/`](../../docs/decisions/)
+- Protocol specification:
+  [RFC-0010: Automatic Path Discovery](https://github.com/hoprnet/rfc/blob/main/rfcs/RFC-0010-automatic-path-discovery/0010-automatic-path-discovery.md)
 
-`FullNetworkDiscovery::control()` returns a cloneable `EgressControl`. Take a clone before the prober is handed to the node. Changes reach
-streams that are already running.
+## How probing works
 
-- **Probing is pull driven.** The probe stream yields one probe per pull and holds no timer. The consumer owns the pacing, the per-window
-  budget and the clock; this crate only decides what to probe next. The consumer also owns the on/off switch (in hoprnet that is
-  `ProbeControl::set_dial`).
-- `set_best_set_cap(Some(paths))` caps the best set to what one window can re-measure. `None` leaves only `EgressConfig::best_set_size`.
-- `wake_probing()` tells an idle stream to re-examine the graph. The graph has no change notification and the generator reads no clock, so
-  whoever records a disconnect or a probe outcome should call it; otherwise a stream with nothing to offer stays parked.
-- `set_path_weights(PathWeights)` hands in the path planner's own evaluation, so probing follows the distribution routing uses. Without it
-  every path weighs the same.
-- `set_focus(exits)` / `clear_focus()` draw the best set from the loops around the exits, forward loops first. The rest of the network is
-  still explored at the configured share, so a focus is not a hard restriction. An exit needs no channel and no edge back to this node.
-- `set_noise(bool)` switches cover traffic (`noise` feature, on by default). Default off. Cover traffic keeps its own interval.
-- `coverage()` reports the edges the last completed loopback cycle saw fresh SURB evidence for.
+`ProbingTrafficGeneration::build()` merges two independent pull-driven streams (`neighbor_probes` and `loopback_probes`) with fair
+alternating selection (`PollNext::toggle`). Neither stream holds a pacing timer; the caller owns probe pacing and budget.
 
-### What the generator probes
+### Neighbor probing
 
-A neighbor is probed until it has `EgressConfig::stable_samples` recorded outcomes, and left alone while it stays connected, apart from a
-small random re-add (`EgressConfig::readd_probability`). An offer the consumer drops is not a sample. A connection drop restarts the count,
-and a success or acknowledgement rate below its threshold brings the peer back, the furthest below first.
+1. Unmeasured peers are probed until `EgressConfig::stable_samples` recorded outcomes accumulate (dropped offers do not count; disconnects
+   reset the counter).
+2. Peers whose probe success rate or ack rate falls below `min_success_rate` / `min_ack_rate` are re-probed deepest-deficit first.
+3. Connected peers whose last observation is older than `neighbor_recheck_age` (default `5m`, `None` disables) are re-probed oldest-first,
+   in addition to the steady `readd_probability` draw. Removed peers are pruned automatically.
 
-Loopbacks skip a path only when every one of its edges already carries fresh SURB evidence, and prefer paths with more unmeasured edges. The
-best set is the paths the planner values most, and the exploration share spends the rest of the cycle outside it. Successive cycles start
-further into the enumeration, so a candidate set larger than one window is still covered.
+### Loopback probing and SURB coordination
 
-`EgressConfig::interval` paces cover traffic only; probe generation reads no clock.
+Each bounded loopback pass samples 2-hop and 3-hop loops (`LOOPBACK_SAMPLE = 100` per hop count, rotated via a bounded `recently_probed`
+set) and schedules in three priority tiers:
 
-## Specification
+1. **SURB anomalies first:** Any loop touching an edge with `has_surb_anomaly()` (live SURB collapse or severely degraded/zero delivery)
+   jumps to the front so probing isolates the faulty relay within one probe round.
+2. **Pre-connection latency discovery:** Loops with unmeasured interior edges are probed ahead of already-measured loops, establishing
+   baseline latencies before sessions depend on them.
+3. **Steady maintenance and recovery:** Already-measured loops follow `PathWeights`, exit `focus`, and `best_path_share` / exploration
+   interleaving. Loops unvalued by routing (e.g. crossing starved relays) keep a positive recovery floor so dead relays can still be seen to
+   recover.
 
-- [RFC-0010: Automatic Path Discovery](https://github.com/hoprnet/rfc/blob/main/rfcs/RFC-0010-automatic-path-discovery/0010-automatic-path-discovery.md)
+Loops where every edge already carries `has_healthy_surb_evidence()` are skipped so probe budget shifts to edges not covered by active SURB
+traffic.
+
+## Runtime control (`EgressControl`)
+
+Call `FullNetworkDiscovery::control()` before handing the prober to the node. All changes apply immediately to running streams:
+
+- `wake_probing()`: wakes both idle neighbor and idle loopback streams after graph updates.
+- `set_path_weights(PathWeights)`: aligns loopback priorities with the path planner's weights.
+- `set_focus(exits)` / `clear_focus()`: biases the best set toward loops around `exits` (forward loops first) while retaining the
+  exploration share.
+- `set_best_set_cap(Option<usize>)`: bounds the best set to one consumer window's capacity.
+- `set_noise(bool)`: toggles timed cover traffic (`noise` feature, default off; paced by `EgressConfig::interval`).
+- `coverage()`: returns distinct edges carrying healthy SURB evidence on the last completed loopback cycle.
 
 ## License
 
