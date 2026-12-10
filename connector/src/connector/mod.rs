@@ -615,6 +615,8 @@ where
             /// give the remaining seven. `ServiceEvent` rather than the whole `ChainEvent`, so a
             /// registry stream cannot smuggle an account or channel event through here.
             Service(ServiceEvent),
+            /// New wxHOPR allowance that the node's Safe grants to the Channels contract.
+            SafeAllowance(Address, HoprBalance),
             /// Time to check the health of the subscriptions.
             HealthCheck,
             /// Time to reconcile the node's own channels with Blokli.
@@ -657,6 +659,10 @@ where
             read_replayed_registry(&client, timeout / REGISTRY_READ_BUDGET_DIVISOR).await;
         tracing::info!(elapsed = ?registry_read_started.elapsed(), "read the service registry");
 
+        // shortcut: the Safe is looked up once per connection, a node registered with a Safe later gets its
+        // allowance updates after the next connect.
+        let my_safe = safe::registered_safe(client.as_ref(), me).await?;
+
         // Counts of the accounts and open channels received so far, for the timeout report.
         let sync_progress = std::sync::Arc::new((AtomicU32::new(0), AtomicU32::new(0)));
         let task_sync_progress = sync_progress.clone();
@@ -683,6 +689,25 @@ where
                 let (service_types, service_types_health) = client.subscribe_service_types_with_health(None)?;
                 let (registry_config, registry_config_health) =
                     client.subscribe_service_registry_config_with_health()?;
+                let safe_allowance = my_safe
+                    .map(|safe| {
+                        client
+                            .subscribe_safe_hopr_approval_with_health(safe.into())
+                            .map(|sub| (safe, sub))
+                    })
+                    .transpose()?;
+                let mut health = vec![
+                    accounts_health,
+                    channels_health,
+                    ticket_params_health,
+                    services_health,
+                    service_types_health,
+                    registry_config_health,
+                ];
+                let safe_allowance = safe_allowance.map(|(safe, (stream, safe_allowance_health))| {
+                    health.push(safe_allowance_health);
+                    (safe, stream)
+                });
                 Ok((
                     (
                         accounts,
@@ -691,15 +716,9 @@ where
                         services,
                         service_types,
                         registry_config,
+                        safe_allowance,
                     ),
-                    vec![
-                        accounts_health,
-                        channels_health,
-                        ticket_params_health,
-                        services_health,
-                        service_types_health,
-                        registry_config_health,
-                    ],
+                    health,
                 ))
             })();
 
@@ -711,6 +730,7 @@ where
                     service_stream,
                     service_type_stream,
                     service_registry_config_stream,
+                    safe_allowance,
                 ),
                 subscription_health,
             ) = match connections {
@@ -975,6 +995,34 @@ where
                 .map_err(|error| SubscriptionError::new("service_registry_config", error))
                 .fuse();
 
+            // Allowance updates of the node's Safe; without a Safe there is nothing to subscribe to.
+            let safe_allowance_stream = match safe_allowance {
+                Some((safe, approvals)) => futures::future::Either::Left(with_subscription_end(
+                    approvals
+                        .map_err(ConnectorError::from)
+                        .and_then(move |approval| {
+                            futures::future::ready(
+                                approval
+                                    .allowance
+                                    .0
+                                    .parse()
+                                    .map(|allowance| SubscribedEventType::SafeAllowance(safe, allowance))
+                                    .map_err(|_| {
+                                        ConnectorError::TypeConversion(format!(
+                                            "invalid safe allowance: {}",
+                                            approval.allowance.0
+                                        ))
+                                    }),
+                            )
+                        })
+                        .map_err(|error| SubscriptionError::new("safe_allowance", error))
+                        .fuse(),
+                    "safe_allowance",
+                    health.clone(),
+                )),
+                None => futures::future::Either::Right(futures::stream::pending()),
+            };
+
             let mut account_counter = 0;
             let mut open_channels = OpenChannelCounter::default();
             let mut channel_counter = 0;
@@ -1023,6 +1071,7 @@ where
                     "service_registry_config",
                     health.clone(),
                 ),
+                safe_allowance_stream,
             )
                 .merge();
             futures::stream::Abortable::new(with_health_checks(subscriptions, health_checks), abort_reg)
@@ -1155,6 +1204,12 @@ where
                             let event = ChainEvent::from(event);
                             tracing::debug!(%event, "service registry changed");
                             let _ = event_tx.broadcast_direct(event).await;
+                        }
+                        Ok(SubscribedEventType::SafeAllowance(safe, allowance)) => {
+                            tracing::debug!(%safe, %allowance, "safe allowance changed");
+                            let _ = event_tx
+                                .broadcast_direct(ChainEvent::SafeAllowanceChanged(safe, allowance))
+                                .await;
                         }
                         Ok(SubscribedEventType::HealthCheck) => {}
                         Ok(SubscribedEventType::ReconcileChannels) => {
