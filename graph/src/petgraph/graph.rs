@@ -304,8 +304,6 @@ impl hopr_api::graph::NetworkGraphView for ChannelGraph {
     }
 
     fn node_count(&self) -> usize {
-        // The key mapping, not the vertex count: a removed node stays behind as an isolated vertex
-        // so its slot is never reissued (see `remove_node`), and those must not be counted.
         self.inner.read().indices.len()
     }
 
@@ -368,39 +366,16 @@ impl hopr_api::graph::NetworkGraphWrite for ChannelGraph {
         }
     }
 
-    /// Removes a node, retiring its slot rather than freeing it.
+    /// Removes a node and all of its incident edges, releasing its slot claim.
     ///
-    /// A [`StableDiGraph`] keeps every other node's index where it is, but it also keeps a free
-    /// list, so a genuinely removed node's index is handed to the next node added. Both halves
-    /// matter here: a [`PathId`](hopr_api::types::internal::routing::PathId) names nodes by slot,
-    /// and SURB telemetry resolves slots when a round-trip is minted but reports them an interval
-    /// later. A slot that came to mean a different node in between would credit edges the
-    /// round-trip never traversed, and would look entirely ordinary while doing it -- the legs
-    /// would join and the edges would exist.
-    ///
-    /// So the node is emptied instead of deleted: every incident edge goes, and it is dropped from
-    /// the key mapping, which is what every lookup and every traversal reads. What is left behind
-    /// is an isolated, unreachable vertex whose only job is to hold its index out of circulation.
-    /// A stale id that lands on it finds no edges and the report is discarded, which is the correct
-    /// outcome for evidence about a node that is gone.
+    /// [`PathId`](hopr_api::types::internal::routing::PathId) slots are key-derived
+    /// (`path_id::encode`), not petgraph indices, so removing the vertex cannot cause slot
+    /// aliasing when petgraph reuses the vacated `NodeIndex`.
     fn remove_node(&self, key: &OffchainPublicKey) {
         let mut inner = self.inner.write();
         if let Some((_, idx)) = inner.indices.remove_by_left(key) {
             inner.release_slot(key, idx);
-            let incident: Vec<_> = {
-                use petgraph::visit::EdgeRef;
-
-                inner
-                    .graph
-                    .edges_directed(idx, petgraph::Direction::Outgoing)
-                    .chain(inner.graph.edges_directed(idx, petgraph::Direction::Incoming))
-                    .map(|e| e.id())
-                    .collect()
-            };
-
-            for edge in incident {
-                inner.graph.remove_edge(edge);
-            }
+            inner.graph.remove_node(idx);
         }
     }
 

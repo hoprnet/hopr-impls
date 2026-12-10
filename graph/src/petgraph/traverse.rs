@@ -18,7 +18,7 @@ use petgraph::{graph::NodeIndex, visit::EdgeRef};
 
 use crate::{
     ChannelGraph,
-    algorithm::{BranchDecision, all_simple_paths_multi_observed},
+    algorithm::{BranchDecision, EdgeOrder, all_simple_paths_multi_observed},
     diagnostics::SearchRecord,
     graph::InnerGraph,
     petgraph::path_id,
@@ -58,12 +58,14 @@ pub(crate) fn find_paths<C>(
     inner: &InnerGraph,
     source: NodeIndex,
     destinations: &HashSet<NodeIndex>,
+    allowed_nodes: Option<&HashSet<NodeIndex>>,
     length: usize,
     take_count: Option<usize>,
     initial_value: C,
     min_value: Option<C>,
     value_fn: SharedValueFn<C>,
     starved: StarvedEdges,
+    edge_penalty: f64,
     search: &mut SearchRecord,
 ) -> Vec<(Vec<OffchainPublicKey>, PathId, C)>
 where
@@ -74,17 +76,28 @@ where
     }
 
     let intermediates = length - 1;
+    let now = Instant::now();
 
     let selection_id = search.selection_id;
     let search_id = search.search_id;
     let phase = search.phase;
     let diagnostics = RefCell::new(search);
     let evaluation = Cell::new(0u64);
-    let paths = all_simple_paths_multi_observed::<Vec<_>, _, RandomState, _, _, _, _>(
+    let edge_order = match starved {
+        StarvedEdges::Walk => EdgeOrder::Uniform,
+        StarvedEdges::Exclude => EdgeOrder::Weighted(move |w: &crate::Observations| {
+            let base = w.score_at(now).unwrap_or(edge_penalty);
+            let health = w.health().unwrap_or(1.0);
+            let s = (base * health).max(1e-3);
+            s * s
+        }),
+    };
+    let paths = all_simple_paths_multi_observed::<Vec<_>, _, RandomState, _, _, _, _, _>(
         &inner.graph,
         source,
         destinations,
         None,
+        allowed_nodes,
         intermediates,
         Some(intermediates),
         initial_value,
@@ -99,6 +112,7 @@ where
         },
         // A starved edge is what probing must still reach, so only routing leaves it out.
         move |w| starved == StarvedEdges::Walk || !w.is_starved(),
+        edge_order,
         |visited, edge, reason| {
             let mut search = diagnostics.borrow_mut();
             match reason {
@@ -265,12 +279,14 @@ impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
                 &inner,
                 *start,
                 &end,
+                None,
                 length,
                 take_count,
                 value_fn.initial_value(),
                 value_fn.min_value(),
                 value_fn.into_value_fn(),
                 StarvedEdges::Exclude,
+                self.edge_penalty,
                 &mut search,
             )
             .into_iter()
@@ -353,12 +369,14 @@ impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
                 &inner,
                 *start,
                 &destinations,
+                None,
                 length,
                 take_count,
                 value_fn.initial_value(),
                 value_fn.min_value(),
                 value_fn.into_value_fn(),
                 StarvedEdges::Exclude,
+                self.edge_penalty,
                 &mut search,
             )
         })();
@@ -444,12 +462,14 @@ impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
                         &inner,
                         *me_idx,
                         &connected_neighbors,
+                        None,
                         hops,
                         take_count,
                         value_fn.initial_value(),
                         value_fn.min_value(),
                         value_fn.into_value_fn(),
                         StarvedEdges::Walk,
+                        self.edge_penalty,
                         &mut search,
                     )
                     .into_iter()
@@ -744,27 +764,6 @@ impl FocusPaths {
     }
 }
 
-/// Copy of `inner` holding only `keep`, with the edges between those nodes.
-fn induced(inner: &InnerGraph, keep: &HashSet<NodeIndex>) -> (InnerGraph, HashMap<NodeIndex, NodeIndex>) {
-    use petgraph::visit::{EdgeRef, IntoEdgeReferences};
-
-    let mut sub = InnerGraph::default();
-    let mut renamed = HashMap::new();
-    for old in keep {
-        if let Some(key) = inner.indices.get_by_right(old) {
-            let new = sub.graph.add_node(*key);
-            sub.indices.insert(*key, new);
-            renamed.insert(*old, new);
-        }
-    }
-    for edge in inner.graph.edge_references() {
-        if let (Some(source), Some(target)) = (renamed.get(&edge.source()), renamed.get(&edge.target())) {
-            sub.graph.add_edge(*source, *target, *edge.weight());
-        }
-    }
-    (sub, renamed)
-}
-
 impl FocusedLoopback for ChannelGraph {
     fn focused_loopback(
         &self,
@@ -800,10 +799,11 @@ impl FocusedLoopback for ChannelGraph {
             }
 
             let paths = FocusPaths::new(&inner, me, &exits);
-            let (sub, renamed) = induced(&inner, &paths.neighborhood(&inner, me, &exits));
-            let Some(&sub_me) = renamed.get(&me) else {
-                return vec![];
-            };
+            let neighborhood = paths.neighborhood(&inner, me, &exits);
+            let focused_closing: HashSet<NodeIndex> = closing_neighbors(&inner, me)
+                .into_iter()
+                .filter(|n| neighborhood.contains(n))
+                .collect();
             // Only loops that can actually be sent may be probed: the same value function as
             // `simple_loopback_to_self` rejects an unfunded edge, except for the closing edge back to `me`
             // which is appended after path-finding.
@@ -818,9 +818,10 @@ impl FocusedLoopback for ChannelGraph {
             let index_of = |key: &OffchainPublicKey| inner.indices.get_by_left(key).copied();
 
             let mut ranked = find_paths(
-                &sub,
-                sub_me,
-                &closing_neighbors(&sub, sub_me),
+                &inner,
+                me,
+                &focused_closing,
+                Some(&neighborhood),
                 hops,
                 // Unrelated loops inside the neighborhood come out in no useful order, so the bound applies after
                 // ranking. The cap only limits the work of the search.
@@ -830,6 +831,7 @@ impl FocusedLoopback for ChannelGraph {
                 value_fn.into_value_fn(),
                 // Focused loops probe, so they walk starved edges too: a returning loop is how a relay recovers.
                 StarvedEdges::Walk,
+                self.edge_penalty,
                 &mut search,
             )
             .into_iter()
