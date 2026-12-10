@@ -57,9 +57,77 @@ pub struct AffiliationConfig {
 impl AffiliationConfig {
     /// Validates prefix lengths without silently clamping out-of-range values.
     pub fn validate(&self) -> Result<(), String> {
-        let _ = self;
+        if let Some(len) = self.ipv4_prefix_len
+            && !(1..=32).contains(&len)
+        {
+            return Err(format!("ipv4_prefix_len must be in 1..=32, got {len}"));
+        }
+        if let Some(len) = self.ipv6_prefix_len
+            && !(1..=128).contains(&len)
+        {
+            return Err(format!("ipv6_prefix_len must be in 1..=128, got {len}"));
+        }
         Ok(())
     }
+}
+
+/// Returns `true` for globally routable unicast IPv4 addresses.
+///
+/// Mirrors Rust's unstable `Ipv4Addr::is_global` so local clusters, Docker networks, CGNAT, and
+/// RFC documentation ranges do not collapse distinct relays into one subnet.
+fn is_global_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    let is_this_network = a == 0; // 0.0.0.0/8 (RFC 1122)
+    let is_cgnat = a == 100 && (64..=127).contains(&b); // 100.64.0.0/10 (RFC 6598)
+    let is_ietf_protocol = a == 192 && b == 0 && c == 0; // 192.0.0.0/24 (RFC 6890)
+    let is_benchmarking = a == 198 && (18..=19).contains(&b); // 198.18.0.0/15 (RFC 2544)
+    let is_reserved = a >= 240; // 240.0.0.0/4
+
+    !(is_this_network
+        || ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_cgnat
+        || is_ietf_protocol
+        || is_benchmarking
+        || is_reserved)
+}
+
+/// Returns `true` for globally routable unicast IPv6 addresses.
+fn is_global_ipv6(ip: Ipv6Addr) -> bool {
+    let segs = ip.segments();
+    let is_documentation = segs[0] == 0x2001 && segs[1] == 0x0db8; // 2001:db8::/32 (RFC 3849)
+    let is_benchmarking = segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0; // 2001:2::/48 (RFC 5180)
+    let is_discard = segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0; // 100::/64 (RFC 6666)
+    let is_ipv4_mapped = ip.to_ipv4_mapped().is_some();
+
+    !(ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_unique_local()
+        || ip.is_unicast_link_local()
+        || is_documentation
+        || is_benchmarking
+        || is_discard
+        || is_ipv4_mapped)
+}
+
+/// Masks an IPv4 address down to its leading `prefix_len` bits (`1..=32`).
+fn ipv4_prefix(ip: Ipv4Addr, prefix_len: u8) -> u32 {
+    let shift = 32u32.saturating_sub(u32::from(prefix_len));
+    let mask = if shift >= 32 { 0 } else { u32::MAX << shift };
+    u32::from(ip) & mask
+}
+
+/// Masks an IPv6 address down to its leading `prefix_len` bits (`1..=128`).
+fn ipv6_prefix(ip: Ipv6Addr, prefix_len: u8) -> u128 {
+    let shift = 128u32.saturating_sub(u32::from(prefix_len));
+    let mask = if shift >= 128 { 0 } else { u128::MAX << shift };
+    u128::from(ip) & mask
 }
 
 /// Which affiliation signal caused two nodes to be treated as non-independent.
@@ -154,15 +222,11 @@ impl NodeAffiliation {
         for multiaddr in addrs {
             for protocol in multiaddr.iter() {
                 match protocol {
-                    Protocol::Ip4(v4) => {
-                        if !self.ipv4_addrs.contains(&v4) {
-                            self.ipv4_addrs.push(v4);
-                        }
+                    Protocol::Ip4(v4) if !self.ipv4_addrs.contains(&v4) => {
+                        self.ipv4_addrs.push(v4);
                     }
-                    Protocol::Ip6(v6) => {
-                        if !self.ipv6_addrs.contains(&v6) {
-                            self.ipv6_addrs.push(v6);
-                        }
+                    Protocol::Ip6(v6) if !self.ipv6_addrs.contains(&v6) => {
+                        self.ipv6_addrs.push(v6);
                     }
                     _ => {}
                 }
@@ -178,7 +242,62 @@ impl NodeAffiliation {
 
     /// Returns the first configured affiliation signal shared by `self` and `other`, if any.
     pub fn match_reason(&self, other: &Self, config: &AffiliationConfig) -> Option<AffiliationMatch> {
-        let _ = (self, other, config);
+        if !config.enabled {
+            return None;
+        }
+        if config.match_safe
+            && let (Some(a), Some(b)) = (self.safe, other.safe)
+            && a == b
+        {
+            return Some(AffiliationMatch::SameSafe);
+        }
+        if config.match_safe_owner && self.safe_owners.iter().any(|owner| other.safe_owners.contains(owner)) {
+            return Some(AffiliationMatch::SameSafeOwner);
+        }
+        if let Some(prefix_len) = config.ipv4_prefix_len {
+            // IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) represent IPv4 endpoints and are
+            // evaluated under the IPv4 prefix rule rather than IPv6 (which would otherwise either
+            // evade matching against a raw IPv4 address or falsely collide all mapped addresses on
+            // the shared `::ffff:0:0/96` prefix).
+            let v4_eligible = |ip: Ipv4Addr| !config.ignore_non_global_ips || is_global_ipv4(ip);
+            let self_v4 = || {
+                self.ipv4_addrs
+                    .iter()
+                    .copied()
+                    .chain(self.ipv6_addrs.iter().filter_map(|v6| v6.to_ipv4_mapped()))
+                    .filter(|&ip| v4_eligible(ip))
+            };
+            let other_v4 = || {
+                other
+                    .ipv4_addrs
+                    .iter()
+                    .copied()
+                    .chain(other.ipv6_addrs.iter().filter_map(|v6| v6.to_ipv4_mapped()))
+                    .filter(|&ip| v4_eligible(ip))
+            };
+            let matched = self_v4().any(|a| {
+                let p = ipv4_prefix(a, prefix_len);
+                other_v4().any(|b| ipv4_prefix(b, prefix_len) == p)
+            });
+            if matched {
+                return Some(AffiliationMatch::SameIpv4Prefix);
+            }
+        }
+        if let Some(prefix_len) = config.ipv6_prefix_len {
+            let v6_eligible =
+                |ip: &Ipv6Addr| ip.to_ipv4_mapped().is_none() && (!config.ignore_non_global_ips || is_global_ipv6(*ip));
+            let matched = self.ipv6_addrs.iter().filter(|ip| v6_eligible(ip)).any(|a| {
+                let p = ipv6_prefix(*a, prefix_len);
+                other
+                    .ipv6_addrs
+                    .iter()
+                    .filter(|ip| v6_eligible(ip))
+                    .any(|b| ipv6_prefix(*b, prefix_len) == p)
+            });
+            if matched {
+                return Some(AffiliationMatch::SameIpv6Prefix);
+            }
+        }
         None
     }
 
@@ -214,20 +333,26 @@ mod tests {
         assert!(defaults.validate().is_ok());
 
         for bad_v4 in [0u8, 33, 255] {
-            let mut cfg = AffiliationConfig::default();
-            cfg.ipv4_prefix_len = Some(bad_v4);
+            let cfg = AffiliationConfig {
+                ipv4_prefix_len: Some(bad_v4),
+                ..AffiliationConfig::default()
+            };
             assert!(cfg.validate().is_err(), "ipv4 prefix /{bad_v4} must be rejected");
         }
 
         for bad_v6 in [0u8, 129, 255] {
-            let mut cfg = AffiliationConfig::default();
-            cfg.ipv6_prefix_len = Some(bad_v6);
+            let cfg = AffiliationConfig {
+                ipv6_prefix_len: Some(bad_v6),
+                ..AffiliationConfig::default()
+            };
             assert!(cfg.validate().is_err(), "ipv6 prefix /{bad_v6} must be rejected");
         }
 
-        let mut disabled_prefixes = AffiliationConfig::default();
-        disabled_prefixes.ipv4_prefix_len = None;
-        disabled_prefixes.ipv6_prefix_len = None;
+        let disabled_prefixes = AffiliationConfig {
+            ipv4_prefix_len: None,
+            ipv6_prefix_len: None,
+            ..AffiliationConfig::default()
+        };
         assert!(disabled_prefixes.validate().is_ok());
     }
 
@@ -268,10 +393,13 @@ mod tests {
     #[test]
     fn affiliation_should_ignore_non_global_ips_by_default_and_respect_override() {
         let default_cfg = AffiliationConfig::default();
-        let mut include_local_cfg = AffiliationConfig::default();
-        include_local_cfg.ignore_non_global_ips = false;
+        let include_local_cfg = AffiliationConfig {
+            ignore_non_global_ips: false,
+            ..AffiliationConfig::default()
+        };
 
         for (ip1, ip2) in [
+            (Ipv4Addr::new(0, 1, 2, 3), Ipv4Addr::new(0, 1, 9, 9)),
             (Ipv4Addr::new(127, 0, 0, 1), Ipv4Addr::new(127, 0, 1, 2)),
             (Ipv4Addr::new(10, 0, 1, 1), Ipv4Addr::new(10, 0, 2, 2)),
             (Ipv4Addr::new(172, 17, 0, 1), Ipv4Addr::new(172, 17, 0, 2)),
@@ -320,11 +448,15 @@ mod tests {
         let a = NodeAffiliation::default().with_ipv4_addrs([Ipv4Addr::new(1, 2, 3, 4)]);
         let b = NodeAffiliation::default().with_ipv4_addrs([Ipv4Addr::new(1, 2, 99, 4)]);
 
-        let mut slash_24 = AffiliationConfig::default();
-        slash_24.ipv4_prefix_len = Some(24);
+        let slash_24 = AffiliationConfig {
+            ipv4_prefix_len: Some(24),
+            ..AffiliationConfig::default()
+        };
         let slash_16 = AffiliationConfig::default();
-        let mut disabled = AffiliationConfig::default();
-        disabled.enabled = false;
+        let disabled = AffiliationConfig {
+            enabled: false,
+            ..AffiliationConfig::default()
+        };
 
         assert_eq!(a.match_reason(&b, &slash_24), None);
         assert_eq!(a.match_reason(&b, &slash_16), Some(AffiliationMatch::SameIpv4Prefix));
@@ -344,6 +476,39 @@ mod tests {
             None
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn affiliation_should_evaluate_ipv4_mapped_ipv6_under_ipv4_prefix_rules() -> anyhow::Result<()> {
+        let default_cfg = AffiliationConfig::default();
+        let include_local_cfg = AffiliationConfig {
+            ignore_non_global_ips: false,
+            ..AffiliationConfig::default()
+        };
+
+        // Global IPv4-mapped IPv6 must match a raw IPv4 in the same /16 (cannot evade via ::ffff:).
+        let exit = NodeAffiliation::default().with_ipv4_addrs([Ipv4Addr::new(8, 8, 4, 4)]);
+        let mapped_same = NodeAffiliation::default().with_ipv6_addrs(["::ffff:8.8.8.8".parse::<Ipv6Addr>()?]);
+        let mapped_other = NodeAffiliation::default().with_ipv6_addrs(["::ffff:1.1.1.1".parse::<Ipv6Addr>()?]);
+        assert_eq!(
+            exit.match_reason(&mapped_same, &default_cfg),
+            Some(AffiliationMatch::SameIpv4Prefix)
+        );
+        assert_eq!(exit.match_reason(&mapped_other, &default_cfg), None);
+
+        // Two unrelated global IPv4-mapped IPv6 addresses must NOT falsely collide on ::ffff:0:0/96
+        // under IPv6 /32, even when `ignore_non_global_ips = false`.
+        assert_eq!(mapped_same.match_reason(&mapped_other, &include_local_cfg), None);
+
+        // Non-global IPv4-mapped IPv6 (e.g. loopback) remains ignored by default.
+        let mapped_local_a = NodeAffiliation::default().with_ipv6_addrs(["::ffff:127.0.0.1".parse::<Ipv6Addr>()?]);
+        let mapped_local_b = NodeAffiliation::default().with_ipv6_addrs(["::ffff:127.0.0.2".parse::<Ipv6Addr>()?]);
+        assert_eq!(mapped_local_a.match_reason(&mapped_local_b, &default_cfg), None);
+        assert_eq!(
+            mapped_local_a.match_reason(&mapped_local_b, &include_local_cfg),
+            Some(AffiliationMatch::SameIpv4Prefix)
+        );
         Ok(())
     }
 }
