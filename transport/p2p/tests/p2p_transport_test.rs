@@ -396,6 +396,59 @@ async fn disconnected_peer_reconnects_via_announced_address() -> anyhow::Result<
     Ok(())
 }
 
+/// A peer announced as `/dns4/<IPv4 literal>` must be reachable, and stay reachable after a
+/// reconnect.
+///
+/// The swarm's DNS transport asks the resolver for a name made of the literal, gets no record,
+/// and the dial fails every time. Discovery now resolves an announced hostname address itself
+/// and offers the IP form next to it, which is also what lets a node re-dial a peer announced
+/// by a real hostname while its DNS is out of reach.
+///
+/// Without that, this test fails at the first `wait_until_connected`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_announced_as_dns4_with_an_ipv4_literal_connects_and_reconnects() -> anyhow::Result<()> {
+    let connect_timeout = std::time::Duration::from_secs(30);
+
+    let kp_a = OffchainKeypair::random();
+    let port_a = random_free_local_ipv4_port().context("no free port for A")?;
+    let (_a_id, a_tx, a_net, a_proc) = build_node(&kp_a, vec![quic_addr(port_a)]).await?;
+
+    let kp_b = OffchainKeypair::random();
+    let port_b = random_free_local_ipv4_port().context("no free port for B")?;
+    let (b_id, _b_tx, b_net, b_proc) = build_node(&kp_b, vec![quic_addr(port_b)]).await?;
+
+    let _a_handle = SelfClosingJoinHandle::new(a_proc());
+    let b_handle = SelfClosingJoinHandle::new(b_proc());
+
+    // B listens on an IP address, but A only ever learns the hostname form. Announced to A
+    // only, so A is the sole dialer (see `disconnected_peer_reconnects_via_announced_address`).
+    let b_as_hostname = Multiaddr::from_str(&format!("/dns4/127.0.0.1/udp/{port_b}/quic-v1"))?;
+    a_tx.unbounded_send(PeerDiscovery::Announce(b_id, vec![b_as_hostname]))
+        .context("failed to announce B to A")?;
+
+    wait_until_connected(&a_net, b_id, connect_timeout)
+        .await
+        .context("A must connect to B through the resolved form of its hostname address")?;
+
+    drop(b_handle);
+    drop(b_net);
+    wait_until_disconnected(&a_net, b_id, connect_timeout)
+        .await
+        .context("A must observe B disconnecting")?;
+
+    wait_udp_port_free(port_b).await?;
+    let (b_id2, _b_tx2, b_net2, b_proc2) = build_node(&kp_b, vec![quic_addr(port_b)]).await?;
+    anyhow::ensure!(b_id2 == b_id, "rebuilt B must keep its peer id");
+    let _b_handle2 = SelfClosingJoinHandle::new(b_proc2());
+    let _b_net2 = b_net2;
+
+    wait_until_connected(&a_net, b_id, std::time::Duration::from_secs(60))
+        .await
+        .context("A must reconnect to B without a new announcement")?;
+
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn p2p_only_communication_quic() -> anyhow::Result<()> {
     let packet_count: usize = 2 * 1024 * 10; // ~10 MB
