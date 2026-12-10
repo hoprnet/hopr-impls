@@ -39,6 +39,7 @@ pub struct FullNetworkDiscovery<U> {
     cfg: EgressConfig,
     graph: U,
     control: EgressControl,
+    graph_changes: Option<watch::Receiver<()>>,
 }
 
 impl<U> FullNetworkDiscovery<U> {
@@ -48,7 +49,17 @@ impl<U> FullNetworkDiscovery<U> {
             cfg,
             graph,
             control: EgressControl::default(),
+            graph_changes: None,
         }
+    }
+
+    /// Wakes idle probe streams when `changes` fires, instead of waiting for `recheck_interval`.
+    ///
+    /// Pass `ChannelGraph::subscribe_topology` of the graph this generator reads. Without it a freshly
+    /// booted node, whose graph is still empty at the first pull, sends no probe until the recheck.
+    pub fn with_topology_changes(mut self, changes: watch::Receiver<()>) -> Self {
+        self.graph_changes = Some(changes);
+        self
     }
 
     /// Returns a handle that steers the streams built from this prober, including ones already built.
@@ -364,6 +375,7 @@ struct NeighborProber<U> {
     cfg: EgressConfig,
     graph: U,
     samples: NeighborSamples,
+    graph_changes: Option<watch::Receiver<()>>,
 }
 
 impl<U> NeighborProber<U>
@@ -492,6 +504,7 @@ struct LoopbackProber<U> {
     /// therefore starts `LOOPBACK_SAMPLE` paths further in and wraps once the enumeration is
     /// exhausted, so successive cycles reach different paths.
     window: usize,
+    graph_changes: Option<watch::Receiver<()>>,
 }
 
 impl<U> LoopbackProber<U>
@@ -747,17 +760,32 @@ fn interleave(best: Vec<WeightedRoute>, explore: Vec<WeightedRoute>, explore_sha
 /// makes it immediate for a consumer that knows it just wrote, and `recheck` bounds how stale an
 /// idle stream can get for one that does not. `false` means the control handle is gone and nothing
 /// can steer probing any more.
-async fn wait_for_wake(control: &mut watch::Receiver<ControlState>, wake: &Notify, recheck: Duration) -> bool {
+async fn wait_for_wake(
+    control: &mut watch::Receiver<ControlState>,
+    wake: &Notify,
+    graph_changes: &mut Option<watch::Receiver<()>>,
+    recheck: Duration,
+) -> bool {
     let woken = wake.notified();
     let rechecked = futures_time::task::sleep(recheck.into());
+    let graph_changed = async {
+        // No signal, or the graph is gone: only the other wakes remain.
+        let Some(changes) = graph_changes else {
+            return futures::future::pending().await;
+        };
+        if changes.changed().await.is_err() {
+            futures::future::pending::<()>().await;
+        }
+    };
     let mut changed = std::pin::pin!(control.changed());
     let mut woken = std::pin::pin!(woken);
+    let mut graph_changed = std::pin::pin!(graph_changed);
     let mut rechecked = std::pin::pin!(rechecked);
 
     match futures::future::select(
         std::future::poll_fn(|cx| changed.as_mut().poll(cx)),
         std::future::poll_fn(|cx| {
-            if woken.as_mut().poll(cx).is_ready() {
+            if woken.as_mut().poll(cx).is_ready() || graph_changed.as_mut().poll(cx).is_ready() {
                 return std::task::Poll::Ready(true);
             }
             match rechecked.as_mut().poll(cx) {
@@ -797,7 +825,7 @@ where
                 }
 
                 // Nothing to offer until the peer set or the wake says to look again.
-                if !wait_for_wake(&mut control, &wake, recheck).await {
+                if !wait_for_wake(&mut control, &wake, &mut prober.graph_changes, recheck).await {
                     return futures::future::pending().await;
                 }
             }
@@ -834,7 +862,7 @@ where
                 }
 
                 // Nothing to offer until the graph or the wake says to look again.
-                if !wait_for_wake(&mut control, &wake, recheck).await {
+                if !wait_for_wake(&mut control, &wake, &mut prober.graph_changes, recheck).await {
                     return futures::future::pending().await;
                 }
             }
@@ -861,6 +889,7 @@ where
                 cfg: self.cfg,
                 graph: self.graph.clone(),
                 samples: NeighborSamples::default(),
+                graph_changes: self.graph_changes.clone(),
             },
             self.control.subscribe(),
             self.control.wake_handle(),
@@ -875,6 +904,7 @@ where
                 pass: LoopbackPass::default(),
                 coverage: self.control.coverage_counters(),
                 window: 0,
+                graph_changes: self.graph_changes.clone(),
             },
             self.control.subscribe(),
             self.control.wake_handle(),
@@ -1164,6 +1194,32 @@ mod tests {
             started.elapsed() < TINY_TIMEOUT * 5,
             "the stream must not wait out the configured interval"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn idle_probing_should_resume_when_the_graph_gains_a_peer() -> anyhow::Result<()> {
+        let me = random_key();
+        let graph = Arc::new(ChannelGraph::new(me));
+        // A recheck that never fires in the test: only the graph signal can wake the stream.
+        let cfg = EgressConfig {
+            recheck_interval: Duration::from_secs(3600),
+            ..fast_cfg()
+        };
+        let prober =
+            FullNetworkDiscovery::new(me, cfg, graph.clone()).with_topology_changes(graph.subscribe_topology());
+        let stream = ProbingTrafficGeneration::build(&prober);
+        pin_mut!(stream);
+
+        assert!(
+            timeout(TINY_TIMEOUT, stream.next()).await.is_err(),
+            "an empty graph has nothing to probe"
+        );
+        graph.add_node(random_key());
+        let probe = timeout(TINY_TIMEOUT * 10, stream.next())
+            .await
+            .context("the new peer must wake the idle stream")?;
+        assert!(matches!(probe, Some(ProbeRouting::Neighbor(_))));
         Ok(())
     }
 
