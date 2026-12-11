@@ -43,7 +43,7 @@ fn resolve_loopback_edges(
     inner: &InnerGraph,
     me: &hopr_api::OffchainPublicKey,
     path_bytes: &[u8],
-) -> Option<Vec<EdgeIndex>> {
+) -> Option<smallvec::SmallVec<[EdgeIndex; 5]>> {
     if path_bytes.len() != size_of::<hopr_api::ct::PathId>() {
         tracing::warn!(
             path_len = path_bytes.len(),
@@ -83,19 +83,17 @@ fn resolve_loopback_edges(
     // Walk consecutive node pairs up to and including the closing node. Every pair must resolve:
     // attribution targets `edges[len - 2]`, so a truncated chain would retarget the whole path's
     // residual latency onto a different edge. Dropping the sample beats corrupting one.
-    let mut edges = Vec::with_capacity(end_pos);
+    let mut edges = smallvec::SmallVec::with_capacity(end_pos);
+    let mut prev = crate::petgraph::path_id::resolve(inner, path_id[0])?;
 
-    for pair in path_id[..=end_pos].windows(2) {
-        let (Some(from), Some(to)) = (
-            crate::petgraph::path_id::resolve(inner, pair[0]),
-            crate::petgraph::path_id::resolve(inner, pair[1]),
-        ) else {
+    for &slot in &path_id[1..=end_pos] {
+        let Some(to) = crate::petgraph::path_id::resolve(inner, slot) else {
             // Padding mid-path, a node removed while the probe was in flight, or a slot no node
             // claims. All three mean the sample cannot be attributed to a known edge.
             tracing::trace!("loopback path slot does not resolve to a known node, cannot attribute");
             return None;
         };
-        let Some(edge) = inner.graph.find_edge(from, to) else {
+        let Some(edge) = inner.find_edge(prev, to) else {
             tracing::trace!(
                 resolved = edges.len(),
                 expected = end_pos,
@@ -104,6 +102,7 @@ fn resolve_loopback_edges(
             return None;
         };
         edges.push(edge);
+        prev = to;
     }
 
     if edges.len() != end_pos {
@@ -146,7 +145,7 @@ fn resolve_round_trip_edges(
     inner: &InnerGraph,
     me: &hopr_api::OffchainPublicKey,
     paths: &hopr_api::graph::ForwardAndReturnPath,
-) -> Option<(Vec<EdgeIndex>, usize)> {
+) -> Option<(smallvec::SmallVec<[EdgeIndex; 8]>, usize)> {
     let me_val = crate::petgraph::path_id::encode(me);
     let replier = paths.reply[0];
 
@@ -169,26 +168,22 @@ fn resolve_round_trip_edges(
         return None;
     }
 
-    let loop_nodes: Vec<u64> = paths.forward[..=forward_end]
-        .iter()
-        .chain(paths.reply[1..=reply_end].iter())
-        .copied()
-        .collect();
+    let mut loop_nodes: smallvec::SmallVec<[u64; 10]> = smallvec::SmallVec::new();
+    loop_nodes.extend_from_slice(&paths.forward[..=forward_end]);
+    loop_nodes.extend_from_slice(&paths.reply[1..=reply_end]);
 
     let total_hops = loop_nodes.len().saturating_sub(1);
     let final_forward_edge_idx = forward_end.checked_sub(1);
-    let mut edges = Vec::with_capacity(total_hops);
-    for (edge_pos, pair) in loop_nodes.windows(2).enumerate() {
+    let mut edges: smallvec::SmallVec<[EdgeIndex; 8]> = smallvec::SmallVec::with_capacity(total_hops);
+    let mut prev = crate::petgraph::path_id::resolve(inner, loop_nodes[0])?;
+    for (edge_pos, &slot) in loop_nodes[1..].iter().enumerate() {
         // Resolved against the nodes actually present, so a slot belonging to a node that has since
         // been removed cannot alias whichever node now occupies its old index.
-        let (Some(from), Some(to)) = (
-            crate::petgraph::path_id::resolve(inner, pair[0]),
-            crate::petgraph::path_id::resolve(inner, pair[1]),
-        ) else {
+        let Some(to) = crate::petgraph::path_id::resolve(inner, slot) else {
             tracing::trace!("surb round-trip slot does not resolve to a known node, cannot attribute");
             return None;
         };
-        match inner.graph.find_edge(from, to) {
+        match inner.find_edge(prev, to) {
             Some(edge) => edges.push(edge),
             // Phase-2 channel-less final forward hop (`r_last -> replier`): skip instead of
             // discarding telemetry for every other edge on the loop.
@@ -197,6 +192,7 @@ fn resolve_round_trip_edges(
             }
             None => return None,
         }
+        prev = to;
     }
 
     (!edges.is_empty()).then_some((edges, total_hops))
@@ -239,10 +235,10 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                 // epoch millis); a report from the future (backward clock drift) or from further
                 // back than the window can still hold is discarded rather than misfiled, the same
                 // way the loopback branch below discards an implausible RTT.
-                let now_ms = std::time::SystemTime::now()
+                let now_unix = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis();
+                    .unwrap_or_default();
+                let now_ms = now_unix.as_millis();
                 let Some(age_ms) = now_ms.checked_sub(telemetry.timestamp) else {
                     tracing::trace!("surb round-trip timestamp in the future, dropping the report");
                     return;
@@ -280,12 +276,10 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                     observed = telemetry.observed,
                     "recording surb round-trips across the loop"
                 );
+                let now_instant = std::time::Instant::now();
                 for edge in edges {
-                    if let Some(weight) = inner.graph.edge_weight_mut(edge) {
-                        weight.record(EdgeWeightType::SurbRoundTrips {
-                            expected: telemetry.expected,
-                            observed: telemetry.observed,
-                        });
+                    if let Some(weight) = inner.edge_weight_mut(edge) {
+                        weight.record_surb_at(telemetry.expected, telemetry.observed, now_unix, now_instant);
                     }
                 }
             }
@@ -332,7 +326,6 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                 let eligible_interior: smallvec::SmallVec<[usize; 2]> = (1..edges.len() - 1)
                     .filter(|&i| {
                         inner
-                            .graph
                             .edge_weight(edges[i])
                             .and_then(|w| w.intermediate_qos())
                             .is_none_or(|q| q.average_latency().is_none() || q.is_latency_jointly_inferred())
@@ -377,7 +370,7 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                     if target_indices.contains(&i) {
                         continue;
                     }
-                    if let Some(weight) = inner.graph.edge_weight(edge) {
+                    if let Some(weight) = inner.edge_weight(edge) {
                         let lat = weight
                             .intermediate_qos()
                             .and_then(|q| q.average_latency())
@@ -392,16 +385,20 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
 
                 // Every non-target edge gets a loopback survival credit without modifying its
                 // latency estimate.
+                let now_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default();
+                let now_instant = std::time::Instant::now();
                 edges
                     .iter()
                     .enumerate()
                     .filter(|&(i, _)| !target_indices.contains(&i))
                     .for_each(|(_, &edge)| {
-                        let Some(weight) = inner.graph.edge_weight_mut(edge) else {
+                        let Some(weight) = inner.edge_weight_mut(edge) else {
                             tracing::warn!(?edge, "loopback edge vanished between resolution and crediting");
                             return;
                         };
-                        weight.credit_loopback();
+                        weight.credit_loopback_at(now_unix, now_instant);
                     });
 
                 // When known latencies already account for the full RTT, there is no valid
@@ -415,8 +412,8 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                         "known latencies already account for the loopback RTT, crediting survival without latency"
                     );
                     for &target_idx in &target_indices {
-                        if let Some(weight) = inner.graph.edge_weight_mut(edges[target_idx]) {
-                            weight.credit_loopback();
+                        if let Some(weight) = inner.edge_weight_mut(edges[target_idx]) {
+                            weight.credit_loopback_at(now_unix, now_instant);
                         }
                     }
                     return;
@@ -434,7 +431,7 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                         "loopback probe attributed to intermediate edge"
                     );
 
-                    if let Some(weight) = inner.graph.edge_weight_mut(edges[target_idx]) {
+                    if let Some(weight) = inner.edge_weight_mut(edges[target_idx]) {
                         if is_joint {
                             weight.record_joint_intermediate_latency(per_target);
                         } else {
@@ -485,7 +482,7 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                     "loopback probe timeout attributed to intermediate edge"
                 );
 
-                if let Some(weight) = inner.graph.edge_weight_mut(edges[target_idx]) {
+                if let Some(weight) = inner.edge_weight_mut(edges[target_idx]) {
                     weight.record(EdgeWeightType::Intermediate(Err(())));
                 }
 
@@ -501,7 +498,7 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                     .enumerate()
                     .filter(|&(i, _)| i != target_idx)
                     .for_each(|(_, &edge)| {
-                        if let Some(weight) = inner.graph.edge_weight_mut(edge) {
+                        if let Some(weight) = inner.edge_weight_mut(edge) {
                             weight.record(EdgeWeightType::Intermediate(Err(())));
                         }
                     });

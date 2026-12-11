@@ -9,8 +9,10 @@ use std::{
 
 use indexmap::IndexSet;
 use petgraph::{
-    Direction::Outgoing,
-    visit::{EdgeRef, IntoEdgeReferences, IntoEdgesDirected, NodeCount},
+    Direction::{Incoming, Outgoing},
+    graph::{EdgeIndex, NodeIndex},
+    stable_graph::StableDiGraph,
+    visit::{EdgeRef, IntoEdgeReferences, IntoEdgesDirected, NodeCount, NodeIndexable},
 };
 use rand::{RngExt, seq::SliceRandom};
 use smallvec::SmallVec;
@@ -45,7 +47,7 @@ where
                     (-u.ln() / w, edge)
                 })
                 .collect();
-            keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
+            keyed.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
             edges.extend(keyed.into_iter().map(|(_, edge)| edge));
         }
     }
@@ -352,6 +354,336 @@ where
         }
         None
     })
+}
+
+/// Target specification for exact-length path search on [`StableDiGraph`], avoiding `HashSet`
+/// allocations for singleton, universal, or dense-mask target sets.
+pub(crate) enum TargetSet<'a> {
+    Single(NodeIndex),
+    AnyExcept(NodeIndex),
+    Mask(&'a [bool]),
+}
+
+impl TargetSet<'_> {
+    #[inline]
+    fn contains(&self, node: NodeIndex) -> bool {
+        match self {
+            Self::Single(dst) => node == *dst,
+            Self::AnyExcept(excluded) => node != *excluded,
+            Self::Mask(mask) => mask.get(node.index()).copied().unwrap_or(false),
+        }
+    }
+}
+
+/// Exact-length randomized simple-path search specialized for [`StableDiGraph`] (simple directed
+/// graph with dense `NodeIndex`).
+///
+/// Preserves the exact Efraimidis-Spirakis / uniform permutation distribution over valid paths
+/// while eliminating `HashSet` / `IndexSet` SipHash overhead, pre-filtering ineligible outgoing
+/// edges before scoring/sorting, and using O(1) reverse-reachability lookups at the final and
+/// penultimate hops.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn find_exact_length_paths<'a, NWeight, EWeight, F, C, P, N, W, O>(
+    graph: &'a StableDiGraph<NWeight, ()>,
+    weights: &'a [EWeight],
+    from: NodeIndex,
+    to: TargetSet<'a>,
+    excluded_nodes: Option<&'a HashSet<NodeIndex>>,
+    allowed_nodes: Option<&'a [bool]>,
+    length: usize,
+    take_count: Option<usize>,
+    initial_cost: C,
+    min_cost: Option<C>,
+    cost_fn: F,
+    edge_allowed: P,
+    node_allowed: N,
+    edge_order: EdgeOrder<W>,
+    mut observe: O,
+) -> Vec<(SmallVec<[NodeIndex; 6]>, C)>
+where
+    C: Clone + PartialOrd,
+    F: Fn(C, &EWeight, usize, NodeIndex, NodeIndex) -> C,
+    P: Fn(&EWeight) -> bool,
+    N: Fn(&[NodeIndex], NodeIndex) -> bool,
+    W: Fn(&EWeight) -> f64,
+    O: FnMut(&[NodeIndex], NodeIndex, NodeIndex, &EWeight, BranchDecision),
+{
+    if length == 0 || take_count == Some(0) {
+        return Vec::new();
+    }
+
+    let bound = graph.node_bound();
+    if from.index() >= bound {
+        return Vec::new();
+    }
+
+    let limit = take_count.unwrap_or(usize::MAX);
+    let mut results: Vec<(SmallVec<[NodeIndex; 6]>, C)> = Vec::with_capacity(take_count.unwrap_or(0).min(128));
+
+    // For a singleton target `dst`, index incoming edges `u -> dst` once in O(deg_in(dst)).
+    // This makes final-hop completion O(1) and prunes dead-end penultimate hops before `order_edges`.
+    let incoming_to_single: Option<Vec<Option<EdgeIndex>>> = match to {
+        TargetSet::Single(dst) => {
+            if dst == from || dst.index() >= bound {
+                return Vec::new();
+            }
+            if excluded_nodes.is_some_and(|excl| excl.contains(&dst))
+                || allowed_nodes.is_some_and(|allowed| !allowed.get(dst.index()).copied().unwrap_or(false))
+            {
+                return Vec::new();
+            }
+            let mut inc = vec![None; bound];
+            let mut any_in = false;
+            for edge in graph.edges_directed(dst, Incoming) {
+                let src = edge.source().index();
+                if src < bound {
+                    inc[src] = Some(edge.id());
+                    any_in = true;
+                }
+            }
+            if !any_in {
+                return Vec::new();
+            }
+            Some(inc)
+        }
+        _ => None,
+    };
+
+    // Fast path for 1-edge paths to a single target: O(1) direct edge lookup, no DFS stack needed.
+    if length == 1
+        && let (TargetSet::Single(dst), Some(inc)) = (&to, &incoming_to_single)
+    {
+        if let Some(edge_idx) = inc[from.index()]
+            && let Some(weight) = weights.get(edge_idx.index())
+        {
+            let visited = [from];
+            if !node_allowed(&visited, *dst) {
+                observe(&visited, from, *dst, weight, BranchDecision::Excluded);
+            } else if edge_allowed(weight) {
+                let new_cost = cost_fn(initial_cost, weight, 0, from, *dst);
+                if min_cost.as_ref().is_some_and(|min| new_cost < *min) {
+                    observe(&visited, from, *dst, weight, BranchDecision::BelowMinimum);
+                } else {
+                    let mut path = SmallVec::new();
+                    path.push(from);
+                    path.push(*dst);
+                    results.push((path, new_cost));
+                }
+            }
+        }
+        return results;
+    }
+
+    // For dense target masks with `length >= 2`, mark nodes that have at least one edge into
+    // `target_mask` (with early-out once every node is marked) to prune dead-end penultimate hops.
+    let can_reach_mask: Option<Vec<bool>> = match to {
+        TargetSet::Mask(mask) if length >= 2 => {
+            let mut can_reach = vec![false; bound];
+            let node_count = graph.node_count();
+            let mut marked = 0usize;
+            for (t_idx, &is_target) in mask.iter().enumerate() {
+                if !is_target {
+                    continue;
+                }
+                for pred in graph.neighbors_directed(NodeIndex::new(t_idx), Incoming) {
+                    let pi = pred.index();
+                    if pi < bound && !can_reach[pi] {
+                        can_reach[pi] = true;
+                        marked += 1;
+                    }
+                }
+                if marked >= node_count {
+                    break;
+                }
+            }
+            if marked == 0 {
+                return Vec::new();
+            }
+            Some(can_reach)
+        }
+        _ => None,
+    };
+
+    let mut rng = rand::rng();
+    let mut visited: SmallVec<[NodeIndex; 8]> = SmallVec::new();
+    visited.push(from);
+    let mut visited_mask = vec![false; bound];
+    visited_mask[from.index()] = true;
+
+    let mut costs: SmallVec<[C; 8]> = SmallVec::new();
+    costs.push(initial_cost);
+
+    // Helper: collect, pre-filter, and randomly order eligible outgoing edges for `node` at
+    // `depth` (where `depth = visited.len() - 1` is the 0-based hop index about to be traversed).
+    let collect_ordered = |node: NodeIndex,
+                           depth: usize,
+                           visited: &[NodeIndex],
+                           visited_mask: &[bool],
+                           rng: &mut rand::rngs::ThreadRng,
+                           observe: &mut O|
+     -> Vec<(NodeIndex, EdgeIndex)> {
+        let is_final_hop = depth + 1 == length;
+        let is_penultimate_hop = depth + 2 == length;
+
+        // O(1) final hop for a singleton target: at most one edge `node -> dst`.
+        if is_final_hop && let (TargetSet::Single(dst), Some(inc)) = (&to, &incoming_to_single) {
+            if let Some(edge_idx) = inc[node.index()] {
+                return vec![(*dst, edge_idx)];
+            }
+            return Vec::new();
+        }
+
+        let mut candidates: SmallVec<[(NodeIndex, EdgeIndex); 16]> = SmallVec::new();
+        for edge in graph.edges_directed(node, Outgoing) {
+            let child = edge.target();
+            let c_idx = child.index();
+            let edge_idx = edge.id();
+
+            if visited_mask[c_idx] {
+                if let Some(w) = weights.get(edge_idx.index()) {
+                    observe(visited, node, child, w, BranchDecision::Cycle);
+                }
+                continue;
+            }
+            if is_final_hop && !to.contains(child) {
+                if let Some(w) = weights.get(edge_idx.index()) {
+                    observe(visited, node, child, w, BranchDecision::DepthLimit);
+                }
+                continue;
+            }
+            if !is_final_hop && matches!(to, TargetSet::Single(dst) if child == dst) {
+                if let Some(w) = weights.get(edge_idx.index()) {
+                    observe(visited, node, child, w, BranchDecision::TargetTooEarly);
+                }
+                continue;
+            }
+            if excluded_nodes.is_some_and(|excl| excl.contains(&child))
+                || allowed_nodes.is_some_and(|allowed| !allowed.get(c_idx).copied().unwrap_or(false))
+                || !node_allowed(visited, child)
+            {
+                if let Some(w) = weights.get(edge_idx.index()) {
+                    observe(visited, node, child, w, BranchDecision::Excluded);
+                }
+                continue;
+            }
+            // Penultimate-hop dead-end pruning: skip `child` if it has no edge into the target set.
+            // Dropping elements with zero valid completions before Efraimidis-Spirakis / uniform
+            // permutation leaves the distribution over surviving valid paths identical.
+            if is_penultimate_hop {
+                if let Some(inc) = &incoming_to_single
+                    && inc[c_idx].is_none()
+                {
+                    continue;
+                }
+                if let Some(can_reach) = &can_reach_mask
+                    && !can_reach[c_idx]
+                {
+                    continue;
+                }
+            }
+            let Some(w) = weights.get(edge_idx.index()) else {
+                continue;
+            };
+            if !edge_allowed(w) {
+                continue;
+            }
+            candidates.push((child, edge_idx));
+        }
+
+        match &edge_order {
+            EdgeOrder::Uniform => {
+                candidates.shuffle(rng);
+                candidates.into_vec()
+            }
+            EdgeOrder::Weighted(weight_fn) => {
+                if candidates.len() <= 1 {
+                    return candidates.into_vec();
+                }
+                let mut keyed: SmallVec<[(f64, NodeIndex, EdgeIndex); 16]> = candidates
+                    .into_iter()
+                    .map(|(child, edge_idx)| {
+                        let w = weight_fn(&weights[edge_idx.index()]);
+                        let w = if w.is_finite() && w > 0.0 { w } else { 1e-6 };
+                        let u = rng.random::<f64>().max(f64::MIN_POSITIVE);
+                        (-u.ln() / w, child, edge_idx)
+                    })
+                    .collect();
+                keyed.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                keyed
+                    .into_iter()
+                    .map(|(_, child, edge_idx)| (child, edge_idx))
+                    .collect()
+            }
+        }
+    };
+
+    let initial = collect_ordered(from, 0, &visited, &visited_mask, &mut rng, &mut observe);
+    let mut stack: Vec<std::vec::IntoIter<(NodeIndex, EdgeIndex)>> = Vec::with_capacity(length + 1);
+    stack.push(initial.into_iter());
+
+    while let Some(frame) = stack.last_mut() {
+        if let Some((child, edge_idx)) = frame.next() {
+            let current_nodes = visited.len();
+            let depth = current_nodes - 1;
+            let parent = visited[depth];
+            let Some(weight) = weights.get(edge_idx.index()) else {
+                continue;
+            };
+
+            // For the singleton O(1) final-hop shortcut, filters were not run in `collect_ordered`.
+            let is_final_hop = current_nodes == length;
+            if is_final_hop && matches!(to, TargetSet::Single(_)) {
+                if visited_mask[child.index()] {
+                    observe(&visited, parent, child, weight, BranchDecision::Cycle);
+                    continue;
+                }
+                if !node_allowed(&visited, child) {
+                    observe(&visited, parent, child, weight, BranchDecision::Excluded);
+                    continue;
+                }
+                if !edge_allowed(weight) {
+                    continue;
+                }
+            }
+
+            let new_cost = cost_fn(costs.last().unwrap().clone(), weight, depth, parent, child);
+            if let Some(ref min) = min_cost
+                && new_cost < *min
+            {
+                observe(&visited, parent, child, weight, BranchDecision::BelowMinimum);
+                continue;
+            }
+
+            if is_final_hop {
+                let mut path: SmallVec<[NodeIndex; 6]> = SmallVec::with_capacity(length + 1);
+                path.extend_from_slice(&visited);
+                path.push(child);
+                results.push((path, new_cost));
+                if results.len() >= limit {
+                    break;
+                }
+            } else {
+                visited.push(child);
+                visited_mask[child.index()] = true;
+                let next_edges = collect_ordered(child, depth + 1, &visited, &visited_mask, &mut rng, &mut observe);
+                if next_edges.is_empty() {
+                    visited.pop();
+                    visited_mask[child.index()] = false;
+                } else {
+                    stack.push(next_edges.into_iter());
+                    costs.push(new_cost);
+                }
+            }
+        } else {
+            stack.pop();
+            if let Some(popped) = visited.pop() {
+                visited_mask[popped.index()] = false;
+            }
+            costs.pop();
+        }
+    }
+
+    results
 }
 
 #[cfg(test)]

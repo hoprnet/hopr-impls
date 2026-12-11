@@ -17,7 +17,7 @@ name = "hopr-network-graph"
 readme = "README.md"
 repository.workspace = true
 rust-version.workspace = true
-version = "0.15.0"
+version = "0.16.0"
 
 [lib]
 crate-type = ["rlib"]
@@ -79,6 +79,10 @@ tracing-core = { workspace = true }
 [[bench]]
 harness = false
 name    = "traverse_bench"
+
+[[bench]]
+harness = false
+name    = "graph_ops_bench"
 
 [[bench]]
 harness           = false
