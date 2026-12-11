@@ -4,7 +4,11 @@ use blokli_client::api::{BlokliQueryClient, BlokliSubscriptionClient, BlokliTran
 use futures::{FutureExt, future::BoxFuture};
 use hopr_api::{
     chain::{ChainReceipt, ChainValues, DeployedSafe, SafeSelector},
-    types::{chain::prelude::PayloadGenerator, crypto::prelude::Keypair, primitive::prelude::*},
+    types::{
+        chain::{payload::SafePayloadGenerator, prelude::PayloadGenerator},
+        crypto::prelude::Keypair,
+        primitive::prelude::*,
+    },
 };
 
 use crate::{Backend, HoprBlockchainConnector, HoprBlockchainReader, errors::ConnectorError};
@@ -110,18 +114,220 @@ where
     }
 }
 
+// Only the Safe payload generator wraps `approve` in the Safe module; the basic one would approve from the node's EOA.
+#[async_trait::async_trait]
+impl<B, C> hopr_api::chain::ChainWriteSafeAllowanceOperations
+    for HoprBlockchainConnector<C, B, SafePayloadGenerator, <SafePayloadGenerator as PayloadGenerator>::TxRequest>
+where
+    B: Send + Sync + 'static,
+    C: BlokliQueryClient + BlokliTransactionClient + Send + Sync + 'static,
+{
+    type Error = ConnectorError;
+
+    async fn set_safe_allowance<'a>(
+        &'a self,
+        amount: HoprBalance,
+    ) -> Result<BoxFuture<'a, Result<ChainReceipt, Self::Error>>, Self::Error> {
+        self.check_connection_state()?;
+
+        let channels = self.query_cached_chain_info().await?.info.contract_addresses.channels;
+        let tx_req = self
+            .payload_generator
+            .approve(Address::from(<[u8; Address::SIZE]>::from(channels)), amount)?;
+        tracing::debug!(%amount, "setting safe allowance for channels");
+
+        Ok(self.send_tx(tx_req, None, None, "set_safe_allowance").await?.boxed())
+    }
+}
+
+/// The Safe that the node `me` is registered with, if any. A failed lookup is an error, not a missing Safe.
+pub(crate) async fn registered_safe<C: BlokliQueryClient>(
+    client: &C,
+    me: Address,
+) -> Result<Option<Address>, ConnectorError> {
+    let safes = client
+        .query_safe(blokli_client::api::SafeSelector::RegisteredNode(me.into()))
+        .await?;
+    Ok(safes.first().and_then(|safe| safe.address.parse().ok()))
+}
+
 #[cfg(test)]
 mod tests {
+    use futures::StreamExt;
+    use hex_literal::hex;
     use hopr_api::{
-        chain::ChainReadSafeOperations,
+        chain::{
+            ChainEvent, ChainEvents, ChainReadSafeOperations, ChainWriteChannelOperations,
+            ChainWriteSafeAllowanceOperations,
+        },
         types::{crypto::prelude::*, internal::prelude::*},
     };
 
     use super::*;
     use crate::{
-        connector::tests::{MODULE_ADDR, PRIVATE_KEY_1, create_connector},
+        connector::tests::{MODULE_ADDR, PRIVATE_KEY_1, PRIVATE_KEY_2, create_connector},
         testing::BlokliTestStateBuilder,
     };
+
+    const SAFE_1: [u8; Address::SIZE] = [1u8; Address::SIZE];
+
+    /// Two accounts with Safes and an open channel from the first to the second.
+    fn approval_test_state(allowance: HoprBalance) -> anyhow::Result<(BlokliTestStateBuilder, ChannelEntry)> {
+        let node_1 = ChainKeypair::from_secret(&PRIVATE_KEY_1)?.public().to_address();
+        let account_1 = AccountEntry {
+            public_key: *OffchainKeypair::from_secret(&hex!(
+                "60741b83b99e36aa0c1331578156e16b8e21166d01834abb6c64b103f885734d"
+            ))?
+            .public(),
+            chain_addr: ChainKeypair::from_secret(&PRIVATE_KEY_1)?.public().to_address(),
+            entry_type: AccountType::NotAnnounced,
+            safe_address: Some(SAFE_1.into()),
+            key_id: 1.into(),
+        };
+        let account_2 = AccountEntry {
+            public_key: *OffchainKeypair::from_secret(&hex!(
+                "71bf1f42ebbfcd89c3e197a3fd7cda79b92499e509b6fefa0fe44d02821d146a"
+            ))?
+            .public(),
+            chain_addr: ChainKeypair::from_secret(&PRIVATE_KEY_2)?.public().to_address(),
+            entry_type: AccountType::NotAnnounced,
+            safe_address: Some([2u8; Address::SIZE].into()),
+            key_id: 2.into(),
+        };
+        let channel = ChannelEntry::builder()
+            .between(
+                &ChainKeypair::from_secret(&PRIVATE_KEY_1)?,
+                &ChainKeypair::from_secret(&PRIVATE_KEY_2)?,
+            )
+            .amount(10)
+            .ticket_index(1)
+            .status(ChannelStatus::Open)
+            .epoch(1)
+            .build()?;
+
+        let builder = BlokliTestStateBuilder::default()
+            .with_accounts([
+                (account_1, HoprBalance::new_base(100), XDaiBalance::new_base(1)),
+                (account_2, HoprBalance::new_base(100), XDaiBalance::new_base(1)),
+            ])
+            .with_safe_allowances([(SAFE_1.into(), allowance)])
+            // The node must be registered with its Safe for the connector to find it.
+            .with_deployed_safes([DeployedSafe {
+                address: SAFE_1.into(),
+                owners: vec![node_1],
+                module: MODULE_ADDR.into(),
+                registered_nodes: vec![node_1],
+                deployer: node_1,
+            }])
+            .with_channels([channel])
+            .with_hopr_network_chain_info("piz-palu-staging");
+
+        Ok((builder, channel))
+    }
+
+    #[tokio::test]
+    async fn connector_should_set_absolute_safe_allowance() -> anyhow::Result<()> {
+        let (builder, _) = approval_test_state(HoprBalance::new_base(3))?;
+        let mut connector = create_connector(builder.build_dynamic_client(MODULE_ADDR.into()))?;
+        connector.connect().await?;
+
+        connector.set_safe_allowance(HoprBalance::new_base(1000)).await?.await?;
+        assert_eq!(
+            connector.safe_allowance::<WxHOPR, _>(Address::from(SAFE_1)).await?,
+            HoprBalance::new_base(1000),
+            "the allowance must be set to the amount, not increased by it"
+        );
+
+        connector.set_safe_allowance(HoprBalance::new_base(10)).await?.await?;
+        assert_eq!(
+            connector.safe_allowance::<WxHOPR, _>(Address::from(SAFE_1)).await?,
+            HoprBalance::new_base(10)
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn connector_should_not_set_safe_allowance_when_not_connected() -> anyhow::Result<()> {
+        let (builder, _) = approval_test_state(HoprBalance::new_base(3))?;
+        let connector = create_connector(builder.build_dynamic_client(MODULE_ADDR.into()))?;
+
+        assert!(connector.set_safe_allowance(HoprBalance::new_base(1000)).await.is_err());
+
+        Ok(())
+    }
+
+    /// Waits for the next [`ChainEvent::SafeAllowanceChanged`] reporting `expected`, skipping other events.
+    async fn safe_allowance_changed(
+        events: &mut (impl futures::Stream<Item = ChainEvent> + Unpin),
+        expected: HoprBalance,
+    ) -> anyhow::Result<Address> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.next().await {
+                    Some(ChainEvent::SafeAllowanceChanged(safe, allowance)) if allowance == expected => break Ok(safe),
+                    Some(_) => continue,
+                    None => break Err(anyhow::anyhow!("event stream ended")),
+                }
+            }
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn connector_should_report_safe_allowance_changes_as_chain_events() -> anyhow::Result<()> {
+        let (builder, channel) = approval_test_state(HoprBalance::new_base(100))?;
+        let mut connector = create_connector(
+            builder
+                .build_dynamic_client(MODULE_ADDR.into())
+                .with_tx_simulation_delay(Duration::ZERO),
+        )?;
+        connector.connect().await?;
+        let mut events = Box::pin(connector.subscribe()?);
+
+        // Funding a channel from the Safe spends its allowance.
+        connector
+            .fund_channel(channel.get_id(), HoprBalance::new_base(60))
+            .await?
+            .await?;
+        assert_eq!(
+            Address::from(SAFE_1),
+            safe_allowance_changed(&mut events, HoprBalance::new_base(40)).await?
+        );
+
+        connector.set_safe_allowance(HoprBalance::new_base(500)).await?.await?;
+        safe_allowance_changed(&mut events, HoprBalance::new_base(500)).await?;
+
+        // Allowance changes of other Safes are not reported.
+        connector.client().update_safe_allowance(
+            &[2u8; Address::SIZE],
+            blokli_client::api::types::TokenValueString("7 wxHOPR".into()),
+        );
+        connector
+            .client()
+            .update_safe_allowance(&SAFE_1, blokli_client::api::types::TokenValueString("0 wxHOPR".into()));
+        let next = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.next().await {
+                    Some(ChainEvent::SafeAllowanceChanged(safe, allowance)) => break Some((safe, allowance)),
+                    Some(_) => continue,
+                    None => break None,
+                }
+            }
+        })
+        .await?;
+        assert_eq!(next, Some((Address::from(SAFE_1), HoprBalance::zero())));
+
+        // An allowance that cannot be parsed is skipped; later updates still arrive.
+        for allowance in ["invalid", "1 wxHOPR"] {
+            connector
+                .client()
+                .update_safe_allowance(&SAFE_1, blokli_client::api::types::TokenValueString(allowance.into()));
+        }
+        safe_allowance_changed(&mut events, HoprBalance::new_base(1)).await?;
+
+        Ok(())
+    }
 
     #[tokio::test]
     async fn connector_should_safe_allowance() -> anyhow::Result<()> {
