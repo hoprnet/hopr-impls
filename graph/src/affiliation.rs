@@ -511,4 +511,19 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn affiliation_builders_should_deduplicate_ip_addrs_and_report_emptiness() -> anyhow::Result<()> {
+        let v4 = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+        let v6 = IpAddr::V6("2a01:4f8:100::1".parse::<Ipv6Addr>()?);
+        let aff = NodeAffiliation::default().with_ip_addrs([v4, v4, v6, v6]);
+        assert!(!aff.is_empty());
+        assert_eq!(aff.ipv4_addrs, vec![Ipv4Addr::new(8, 8, 8, 8)]);
+        assert_eq!(aff.ipv6_addrs, vec!["2a01:4f8:100::1".parse::<Ipv6Addr>()?]);
+
+        let other = NodeAffiliation::default().with_ipv4_addrs([Ipv4Addr::new(8, 8, 9, 9)]);
+        assert!(aff.shares_affiliation_with(&other, &AffiliationConfig::default()));
+        assert!(NodeAffiliation::default().is_empty());
+        Ok(())
+    }
 }

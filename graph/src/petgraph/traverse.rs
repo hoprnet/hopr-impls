@@ -2446,4 +2446,74 @@ mod tests {
         assert_eq!(sample.rejected_reason, Some("node_excluded"));
         Ok(())
     }
+
+    #[test]
+    fn simple_paths_from_and_mid_path_queries_should_cover_fallback_and_disabled_modes() -> anyhow::Result<()> {
+        let me = pubkey_from(&SECRET_0);
+        let relay = pubkey_from(&SECRET_1);
+        let exit = pubkey_from(&SECRET_2);
+        let shared_safe = hopr_api::Address::from([11u8; 20]);
+
+        // Direct `simple_paths_from(&exit, 1, ...)` with all neighbors affiliated falls back when
+        // `fallback_when_exhausted = true` (default) and returns empty when `false`.
+        let graph_soft = ChannelGraph::new(me);
+        graph_soft.add_node(relay);
+        graph_soft.add_node(exit);
+        mark_edge_connected(&graph_soft, &exit, &relay);
+        mark_edge_connected(&graph_soft, &relay, &exit);
+        crate::NodeAffiliationStore::set_node_affiliation(
+            &graph_soft,
+            &exit,
+            crate::NodeAffiliation::default().with_safe(shared_safe),
+        );
+        crate::NodeAffiliationStore::set_node_affiliation(
+            &graph_soft,
+            &relay,
+            crate::NodeAffiliation::default().with_safe(shared_safe),
+        );
+
+        let vf = || {
+            EdgeValueFn::returning(
+                std::num::NonZeroUsize::new(1).unwrap(),
+                TEST_EDGE_PENALTY,
+                TEST_MIN_ACK_RATE,
+                None,
+            )
+        };
+        assert_eq!(
+            graph_soft.simple_paths_from(&exit, 1, None, vf()).len(),
+            1,
+            "direct simple_paths_from should fall back unconstrained when all neighbors are affiliated"
+        );
+        // Unscoped query where neither endpoint is `me` still traverses cleanly.
+        assert_eq!(graph_soft.simple_paths(&relay, &exit, 1, None, vf()).len(), 1);
+
+        // Disabled affiliation skips exclusion on `simple_paths_from` too.
+        let graph_disabled = ChannelGraph::with_config(
+            me,
+            crate::ChannelGraphConfig {
+                affiliation: crate::AffiliationConfig {
+                    enabled: false,
+                    ..crate::AffiliationConfig::default()
+                },
+                ..crate::ChannelGraphConfig::default()
+            },
+        )
+        .map_err(anyhow::Error::msg)?;
+        graph_disabled.add_node(relay);
+        graph_disabled.add_node(exit);
+        mark_edge_connected(&graph_disabled, &exit, &relay);
+        crate::NodeAffiliationStore::set_node_affiliation(
+            &graph_disabled,
+            &exit,
+            crate::NodeAffiliation::default().with_safe(shared_safe),
+        );
+        crate::NodeAffiliationStore::set_node_affiliation(
+            &graph_disabled,
+            &relay,
+            crate::NodeAffiliation::default().with_safe(shared_safe),
+        );
+        assert_eq!(graph_disabled.simple_paths_from(&exit, 1, None, vf()).len(), 1);
+        Ok(())
+    }
 }
