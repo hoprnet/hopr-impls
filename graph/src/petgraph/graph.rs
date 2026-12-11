@@ -1199,6 +1199,60 @@ mod tests {
     }
 
     #[test]
+    fn affiliation_store_should_handle_upserts_empty_clears_missing_nodes_and_disabled_config() -> anyhow::Result<()> {
+        let me = pubkey_from(&SECRET_0);
+        let peer = pubkey_from(&SECRET_1);
+        let exit = pubkey_from(&SECRET_2);
+        let missing = pubkey_from(&SECRET_3);
+        let safe = hopr_api::Address::from([9u8; 20]);
+
+        let graph = Arc::new(ChannelGraph::new(me));
+        assert_eq!(graph.affiliation_config(), AffiliationConfig::default());
+        assert_eq!(
+            NodeAffiliationStore::affiliation_config(&graph),
+            AffiliationConfig::default()
+        );
+
+        // Missing nodes return false / empty cleanly.
+        assert!(!graph.is_affiliated_with(&peer, &exit));
+        assert!(graph.affiliated_nodes(&missing).is_empty());
+
+        // `set_node_affiliation` auto-adds absent nodes and clears when passed an empty affiliation.
+        graph.set_node_affiliation(&peer, NodeAffiliation::default().with_safe(safe));
+        graph.set_node_affiliation(&exit, NodeAffiliation::default().with_safe(safe));
+        assert!(graph.contains_node(&peer));
+        assert!(graph.is_affiliated_with(&peer, &exit));
+        assert_eq!(graph.affiliated_nodes(&exit), HashSet::from([peer]));
+
+        graph.set_node_affiliation(&peer, NodeAffiliation::default());
+        assert!(graph.node_affiliation(&peer).is_none());
+        assert!(graph.affiliated_nodes(&exit).is_empty());
+
+        // Clearing an unadded node is a no-op; an exit with no affiliation yields empty set.
+        graph.clear_node_affiliation(&missing);
+        graph.clear_node_affiliation(&exit);
+        assert!(graph.affiliated_nodes(&exit).is_empty());
+
+        // Disabled config short-circuits affiliation queries.
+        let disabled_graph = ChannelGraph::with_config(
+            me,
+            ChannelGraphConfig {
+                affiliation: AffiliationConfig {
+                    enabled: false,
+                    ..AffiliationConfig::default()
+                },
+                ..ChannelGraphConfig::default()
+            },
+        )
+        .map_err(anyhow::Error::msg)?;
+        disabled_graph.set_node_affiliation(&peer, NodeAffiliation::default().with_safe(safe));
+        disabled_graph.set_node_affiliation(&exit, NodeAffiliation::default().with_safe(safe));
+        assert!(!disabled_graph.is_affiliated_with(&peer, &exit));
+        assert!(disabled_graph.affiliated_nodes(&exit).is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn upsert_edge_creates_edge_when_absent() {
         let me = pubkey_from(&SECRET_0);
         let peer = pubkey_from(&SECRET_1);
