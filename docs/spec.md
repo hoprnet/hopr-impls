@@ -127,16 +127,16 @@ sequenceDiagram
     CT->>Probe: Neighbor probes (unmeasured peers)
     Probe->>Graph: Neighbor RTT + Connected(true)
     CT->>Probe: Tier 2 Loopbacks (unmeasured 2/3-hop edges)
-    Probe->>Graph: Loopback RTT -> MinLatencyWindow
+    Probe->>Graph: Loopback RTT into MinLatencyWindow
 
     Note over Graph,SURB: Phase 2: Established sessions
     SURB->>Graph: Healthy SURB round-trips
     Graph-->>CT: has_healthy_surb_evidence() = true
-    CT->>Probe: Skip covered loops; probe uncovered edges
+    CT->>Probe: Skip covered loops, probe uncovered edges
 
     Note over Graph,SURB: Phase 3: Anomaly & fast isolation
     SURB->>Graph: SURB collapse (trend < 0.5)
     Graph-->>CT: has_surb_anomaly() = true (immediate discount)
     CT->>Probe: Tier 1 urgent loopback probes on affected edges
-    Probe->>Graph: Returning loop restores innocent peer; timeout starves dead relay
+    Probe->>Graph: Returning loop restores innocent peer, timeout starves dead relay
 ```
