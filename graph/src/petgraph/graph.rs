@@ -6,7 +6,10 @@ use std::{
 use bimap::BiHashMap;
 use hopr_api::OffchainPublicKey;
 use parking_lot::RwLock;
-use petgraph::{graph::NodeIndex, stable_graph::StableDiGraph};
+use petgraph::{
+    graph::{EdgeIndex, NodeIndex},
+    stable_graph::StableDiGraph,
+};
 use validator::{Validate, ValidationError, ValidationErrors};
 
 use crate::{
@@ -14,9 +17,15 @@ use crate::{
 };
 
 /// Internal mutable state of a [`ChannelGraph`], protected by a lock.
+///
+/// Edge topology (`StableDiGraph<OffchainPublicKey, ()>`, ~20 B/edge) is stored separately from
+/// `weights: Vec<Observations>` (indexed by `EdgeIndex::index()`) so topology-only walks (BFS,
+/// `find_edge`, reachability pruning) stay cache-resident instead of striding across kilobyte-sized
+/// observation structs.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct InnerGraph {
-    pub(crate) graph: StableDiGraph<OffchainPublicKey, Observations>,
+    pub(crate) graph: StableDiGraph<OffchainPublicKey, ()>,
+    pub(crate) weights: Vec<Observations>,
     pub(crate) indices: BiHashMap<OffchainPublicKey, NodeIndex>,
     /// Reverse of [`path_id::encode`](crate::petgraph::path_id::encode), maintained beside `indices`.
     ///
@@ -31,6 +40,31 @@ pub(crate) struct InnerGraph {
 }
 
 impl InnerGraph {
+    /// Returns the weight of a live edge, or `None` if the edge index is absent.
+    #[inline]
+    pub(crate) fn edge_weight(&self, edge: EdgeIndex) -> Option<&Observations> {
+        self.graph.edge_weight(edge)?;
+        self.weights.get(edge.index())
+    }
+
+    /// Returns a mutable reference to the weight of a live edge, or `None` if absent.
+    #[inline]
+    pub(crate) fn edge_weight_mut(&mut self, edge: EdgeIndex) -> Option<&mut Observations> {
+        self.graph.edge_weight(edge)?;
+        self.weights.get_mut(edge.index())
+    }
+
+    /// Inserts a directed edge with its initial observations, storing weights in the parallel table.
+    pub(crate) fn add_edge_with_weight(&mut self, src: NodeIndex, dst: NodeIndex, weight: Observations) -> EdgeIndex {
+        let edge_idx = self.graph.add_edge(src, dst, ());
+        let idx = edge_idx.index();
+        if idx >= self.weights.len() {
+            self.weights.resize(idx + 1, Observations::default());
+        }
+        self.weights[idx] = weight;
+        edge_idx
+    }
+
     /// Records a node's health on every edge into it; `1.0` clears it. An edge added later starts
     /// unjudged until the owner records again.
     pub(crate) fn set_node_health(&mut self, idx: NodeIndex, health: f64) {
@@ -40,7 +74,7 @@ impl InnerGraph {
             .neighbors_directed(idx, petgraph::Direction::Incoming)
             .detach();
         while let Some((edge, _)) = incoming.next(&self.graph) {
-            if let Some(observations) = self.graph.edge_weight_mut(edge) {
+            if let Some(observations) = self.weights.get_mut(edge.index()) {
                 observations.set_health(health);
             }
         }
@@ -318,6 +352,7 @@ impl ChannelGraph {
             ticket_face_value: Arc::new(RwLock::new(None)),
             inner: Arc::new(RwLock::new(InnerGraph {
                 graph,
+                weights: Vec::new(),
                 indices,
                 slots,
                 affiliations: HashMap::new(),
@@ -519,7 +554,7 @@ impl hopr_api::graph::NetworkGraphView for ChannelGraph {
         let src_idx = inner.indices.get_by_left(src)?;
         let dest_idx = inner.indices.get_by_left(dest)?;
         let edge_idx = inner.graph.find_edge(*src_idx, *dest_idx)?;
-        inner.graph.edge_weight(edge_idx).copied()
+        inner.edge_weight(edge_idx).copied()
     }
 
     fn identity(&self) -> &OffchainPublicKey {
@@ -580,7 +615,7 @@ impl hopr_api::graph::NetworkGraphWrite for ChannelGraph {
             .ok_or(ChannelGraphError::PublicKeyNodeNotFound(*dest))?;
 
         if inner.graph.find_edge(src_idx, dest_idx).is_none() {
-            inner.graph.add_edge(
+            inner.add_edge_with_weight(
                 src_idx,
                 dest_idx,
                 Observations::with_params(self.starvation, self.loopback_window, self.latency),
@@ -634,14 +669,14 @@ impl hopr_api::graph::NetworkGraphWrite for ChannelGraph {
         };
 
         let edge_idx = inner.graph.find_edge(src_idx, dest_idx).unwrap_or_else(|| {
-            inner.graph.add_edge(
+            inner.add_edge_with_weight(
                 src_idx,
                 dest_idx,
                 Observations::with_params(self.starvation, self.loopback_window, self.latency),
             )
         });
 
-        if let Some(weight) = inner.graph.edge_weight_mut(edge_idx) {
+        if let Some(weight) = inner.edge_weight_mut(edge_idx) {
             f(weight);
             tracing::trace!(%src, %dest, ?weight, "updated edge weight with an observation");
         }
@@ -661,7 +696,7 @@ impl hopr_api::graph::NetworkGraphConnectivity for ChannelGraph {
                 let (src_idx, dst_idx) = inner.graph.edge_endpoints(ei)?;
                 let src = inner.graph.node_weight(src_idx)?;
                 let dst = inner.graph.node_weight(dst_idx)?;
-                let obs = inner.graph.edge_weight(ei)?;
+                let obs = inner.edge_weight(ei)?;
                 Some((*src, *dst, *obs))
             })
             .collect()
@@ -689,7 +724,7 @@ impl hopr_api::graph::NetworkGraphConnectivity for ChannelGraph {
                 }
                 let src = inner.graph.node_weight(src_idx)?;
                 let dst = inner.graph.node_weight(dst_idx)?;
-                let obs = inner.graph.edge_weight(ei)?;
+                let obs = inner.edge_weight(ei)?;
                 Some((*src, *dst, *obs))
             })
             .collect()

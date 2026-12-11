@@ -113,6 +113,7 @@ where
     let pairwise = exclusion.pairwise;
     let raw_paths = find_exact_length_paths(
         &inner.graph,
+        &inner.weights,
         source,
         destinations,
         exclusion.excluded_nodes,
@@ -790,7 +791,13 @@ impl ChannelGraph {
 fn closing_neighbors_mask(inner: &InnerGraph, me: NodeIndex) -> Vec<bool> {
     let mut mask = vec![false; inner.graph.node_bound()];
     for edge in inner.graph.edges_directed(me, petgraph::Direction::Incoming) {
-        if edge.weight().immediate_qos().and_then(|imm| imm.is_connected()) != Some(false) {
+        if inner
+            .weights
+            .get(edge.id().index())
+            .and_then(|w| w.immediate_qos())
+            .and_then(|imm| imm.is_connected())
+            != Some(false)
+        {
             mask[edge.source().index()] = true;
         }
     }

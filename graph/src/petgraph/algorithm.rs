@@ -384,7 +384,8 @@ impl TargetSet<'_> {
 /// penultimate hops.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn find_exact_length_paths<'a, NWeight, EWeight, F, C, P, N, W, O>(
-    graph: &'a StableDiGraph<NWeight, EWeight>,
+    graph: &'a StableDiGraph<NWeight, ()>,
+    weights: &'a [EWeight],
     from: NodeIndex,
     to: TargetSet<'a>,
     excluded_nodes: Option<&'a HashSet<NodeIndex>>,
@@ -453,7 +454,7 @@ where
         && let (TargetSet::Single(dst), Some(inc)) = (&to, &incoming_to_single)
     {
         if let Some(edge_idx) = inc[from.index()]
-            && let Some(weight) = graph.edge_weight(edge_idx)
+            && let Some(weight) = weights.get(edge_idx.index())
         {
             let visited = [from];
             if !node_allowed(&visited, *dst) {
@@ -534,28 +535,37 @@ where
             return Vec::new();
         }
 
-        let mut edges: SmallVec<[petgraph::stable_graph::EdgeReference<'a, EWeight>; 16]> = SmallVec::new();
+        let mut candidates: SmallVec<[(NodeIndex, EdgeIndex); 16]> = SmallVec::new();
         for edge in graph.edges_directed(node, Outgoing) {
             let child = edge.target();
             let c_idx = child.index();
+            let edge_idx = edge.id();
 
             if visited_mask[c_idx] {
-                observe(visited, node, child, edge.weight(), BranchDecision::Cycle);
+                if let Some(w) = weights.get(edge_idx.index()) {
+                    observe(visited, node, child, w, BranchDecision::Cycle);
+                }
                 continue;
             }
             if is_final_hop && !to.contains(child) {
-                observe(visited, node, child, edge.weight(), BranchDecision::DepthLimit);
+                if let Some(w) = weights.get(edge_idx.index()) {
+                    observe(visited, node, child, w, BranchDecision::DepthLimit);
+                }
                 continue;
             }
             if !is_final_hop && matches!(to, TargetSet::Single(dst) if child == dst) {
-                observe(visited, node, child, edge.weight(), BranchDecision::TargetTooEarly);
+                if let Some(w) = weights.get(edge_idx.index()) {
+                    observe(visited, node, child, w, BranchDecision::TargetTooEarly);
+                }
                 continue;
             }
             if excluded_nodes.is_some_and(|excl| excl.contains(&child))
                 || allowed_nodes.is_some_and(|allowed| !allowed.get(c_idx).copied().unwrap_or(false))
                 || !node_allowed(visited, child)
             {
-                observe(visited, node, child, edge.weight(), BranchDecision::Excluded);
+                if let Some(w) = weights.get(edge_idx.index()) {
+                    observe(visited, node, child, w, BranchDecision::Excluded);
+                }
                 continue;
             }
             // Penultimate-hop dead-end pruning: skip `child` if it has no edge into the target set.
@@ -573,14 +583,37 @@ where
                     continue;
                 }
             }
-            if !edge_allowed(edge.weight()) {
+            let Some(w) = weights.get(edge_idx.index()) else {
+                continue;
+            };
+            if !edge_allowed(w) {
                 continue;
             }
-            edges.push(edge);
+            candidates.push((child, edge_idx));
         }
 
-        order_edges(&mut edges, &edge_order, rng);
-        edges.into_iter().map(|e| (e.target(), e.id())).collect()
+        match &edge_order {
+            EdgeOrder::Uniform => {
+                candidates.shuffle(rng);
+                candidates.into_vec()
+            }
+            EdgeOrder::Weighted(weight_fn) => {
+                if candidates.len() <= 1 {
+                    return candidates.into_vec();
+                }
+                let mut keyed: SmallVec<[(f64, NodeIndex, EdgeIndex); 16]> = candidates
+                    .into_iter()
+                    .map(|(child, edge_idx)| {
+                        let w = weight_fn(&weights[edge_idx.index()]);
+                        let w = if w.is_finite() && w > 0.0 { w } else { 1e-6 };
+                        let u = rng.random::<f64>().max(f64::MIN_POSITIVE);
+                        (-u.ln() / w, child, edge_idx)
+                    })
+                    .collect();
+                keyed.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                keyed.into_iter().map(|(_, child, edge_idx)| (child, edge_idx)).collect()
+            }
+        }
     };
 
     let initial = collect_ordered(from, 0, &visited, &visited_mask, &mut rng, &mut observe);
@@ -592,7 +625,7 @@ where
             let current_nodes = visited.len();
             let depth = current_nodes - 1;
             let parent = visited[depth];
-            let Some(weight) = graph.edge_weight(edge_idx) else {
+            let Some(weight) = weights.get(edge_idx.index()) else {
                 continue;
             };
 

@@ -281,7 +281,7 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                     "recording surb round-trips across the loop"
                 );
                 for edge in edges {
-                    if let Some(weight) = inner.graph.edge_weight_mut(edge) {
+                    if let Some(weight) = inner.edge_weight_mut(edge) {
                         weight.record(EdgeWeightType::SurbRoundTrips {
                             expected: telemetry.expected,
                             observed: telemetry.observed,
@@ -332,7 +332,6 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                 let eligible_interior: smallvec::SmallVec<[usize; 2]> = (1..edges.len() - 1)
                     .filter(|&i| {
                         inner
-                            .graph
                             .edge_weight(edges[i])
                             .and_then(|w| w.intermediate_qos())
                             .is_none_or(|q| q.average_latency().is_none() || q.is_latency_jointly_inferred())
@@ -377,7 +376,7 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                     if target_indices.contains(&i) {
                         continue;
                     }
-                    if let Some(weight) = inner.graph.edge_weight(edge) {
+                    if let Some(weight) = inner.edge_weight(edge) {
                         let lat = weight
                             .intermediate_qos()
                             .and_then(|q| q.average_latency())
@@ -397,7 +396,7 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                     .enumerate()
                     .filter(|&(i, _)| !target_indices.contains(&i))
                     .for_each(|(_, &edge)| {
-                        let Some(weight) = inner.graph.edge_weight_mut(edge) else {
+                        let Some(weight) = inner.edge_weight_mut(edge) else {
                             tracing::warn!(?edge, "loopback edge vanished between resolution and crediting");
                             return;
                         };
@@ -415,7 +414,7 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                         "known latencies already account for the loopback RTT, crediting survival without latency"
                     );
                     for &target_idx in &target_indices {
-                        if let Some(weight) = inner.graph.edge_weight_mut(edges[target_idx]) {
+                        if let Some(weight) = inner.edge_weight_mut(edges[target_idx]) {
                             weight.credit_loopback();
                         }
                     }
@@ -434,7 +433,7 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                         "loopback probe attributed to intermediate edge"
                     );
 
-                    if let Some(weight) = inner.graph.edge_weight_mut(edges[target_idx]) {
+                    if let Some(weight) = inner.edge_weight_mut(edges[target_idx]) {
                         if is_joint {
                             weight.record_joint_intermediate_latency(per_target);
                         } else {
@@ -485,7 +484,7 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                     "loopback probe timeout attributed to intermediate edge"
                 );
 
-                if let Some(weight) = inner.graph.edge_weight_mut(edges[target_idx]) {
+                if let Some(weight) = inner.edge_weight_mut(edges[target_idx]) {
                     weight.record(EdgeWeightType::Intermediate(Err(())));
                 }
 
@@ -501,7 +500,7 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                     .enumerate()
                     .filter(|&(i, _)| i != target_idx)
                     .for_each(|(_, &edge)| {
-                        if let Some(weight) = inner.graph.edge_weight_mut(edge) {
+                        if let Some(weight) = inner.edge_weight_mut(edge) {
                             weight.record(EdgeWeightType::Intermediate(Err(())));
                         }
                     });

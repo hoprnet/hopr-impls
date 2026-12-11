@@ -45,21 +45,25 @@ impl GraphStateRead for ChannelGraph {
         if let Some(me) = me {
             for edge in inner.graph.edges_directed(me, Direction::Outgoing) {
                 state.outgoing_edges += 1;
-                retain(
-                    &mut state.local_edges,
-                    present(&inner, edge.source(), edge.target(), edge.weight()),
-                    MAX_LOCAL_GRAPH_EDGES,
-                    self.min_ack_rate,
-                    face,
-                );
+                if let Some(weight) = inner.weights.get(edge.id().index()) {
+                    retain(
+                        &mut state.local_edges,
+                        present(&inner, edge.source(), edge.target(), weight),
+                        MAX_LOCAL_GRAPH_EDGES,
+                        self.min_ack_rate,
+                        face,
+                    );
+                }
             }
             for edge in inner.graph.edges_directed(me, Direction::Incoming) {
                 state.incoming_edges += 1;
                 // A self-loop appears in both directional counts but only once in the sample.
-                if edge.source() != me {
+                if edge.source() != me
+                    && let Some(weight) = inner.weights.get(edge.id().index())
+                {
                     retain(
                         &mut state.local_edges,
-                        present(&inner, edge.source(), edge.target(), edge.weight()),
+                        present(&inner, edge.source(), edge.target(), weight),
                         MAX_LOCAL_GRAPH_EDGES,
                         self.min_ack_rate,
                         face,
@@ -120,8 +124,9 @@ fn path_edge(inner: &InnerGraph, source: u64, destination: u64) -> GraphEdge {
     let dst = resolve(destination);
     if let (Ok(src), Ok(dst)) = (src, dst)
         && let Some(edge) = inner.graph.find_edge(src, dst)
+        && let Some(weight) = inner.edge_weight(edge)
     {
-        return present(inner, src, dst, &inner.graph[edge]);
+        return present(inner, src, dst, weight);
     }
     GraphEdge {
         source_slot: source,

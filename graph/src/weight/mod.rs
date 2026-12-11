@@ -115,6 +115,11 @@ impl Observations {
         self.intermediate_probe.is_some_and(|i| i.relay_starved_at(now))
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_starved(&self) -> bool {
+        self.is_starved_at(std::time::Instant::now())
+    }
+
     /// The neighbour ping reads the verdict of the edge's loopback stream; see `relay_starved_at`.
     fn restamp_starved(&mut self) {
         let now = std::time::Instant::now();
