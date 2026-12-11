@@ -81,6 +81,10 @@ harness = false
 name    = "traverse_bench"
 
 [[bench]]
+harness = false
+name    = "graph_ops_bench"
+
+[[bench]]
 harness           = false
 name              = "dump_contention"
 required-features = ["serde"]
