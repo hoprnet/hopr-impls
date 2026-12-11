@@ -242,8 +242,8 @@ impl CompactLatencyParams {
 
 /// Fixed-capacity sliding window keeping the minimum residual latency of the last few loopback probes.
 ///
-/// Stores milliseconds as `f32` (24-bit mantissa: sub-microsecond resolution up to 16 s, 0.001 ms
-/// up to 16,000 s) to halve the per-edge memory footprint while remaining fixed-size and `Copy`.
+/// Stores milliseconds as `f32` (24-bit mantissa: sub-microsecond resolution up to 8 s, ~1 ms at
+/// 16,000 s) to halve the per-edge memory footprint while remaining fixed-size and `Copy`.
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub(super) struct MinLatencyWindow {
     samples_ms: [f32; MAX_INTERMEDIATE_LATENCY_WINDOW],

@@ -99,7 +99,7 @@ fn build_graph(node_count: usize, density: usize, with_affiliations: bool) -> (C
     }
 
     if with_affiliations {
-        // Assign realistic operator / subnet groupings: ~10% of nodes share a Safe/owner/subnet
+        // Assign realistic operator / subnet groupings: every 3 consecutive nodes share a Safe/owner/subnet
         // bucket, exercising both static exit exclusion and dynamic pairwise distinctness.
         for (i, key) in keys.iter().enumerate() {
             let group = (i / 3) as u32;

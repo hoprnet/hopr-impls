@@ -133,7 +133,7 @@ impl LoopbackWindow {
 
     /// A window that counts outcomes for `window` instead of [`LOOPBACK_WINDOW`].
     ///
-    /// `window` must pass [`validate_loopback_window`], or the bucket width is zero.
+    /// `window` must pass [`validate_loopback_window`], or the bucket width is clamped to 1 ns.
     pub(super) fn with_window(epoch: std::time::Instant, window: std::time::Duration) -> Self {
         let width = window / LOOPBACK_BUCKETS as u32;
         Self {
