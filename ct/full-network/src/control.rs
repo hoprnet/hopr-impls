@@ -109,6 +109,9 @@ pub struct EgressControl {
     coverage: Arc<CoverageCounters>,
     wake_neighbors: Arc<Notify>,
     wake_loopbacks: Arc<Notify>,
+    /// Incremented by [`Self::wake_probing`] so active loopback passes rebuild on the next pull
+    /// rather than continuing to consume a stale pre-anomaly candidate order.
+    wake_generation: Arc<AtomicU64>,
 }
 
 impl Default for EgressControl {
@@ -118,6 +121,7 @@ impl Default for EgressControl {
             coverage: Arc::new(CoverageCounters::default()),
             wake_neighbors: Arc::new(Notify::new()),
             wake_loopbacks: Arc::new(Notify::new()),
+            wake_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -139,13 +143,19 @@ impl EgressControl {
         self.wake_loopbacks.clone()
     }
 
-    /// Tells idle probe streams (both neighbor and loopback) to re-examine the graph.
+    pub(crate) fn wake_generation_handle(&self) -> Arc<AtomicU64> {
+        self.wake_generation.clone()
+    }
+
+    /// Tells idle probe streams (both neighbor and loopback) to re-examine the graph and
+    /// invalidates any cached loopback pass so fresh SURB anomalies take priority on the next pull.
     ///
     /// The graph is read through `NetworkGraphView`, which has no change notification and gives
     /// the generator no clock, so an idle stream cannot notice on its own that a neighbour
     /// disconnected or that a recorded outcome dropped its rate. Whoever records those
     /// observations calls this after writing them, and the next pull sees the new state.
     pub fn wake_probing(&self) {
+        self.wake_generation.fetch_add(1, Ordering::Release);
         self.wake_neighbors.notify_one();
         self.wake_loopbacks.notify_one();
     }

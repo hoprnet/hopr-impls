@@ -88,7 +88,8 @@ const LATENCY_HALF_SCORE_MS: f64 = 100.0;
 
 /// Latency multiplier for an intermediate edge that carries delivery evidence (SURBs or un-timed
 /// loopback credits) without any latency measurement on either stream. Matches 100 ms (`0.5`), so
-/// any measured link faster than 100 ms outranks an unmeasured-latency SURB-only link.
+/// at equal delivery rate any measured link faster than 100 ms outranks an unmeasured-latency
+/// SURB-only link (the composed score remains `rate * latency_factor`).
 pub(super) const UNMEASURED_LATENCY_SCORE: f64 = 0.5;
 
 /// What a *measured* latency is worth. The lower the latency, the more useful the link.

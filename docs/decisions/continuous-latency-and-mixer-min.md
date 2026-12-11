@@ -20,15 +20,22 @@ latency defects:
 
 **Decision.**
 
-1. Replace the 4-step band function with `latency_score(d) = 1.0 / (1.0 + ms / 100.0)`[^bands]. It is strictly decreasing everywhere, smooth
-   across all ranges, and equals `DEFAULT_EDGE_PENALTY` (`0.5`) at 100 ms.
+1. Replace the 4-step band function with `latency_score(d) = 1.0 / (1.0 + ms / 100.0)`. It is strictly decreasing everywhere, smooth across
+   all ranges, and equals `DEFAULT_EDGE_PENALTY` (`0.5`) at 100 ms.
 2. Score an intermediate edge lacking measured latency using its immediate ping latency when present, or `UNMEASURED_LATENCY_SCORE = 0.5`
-   (matching 100 ms) on remote edges. Measured links faster than 100 ms outrank unmeasured SURB-only edges while SURB-delivering edges still
-   beat slow (>100 ms) or dead links.
-3. Replace the intermediate loopback EMA(3) with a 5-sample sliding minimum (`MinLatencyWindow`, `K = 5`) [^ema], keeping EMA(3) for direct
+   (matching 100 ms) on remote edges. At equal delivery rate, measured links faster than 100 ms outrank unmeasured SURB-only edges while
+   SURB-delivering edges still beat slow (>100 ms) or dead links.
+3. Replace the intermediate loopback EMA(3) with a 5-sample sliding minimum (`MinLatencyWindow`, `K = 5`), keeping EMA(3) for direct
    neighbor pings (which carry no mixing delay).
 4. Order outgoing edges during data-path DFS (`StarvedEdges::Exclude`) with Efraimidis-Spirakis weighted random sampling (`score^2`) so
    bounded `take_count` surfaces low-latency paths in dense meshes while keeping path diversity.
+
+**Rejected alternatives.**
+
+- Keeping the RFC-0014 §4.2 step bands was rejected because a 10 ms link and a 75 ms link tied at `1.0`, a 201 ms link and a 2000 ms link
+  tied at `0.15`, and a 1 ms jitter change across 75 ms dropped path weight by 30%.
+- Using EMA(3) or a rolling mean on intermediate loopback residuals was rejected because random mixing delays are one-sided (strictly
+  positive); averaging converges to propagation delay plus mean mixer delay rather than true network latency.
 
 **Consequences.**
 
@@ -36,11 +43,3 @@ latency defects:
 - `TransportIntermediates` grows by one 48-byte `MinLatencyWindow`, staying `Copy` and well within the per-edge footprint budget.
 - Sustained congestion takes up to 5 loopback samples on an edge to push the old minimum out of the window, trading slower upward lag for
   immunity to single-packet mixing spikes.
-
-[^bands]:
-    Keeping the RFC-0014 §4.2 step bands was rejected because a 10 ms link and a 75 ms link tied at `1.0`, a 201 ms link and a 2000 ms
-    link tied at `0.15`, and a 1 ms jitter change across 75 ms dropped path weight by 30%.
-
-[^ema]:
-    Using EMA(3) or a rolling mean on intermediate loopback residuals was rejected because random mixing delays are one-sided (strictly
-    positive); averaging converges to propagation delay plus mean mixer delay rather than true network latency.

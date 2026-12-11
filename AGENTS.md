@@ -17,8 +17,9 @@ Start in [`docs/`](docs/) before changing `hopr-network-graph` or `hopr-ct-full-
 - **Preserve unobserved vs measured dead.** Never collapse `score() == None` (unobserved, discoverable via `edge_penalty`) into `Some(0.0)`
   (measured dead / starved). Data routing excludes starved edges; probing must continue walking them so relays can recover.
 - **Latency is continuous and mixer-delay-resistant.** Score measured latencies smoothly via `1 / (1 + ms / 100)` with no band cliffs. Keep
-  EMA(3) for direct neighbor pings and the 5-sample sliding minimum for intermediate loopbacks. Never let unmeasured-latency remote SURB
-  edges outrank fast measured edges.
+  EMA(3) for direct neighbor pings and the 5-sample sliding minimum for intermediate loopbacks. Score unmeasured-latency remote SURB edges
+  with latency factor `0.5` (matching 100 ms) so at equal delivery rate they never outrank measured links faster than 100 ms (the composed
+  score remains `rate * latency_factor`).
 - **Pre-connection probing first, SURB-driven anomaly reaction after.** Probing establishes baseline latencies on unmeasured edges before
   connections depend on them. Once healthy SURB traffic covers an edge, probing skips it and shifts budget to uncovered edges. When SURBs
   collapse or read dead, discount immediately without waiting for stale loopbacks and prioritize loopback probes on the anomalous edges to

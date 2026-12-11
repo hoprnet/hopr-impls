@@ -19,10 +19,11 @@ broke their coordination:
 
 **Decision.**
 
-1. Track `SurbCollapseState { Clear, Unconfirmed, ConfirmedByLoopback }` on `TransportIntermediates`[^hard-gate]. When `surb_trend` falls
-   below `0.5`, state enters `Unconfirmed` and stale pre-collapse loopbacks no longer veto the collapsed traffic rate. Only a loopback
-   returning _after_ the collapse transitions to `ConfirmedByLoopback` and restores shared-blame protection. Cold-stock edges with no prior
-   positive SURB peak stay in `Clear` so `hoprnet#8650` protection remains intact.
+1. Track `SurbCollapseState { Clear, Unconfirmed, ConfirmedByLoopback }` on `TransportIntermediates`. When `surb_trend` falls below `0.5` on
+   a SURB report, state enters `Unconfirmed` and stale pre-collapse loopbacks no longer veto the collapsed traffic rate. The collapse stays
+   latched even once healthy slices age out of the full 24 s window and `full` reaches `0.0`, as long as zero-delivery SURB evidence
+   remains. Only a loopback returning _after_ the collapse transitions to `ConfirmedByLoopback` and restores shared-blame protection.
+   Cold-stock edges with no prior positive SURB peak stay in `Clear` so `hoprnet#8650` protection remains intact.
 2. Floor the relative peak denominator at `MIN_SURB_PEAK_FLOOR = 0.10` so severely lossy relays cannot self-normalize to `1.0` while healthy
    balancer surplus (~0.30-0.36) is unaffected.
 3. Expose `has_healthy_surb_evidence()` and `has_surb_anomaly()` on `TransportIntermediates`. In `hopr-ct-full-network`, skip a loop only
@@ -32,16 +33,21 @@ broke their coordination:
    - Tier 2: loops containing unmeasured interior edges (pre-connection latency discovery).
    - Tier 3: already-measured loops, preserving focus and best/explore weighting, with `UNVALUED_RECOVERY_WEIGHT = 0.05` so starved relays
      still receive recovery probes.
-4. Add `EgressConfig::neighbor_recheck_age` (default 5 min) and per-rebuild peer pruning in `NeighborProber`, plus separate `Arc<Notify>`
-   handles so `wake_probing()` wakes both idle streams.
+4. Add `EgressConfig::neighbor_recheck_age` (default 5 min, measured against `TransportImmediates::last_probe()` so loopback credits do not
+   mask stale immediate pings) and per-rebuild peer pruning in `NeighborProber`, plus separate `Arc<Notify>` handles and a wake generation
+   counter so `wake_probing()` both wakes idle streams and invalidates an active loopback pass immediately.
+
+**Rejected alternatives.**
+
+- Letting SURB `0.0` unconditionally override returning loopbacks was rejected because unspent SURBs waiting in a replier's cold stock look
+  identical to lost SURBs (`hoprnet/hoprnet#8650`) and a dead forward relay causes shared blame on innocent return relays.
 
 **Consequences.**
 
-- Dead relays under active SURB traffic are discounted within 4 s and probed in the next loopback slot instead of waiting up to 60 s.
-- Innocent return relays blamed by a dead forward relay recover as soon as one loopback returns over them.
+- Collapse detection is report-driven: on the next SURB report whose 4 s recent window falls below half of the 24 s baseline, the edge is
+  discounted immediately, and calling `wake_probing()` (or encountering a newly anomalous route in the active pass) rebuilds the pass so the
+  anomalous edge is probed on the next loopback slot instead of waiting up to 60 s.
+- Innocent return relays blamed by a dead forward relay recover loopback-backed scoring once a post-collapse loopback returns and the
+  loopback return rate clears the starvation gate (`!is_starved()`).
 - `EgressConfig` gains `neighbor_recheck_age: Option<Duration>` (semver minor bump on `hopr-ct-full-network`), and `TransportIntermediates`
   gains `has_healthy_surb_evidence()` and `has_surb_anomaly()` (semver minor bump on `hopr-network-graph`).
-
-[^hard-gate]:
-    Letting SURB `0.0` unconditionally override returning loopbacks was rejected because unspent SURBs waiting in a replier's cold
-    stock look identical to lost SURBs (`hoprnet/hoprnet#8650`) and a dead forward relay causes shared blame on innocent return relays.

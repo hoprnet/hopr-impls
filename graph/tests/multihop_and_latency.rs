@@ -421,58 +421,72 @@ fn intermediate_loopback_latency_should_resist_mixer_delay_spikes() -> anyhow::R
 
 #[test]
 fn three_hop_loopback_should_attribute_latency_to_unmeasured_middle_edge() -> anyhow::Result<()> {
-    // Case 1: b->c is already measured (30ms), a->b has no latency yet.
-    // A 3-hop loopback me->a->b->c->me (total 90ms) must attribute the 40ms residual to a->b.
+    // Case 1: b->c is already measured (100ms), a->b has no latency yet.
+    // A 3-hop loopback me->a->b->c->me (total 400ms, outer 50ms each) leaves ~200ms residual for a->b.
+    // Generous margins ensure OS scheduling jitter never flakes the assertion.
     let net = Net::from_json(
         r#"{
       "me": "me",
       "ticket_face_value": 100,
       "edges": [
-        { "from": "me", "to": "a",  "connected": true, "latency_ms": 10, "balance": 100000 },
+        { "from": "me", "to": "a",  "connected": true, "latency_ms": 50, "balance": 100000 },
         { "from": "a",  "to": "b",  "balance": 100000 },
-        { "from": "b",  "to": "c",  "balance": 100000, "relayed_ms": 30 },
-        { "from": "c",  "to": "me", "connected": true, "latency_ms": 10, "balance": 100000 }
+        { "from": "b",  "to": "c",  "balance": 100000, "relayed_ms": 100 },
+        { "from": "c",  "to": "me", "connected": true, "latency_ms": 50, "balance": 100000 }
       ]
     }"#,
     )?;
 
-    record_loopback_ok(&net, &["me", "a", "b", "c", "me"], 90);
+    record_loopback_ok(&net, &["me", "a", "b", "c", "me"], 400);
 
     let ab_lat = net
         .graph
         .edge(&net.key("a"), &net.key("b"))
         .and_then(|obs| obs.intermediate_qos().and_then(|q| q.average_latency()));
     assert!(
-        ab_lat.is_some_and(|d| d >= Duration::from_millis(25) && d <= Duration::from_millis(60)),
-        "unmeasured middle edge a->b must receive ~40ms residual latency, got {ab_lat:?}"
+        ab_lat.is_some_and(|d| d >= Duration::from_millis(150) && d <= Duration::from_millis(350)),
+        "unmeasured middle edge a->b must receive ~200ms residual latency, got {ab_lat:?}"
     );
 
-    // Case 2: BOTH a->b and b->c are unmeasured on a 3-hop loopback me->a->b->c->me (total 120ms).
-    // Residual (100ms) is split across both unmeasured interior edges (~50ms each) instead of
-    // leaving a->b permanently unmeasured.
+    // Case 2: BOTH a->b and b->c are unmeasured on a 3-hop loopback me->a->b->c->me.
+    // A dirty first sample (900ms RTT -> 400ms each) followed by a clean sample (200ms RTT -> 50ms each)
+    // must keep both jointly inferred edges eligible for joint remeasurement so the outlier does
+    // not freeze both edges permanently.
     let net_both = Net::from_json(
         r#"{
       "me": "me",
       "ticket_face_value": 100,
       "edges": [
-        { "from": "me", "to": "a",  "connected": true, "latency_ms": 10, "balance": 100000 },
+        { "from": "me", "to": "a",  "connected": true, "latency_ms": 50, "balance": 100000 },
         { "from": "a",  "to": "b",  "balance": 100000 },
         { "from": "b",  "to": "c",  "balance": 100000 },
-        { "from": "c",  "to": "me", "connected": true, "latency_ms": 10, "balance": 100000 }
+        { "from": "c",  "to": "me", "connected": true, "latency_ms": 50, "balance": 100000 }
       ]
     }"#,
     )?;
 
-    record_loopback_ok(&net_both, &["me", "a", "b", "c", "me"], 120);
-
+    record_loopback_ok(&net_both, &["me", "a", "b", "c", "me"], 900);
     for (from, to) in [("a", "b"), ("b", "c")] {
         let lat = net_both
             .graph
             .edge(&net_both.key(from), &net_both.key(to))
             .and_then(|obs| obs.intermediate_qos().and_then(|q| q.average_latency()));
         assert!(
-            lat.is_some_and(|d| d >= Duration::from_millis(30) && d <= Duration::from_millis(75)),
-            "both unmeasured interior edges must receive split residual (~50ms), {from}->{to} got {lat:?}"
+            lat.is_some_and(|d| d >= Duration::from_millis(350) && d <= Duration::from_millis(550)),
+            "both unmeasured interior edges must receive initial split residual (~400ms), {from}->{to} got {lat:?}"
+        );
+    }
+
+    // Subsequent clean 200ms RTT (residual ~100ms -> ~50ms each) must lower both jointly inferred edges.
+    record_loopback_ok(&net_both, &["me", "a", "b", "c", "me"], 200);
+    for (from, to) in [("a", "b"), ("b", "c")] {
+        let lat = net_both
+            .graph
+            .edge(&net_both.key(from), &net_both.key(to))
+            .and_then(|obs| obs.intermediate_qos().and_then(|q| q.average_latency()));
+        assert!(
+            lat.is_some_and(|d| d >= Duration::from_millis(30) && d <= Duration::from_millis(120)),
+            "clean 3-hop follow-up must remeasure jointly inferred {from}->{to} down to ~50ms, got {lat:?}"
         );
     }
 

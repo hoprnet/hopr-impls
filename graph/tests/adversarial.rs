@@ -191,9 +191,9 @@ fn loopback_underflow_on_unmeasured_edge_should_credit_survival_without_fabricat
       "me": "me",
       "ticket_face_value": 100,
       "edges": [
-        { "from": "me", "to": "a",  "connected": true, "latency_ms": 50, "balance": 100000 },
+        { "from": "me", "to": "a",  "connected": true, "latency_ms": 500, "balance": 100000 },
         { "from": "a",  "to": "b",  "balance": 100000 },
-        { "from": "b",  "to": "me", "connected": true, "latency_ms": 50, "balance": 100000 }
+        { "from": "b",  "to": "me", "connected": true, "latency_ms": 500, "balance": 100000 }
       ]
     }"#,
     )?;

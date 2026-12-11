@@ -326,19 +326,20 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                 // Select which interior edge(s) receive residual latency attribution:
                 // - On a 2-hop loop (`me->a->b->me`, 3 edges), `1..len-1` is `[1]` (`a->b`).
                 // - On a 3-hop loop (`me->a->b->c->me`, 4 edges), `1..len-1` is `[1, 2]` (`a->b`, `b->c`). Targeting
-                //   unmeasured interior edges first lets 3-hop loops populate `a->b` (or split residual across both
-                //   when neither is measured) instead of leaving non-neighbor middle edges permanently unmeasured.
-                let unmeasured_interior: smallvec::SmallVec<[usize; 2]> = (1..edges.len() - 1)
+                //   unmeasured or still-jointly-inferred interior edges lets 3-hop loops populate `a->b` (or re-split
+                //   residuals across both until independent evidence separates them) so a single mixing outlier never
+                //   freezes both edges permanently.
+                let eligible_interior: smallvec::SmallVec<[usize; 2]> = (1..edges.len() - 1)
                     .filter(|&i| {
                         inner
                             .graph
                             .edge_weight(edges[i])
-                            .and_then(|w| w.intermediate_qos().and_then(|q| q.average_latency()))
-                            .is_none()
+                            .and_then(|w| w.intermediate_qos())
+                            .is_none_or(|q| q.average_latency().is_none() || q.is_latency_jointly_inferred())
                     })
                     .collect();
-                let target_indices: smallvec::SmallVec<[usize; 2]> = if !unmeasured_interior.is_empty() {
-                    unmeasured_interior
+                let target_indices: smallvec::SmallVec<[usize; 2]> = if !eligible_interior.is_empty() {
+                    eligible_interior
                 } else {
                     smallvec::smallvec![edges.len() - 2]
                 };
@@ -421,6 +422,7 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                     return;
                 };
 
+                let is_joint = target_indices.len() > 1;
                 let per_target = residual / target_indices.len() as u32;
                 for &target_idx in &target_indices {
                     tracing::trace!(
@@ -428,11 +430,16 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                         attributed_ms = per_target.as_millis(),
                         total_rtt_ms = total_rtt.as_millis(),
                         path_edges = edges.len(),
+                        is_joint,
                         "loopback probe attributed to intermediate edge"
                     );
 
                     if let Some(weight) = inner.graph.edge_weight_mut(edges[target_idx]) {
-                        weight.record(EdgeWeightType::Intermediate(Ok(per_target)));
+                        if is_joint {
+                            weight.record_joint_intermediate_latency(per_target);
+                        } else {
+                            weight.record(EdgeWeightType::Intermediate(Ok(per_target)));
+                        }
                     } else {
                         tracing::trace!("failed to find target edge for loopback probe attribution");
                     }

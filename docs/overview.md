@@ -67,7 +67,7 @@ flowchart LR
     SurbTel -->|"round-trip expected/observed"| Graph
     Graph -->|"NetworkGraphView / Traverse / FocusedLoopback"| CT
     Graph -->|"simple_paths (latency-weighted DFS)"| Transport
-    Transport -->|"set_path_weights, set_focus, wake_probing"| CT
+    Transport -.->|"set_path_weights, set_focus, wake_probing (planned host wiring)"| CT
     CT -->|"ProbeRouting (Neighbor + Loopback)"| ProbeExec
 ```
 

@@ -70,6 +70,18 @@ impl Observations {
         self.restamp_starved();
     }
 
+    /// Records a residual latency split jointly across multiple unmeasured interior edges of a
+    /// multi-hop loopback, keeping the edge eligible for joint remeasurement until an independent
+    /// measurement isolates it.
+    #[cfg_attr(not(feature = "petgraph"), allow(dead_code))]
+    pub(crate) fn record_joint_intermediate_latency(&mut self, latency: std::time::Duration) {
+        self.last_update = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        self.intermediate_mut().record_joint_latency(latency);
+        self.restamp_starved();
+    }
+
     /// Whether the graph has judged this edge dead: nothing has come back over it, by traffic or by
     /// loopback. Production routing leaves such an edge out; probing still walks it, because a returning
     /// loop is the only way it can be seen to recover.
@@ -196,6 +208,10 @@ pub struct TransportImmediates {
     /// the verdict here on every record, and it lapses with the window it was read from: this is the
     /// instant that window ends.
     relay_starved_until: Option<std::time::Instant>,
+    /// Unix timestamp of the latest direct neighbor probe recorded on this immediate stream
+    /// (`Duration::ZERO` until an immediate probe has been recorded). Tracked independently of
+    /// `Observations::last_update` so loopback credits on `me -> peer` do not mask stale ping latencies.
+    last_probe: std::time::Duration,
 }
 
 impl TransportImmediates {
@@ -239,6 +255,12 @@ impl TransportImmediates {
     pub fn disconnects(&self) -> u64 {
         self.disconnects
     }
+
+    /// Unix timestamp of the latest direct neighbor probe recorded on this stream (`Duration::ZERO`
+    /// if no immediate probe has been recorded yet).
+    pub fn last_probe(&self) -> std::time::Duration {
+        self.last_probe
+    }
 }
 
 impl EdgeImmediateProtocolObservable for TransportImmediates {
@@ -249,6 +271,9 @@ impl EdgeImmediateProtocolObservable for TransportImmediates {
 
 impl EdgeLinkObservable for TransportImmediates {
     fn record(&mut self, measurement: EdgeTransportMeasurement) {
+        self.last_probe = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
         self.link.record(measurement)
     }
 
@@ -335,6 +360,9 @@ pub struct TransportIntermediates {
     link: TransportLinkMeasurement,
     /// Sliding minimum window for mixer-delay-resistant intermediate latency estimates.
     latency_window: MinLatencyWindow,
+    /// `true` while `latency_window` holds only residuals split jointly across multiple interior
+    /// edges of a 3-hop loopback, so subsequent clean loops can still remeasure and lower it.
+    latency_jointly_inferred: bool,
     /// Remaining channel balance in base currency units, as reported by the chain indexer.
     balance: Option<hopr_api::graph::traits::Balance>,
     /// Delivery observed from real SURB traffic rather than from probes.
@@ -373,6 +401,7 @@ impl Default for TransportIntermediates {
         Self {
             link: TransportLinkMeasurement::default(),
             latency_window: MinLatencyWindow::default(),
+            latency_jointly_inferred: false,
             balance: None,
             surb: WindowedRatio::new(SURB_BUCKET_WIDTH, now),
             surb_peak: None,
@@ -417,14 +446,14 @@ impl TransportIntermediates {
         self.delivers_at(now) == Some(false)
     }
 
-    /// Exact instant at which current starvation expires, without extending the window on
-    /// unrelated edge updates. Returns `None` when the relay is not starved at `now`.
+    /// Exact instant at which current starvation clears as older evidence rolls out, without
+    /// extending the window on unrelated edge updates. Returns `None` when not starved at `now`.
     pub(crate) fn starvation_expiry_at(&self, now: std::time::Instant) -> Option<std::time::Instant> {
         if !self.relay_starved_at(now) {
             return None;
         }
         self.loopback
-            .expiry_at(now)
+            .starvation_expiry_at(now, self.starvation)
             .or_else(|| now.checked_add(self.surb.window()))
     }
 
@@ -543,8 +572,18 @@ impl TransportIntermediates {
                     self.surb_collapse = SurbCollapseState::Unconfirmed;
                 }
             }
-            _ => {
+            Some(_) => {
                 self.surb_collapse = SurbCollapseState::Clear;
+            }
+            None => {
+                // Once all healthy slices age out of the full window while zero-return reports keep
+                // arriving, `full` reaches 0.0 and `surb_trend_at` returns `None`. Keep an active
+                // collapse latched so stale pre-collapse loopbacks cannot restore the score without
+                // a fresh return; clear only once SURB zero-delivery evidence is gone.
+                let still_zero_delivery = self.surb.value(now).is_some_and(|v| v <= 0.0);
+                if !still_zero_delivery {
+                    self.surb_collapse = SurbCollapseState::Clear;
+                }
             }
         }
     }
@@ -637,6 +676,26 @@ impl TransportIntermediates {
             self.surb_collapse = SurbCollapseState::ConfirmedByLoopback;
         }
     }
+
+    /// Whether the current intermediate latency came solely from splitting a multi-hop loopback
+    /// residual across multiple unmeasured interior edges.
+    #[cfg_attr(not(feature = "petgraph"), allow(dead_code))]
+    pub(crate) fn is_latency_jointly_inferred(&self) -> bool {
+        self.latency_jointly_inferred
+    }
+
+    /// Records a latency sample split jointly across multiple interior edges, keeping
+    /// `latency_jointly_inferred` set so subsequent clean loops can still remeasure it.
+    #[cfg_attr(not(feature = "petgraph"), allow(dead_code))]
+    fn record_joint_latency(&mut self, latency: std::time::Duration) {
+        self.loopback.record_at(true, std::time::Instant::now());
+        self.latency_window.record(latency);
+        self.latency_jointly_inferred = true;
+        if self.surb_collapse == SurbCollapseState::Unconfirmed {
+            self.surb_collapse = SurbCollapseState::ConfirmedByLoopback;
+        }
+        self.link.record(Ok(latency));
+    }
 }
 
 impl EdgeLinkObservable for TransportIntermediates {
@@ -644,6 +703,7 @@ impl EdgeLinkObservable for TransportIntermediates {
         self.loopback.record_at(measurement.is_ok(), std::time::Instant::now());
         if let Ok(latency) = measurement {
             self.latency_window.record(latency);
+            self.latency_jointly_inferred = false;
             if self.surb_collapse == SurbCollapseState::Unconfirmed {
                 self.surb_collapse = SurbCollapseState::ConfirmedByLoopback;
             }
@@ -1088,6 +1148,7 @@ mod tests {
         TransportIntermediates {
             link: TransportLinkMeasurement::default(),
             latency_window: MinLatencyWindow::default(),
+            latency_jointly_inferred: false,
             balance: None,
             surb: WindowedRatio::new(TEST_SLICE, epoch),
             surb_peak: None,
@@ -2385,5 +2446,79 @@ mod starvation_params_tests {
         assert!(params(3, 1.5).validate().is_err());
         assert!(params(3, f64::NAN).validate().is_err());
         assert!(params(3, 1.0).validate().is_ok());
+    }
+
+    #[test]
+    fn active_surb_collapse_should_stay_latched_when_full_window_reaches_zero() {
+        let base = std::time::Instant::now();
+        let mut inter = TransportIntermediates {
+            loopback: LoopbackWindow::new(base),
+            surb: WindowedRatio::new(SURB_BUCKET_WIDTH, base),
+            ..TransportIntermediates::default()
+        };
+
+        // Pre-collapse green loopback at t=0 (remains in 60s window through t=59).
+        inter.loopback.record_at(true, base);
+        inter.link.record(Ok(std::time::Duration::from_millis(20)));
+
+        // Healthy SURB delivery through t=14.
+        for sec in (0..=14).step_by(2) {
+            inter.record_surb_round_trips_at(20, 20, base + std::time::Duration::from_secs(sec));
+        }
+        assert_eq!(inter.surb_collapse, SurbCollapseState::Clear);
+
+        // Zero-return reports every 2s through t=40 (at t=38 all healthy slices age out and full == 0.0).
+        for sec in (16..=40).step_by(2) {
+            let now = base + std::time::Duration::from_secs(sec);
+            inter.record_surb_round_trips_at(20, 0, now);
+            if sec >= 18 {
+                assert_eq!(
+                    inter.surb_collapse,
+                    SurbCollapseState::Unconfirmed,
+                    "collapse must stay latched at t={sec}s even after full SURB ratio hits 0.0"
+                );
+                let rate = inter.average_probe_rate_at(now).expect("rate present");
+                assert!(
+                    rate < 0.25,
+                    "stale t=0 loopback must not restore rate to 1.0 at t={sec}s, got {rate}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn starvation_expiry_should_clear_when_older_failures_roll_out_not_on_newest_return() {
+        let base = std::time::Instant::now();
+        let mut obs = Observations::with_loopback_params(StarvationParams::default(), LOOPBACK_WINDOW);
+        obs.record(EdgeWeightType::Immediate(Ok(std::time::Duration::from_millis(20))));
+        let inter = obs.intermediate_mut();
+        inter.loopback = LoopbackWindow::new(base);
+
+        // 10 failures in slot 0 (t=0), then 1 return in slot 11 (t=55).
+        // Combined rate at t=55 is 1/11 < 0.1 -> starved.
+        for _ in 0..10 {
+            inter.loopback.record_at(false, base);
+        }
+        let t55 = base + std::time::Duration::from_secs(55);
+        inter.loopback.record_at(true, t55);
+        assert!(inter.relay_starved_at(t55));
+
+        let expiry = inter.starvation_expiry_at(t55).expect("starved at t=55");
+        let t60 = base + std::time::Duration::from_secs(60);
+        assert_eq!(
+            expiry, t60,
+            "starvation must expire at t=60 when slot-0 failures roll out, not t=115"
+        );
+
+        // Stamp immediate stream with the computed expiry and verify score recovers at t=60.
+        if let Some(imm) = obs.immediate_probe.as_mut() {
+            imm.relay_starved_until = Some(expiry);
+        }
+        assert_eq!(obs.score_at(t55), Some(0.0));
+        let score_t60 = obs.score_at(t60).expect("healthy score after failures expire");
+        assert!(
+            score_t60 > 0.5,
+            "immediate link score must not be held at 0.0 past t=60, got {score_t60}"
+        );
     }
 }
