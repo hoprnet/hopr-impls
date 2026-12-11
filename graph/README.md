@@ -42,8 +42,9 @@ Construct via `ChannelGraph::with_config(me, ChannelGraphConfig { ... })` (valid
   `hopr-ct-full-network` cover traffic (`noise` feature), validate `EgressConfig::validate_against_loopback_window` so the cover-traffic
   interval fits twice inside the window.
 - `affiliation`: `AffiliationConfig` controlling config-driven relay exclusion in `simple_paths` and `simple_paths_from` (default enabled;
-  matches on-chain Safe, Safe owners, IPv4 `/16`, and IPv6 `/32`; ignores non-global IPs; enforces Tor-style pairwise relay distinctness
-  across multi-hop paths; falls back unconstrained with a warning when strict exclusion exhausts all paths). Attach node metadata via
+  matches on-chain Safe, Safe owners, and IP subnets at configurable prefix lengths, with defaults IPv4 `/16` and IPv6 `/32`; ignores
+  non-global IPs; enforces Tor-style pairwise relay distinctness across multi-hop paths; falls back unconstrained with a warning when strict
+  exclusion exhausts all paths, or hard-excludes when `fallback_when_exhausted` is `false`). Attach node metadata via
   `NodeAffiliationStore`; split-search callers pass the exit via `correlation::SearchContext::with_exit`. Loopback probing is unaffected.
 
 `PROBE_SUCCESS_AVERAGING_WINDOW` (`5`) is the probe success-rate EMA window; callers stopping neighbor probing should wait at least this
