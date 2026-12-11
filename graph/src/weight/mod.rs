@@ -9,8 +9,12 @@ use hopr_api::graph::{
     },
 };
 use hopr_utils::statistics::WindowedRatio;
-use link::{MinLatencyWindow, UNMEASURED_LATENCY_SCORE, latency_score};
-pub use link::{PROBE_SUCCESS_AVERAGING_WINDOW, TransportLinkMeasurement};
+use link::MinLatencyWindow;
+pub use link::{
+    DEFAULT_INTERMEDIATE_LATENCY_WINDOW, DEFAULT_LATENCY_HALF_SCORE_MS, DEFAULT_NO_LATENCY_DATA_FLOOR,
+    DEFAULT_UNMEASURED_LATENCY_SCORE, LatencyScoringParams, MAX_INTERMEDIATE_LATENCY_WINDOW,
+    PROBE_SUCCESS_AVERAGING_WINDOW, TransportLinkMeasurement,
+};
 use loopback::LoopbackWindow;
 pub use loopback::{
     DEFAULT_MIN_LOOPBACK_RETURN_RATE, DEFAULT_MIN_LOOPBACKS_FOR_RATE, LOOPBACK_WINDOW, MAX_LOOPBACK_WINDOW,
@@ -31,28 +35,49 @@ pub struct Observations {
     starvation: StarvationParams,
     /// How long the loops over this edge are counted; [`LOOPBACK_WINDOW`] when `None`.
     loopback_window: Option<std::time::Duration>,
+    /// Latency curve, no-timing floors, and sliding-minimum window size handed to probe streams.
+    latency: LatencyScoringParams,
 }
 
 impl Observations {
-    /// An edge whose loops are judged by `starvation` and counted for `window`.
+    /// An edge whose loops are judged by `starvation`, counted for `window`, and scored with `latency`.
     #[cfg_attr(not(feature = "petgraph"), allow(dead_code))]
-    pub(crate) fn with_loopback_params(starvation: StarvationParams, window: std::time::Duration) -> Self {
+    pub(crate) fn with_params(
+        starvation: StarvationParams,
+        window: std::time::Duration,
+        latency: LatencyScoringParams,
+    ) -> Self {
         Self {
             starvation,
             loopback_window: Some(window),
+            latency,
             ..Self::default()
         }
+    }
+
+    /// An edge whose loops are judged by `starvation` and counted for `window`, using default
+    /// [`LatencyScoringParams`].
+    #[cfg(test)]
+    pub(crate) fn with_loopback_params(starvation: StarvationParams, window: std::time::Duration) -> Self {
+        Self::with_params(starvation, window, LatencyScoringParams::default())
     }
 
     pub(crate) fn loopback_window(&self) -> std::time::Duration {
         self.loopback_window.unwrap_or(LOOPBACK_WINDOW)
     }
 
-    /// The intermediate stream, created on first use with this edge's starvation parameters.
+    /// The immediate stream, created on first use with this edge's latency parameters.
+    fn immediate_mut(&mut self) -> &mut TransportImmediates {
+        let latency = self.latency;
+        self.immediate_probe
+            .get_or_insert_with(|| TransportImmediates::with_latency(latency))
+    }
+
+    /// The intermediate stream, created on first use with this edge's starvation and latency parameters.
     fn intermediate_mut(&mut self) -> &mut TransportIntermediates {
-        let (starvation, window) = (self.starvation, self.loopback_window());
+        let (starvation, window, latency) = (self.starvation, self.loopback_window(), self.latency);
         self.intermediate_probe
-            .get_or_insert_with(|| TransportIntermediates::with_params(starvation, window))
+            .get_or_insert_with(|| TransportIntermediates::with_params(starvation, window, latency))
     }
 
     #[cfg_attr(not(feature = "petgraph"), allow(dead_code))]
@@ -128,11 +153,11 @@ impl EdgeObservableWrite for Observations {
             .unwrap_or_default();
 
         match measurement {
-            EdgeWeightType::Immediate(result) => self.immediate_probe.get_or_insert_default().record(result),
+            EdgeWeightType::Immediate(result) => self.immediate_mut().record(result),
             EdgeWeightType::Intermediate(result) => self.intermediate_mut().record(result),
             EdgeWeightType::Balance(balance) => self.intermediate_mut().balance = balance,
             EdgeWeightType::Connected(is_connected) => {
-                let immediate = self.immediate_probe.get_or_insert_default();
+                let immediate = self.immediate_mut();
                 immediate.is_connected = Some(is_connected);
                 if !is_connected {
                     immediate.disconnects = immediate.disconnects.saturating_add(1);
@@ -148,7 +173,7 @@ impl EdgeObservableWrite for Observations {
                     self.restamp_starved();
                     return;
                 }
-                let imm = self.immediate_probe.get_or_insert_default();
+                let imm = self.immediate_mut();
                 let packets = num_packets as f64;
                 let acks = num_acks.min(num_packets) as f64;
                 let mut carried_sent = imm.messages_sent * ACK_DECAY;
@@ -215,6 +240,13 @@ pub struct TransportImmediates {
 }
 
 impl TransportImmediates {
+    fn with_latency(latency: LatencyScoringParams) -> Self {
+        Self {
+            link: TransportLinkMeasurement::with_latency(latency),
+            ..Self::default()
+        }
+    }
+
     fn relay_starved_at(&self, now: std::time::Instant) -> bool {
         self.relay_starved_until.is_some_and(|until| now < until)
     }
@@ -385,6 +417,8 @@ pub struct TransportIntermediates {
     loopback: LoopbackWindow,
     /// How the loops over this edge judge its relay.
     starvation: StarvationParams,
+    /// Latency scoring parameters inherited from the owning graph.
+    latency: LatencyScoringParams,
 }
 
 /// A delivery-ratio peak and the instant it was set, which the decay is measured from.
@@ -408,16 +442,25 @@ impl Default for TransportIntermediates {
             surb_collapse: SurbCollapseState::Clear,
             loopback: LoopbackWindow::new(now),
             starvation: StarvationParams::default(),
+            latency: LatencyScoringParams::default(),
         }
     }
 }
 
 impl TransportIntermediates {
-    /// An edge stream that judges its relay by `starvation`, from loops counted for `window`.
-    pub(crate) fn with_params(starvation: StarvationParams, window: std::time::Duration) -> Self {
+    /// An edge stream that judges its relay by `starvation`, from loops counted for `window`, and
+    /// scores latencies with `latency`.
+    pub(crate) fn with_params(
+        starvation: StarvationParams,
+        window: std::time::Duration,
+        latency: LatencyScoringParams,
+    ) -> Self {
         Self {
+            link: TransportLinkMeasurement::with_latency(latency),
+            latency_window: MinLatencyWindow::with_window(latency.intermediate_latency_window),
             starvation,
             loopback: LoopbackWindow::with_window(std::time::Instant::now(), window),
+            latency,
             ..Self::default()
         }
     }
@@ -499,7 +542,7 @@ impl TransportIntermediates {
             .latency_window
             .min()
             .or(fallback_latency)
-            .map_or(UNMEASURED_LATENCY_SCORE, latency_score);
+            .map_or(self.latency.unmeasured_latency_score, |d| self.latency.latency_score(d));
         Some(rate * latency_factor)
     }
 
@@ -713,8 +756,8 @@ impl EdgeLinkObservable for TransportIntermediates {
         if let Ok(latency) = measurement {
             if self.latency_jointly_inferred {
                 // Replace jointly inferred guesses on the first isolated measurement so an
-                // under-estimated split cannot pin the 5-sample minimum below the true link latency.
-                self.latency_window = MinLatencyWindow::default();
+                // under-estimated split cannot pin the sliding minimum below the true link latency.
+                self.latency_window = MinLatencyWindow::with_window(self.latency.intermediate_latency_window);
                 self.latency_jointly_inferred = false;
             }
             self.latency_window.record(latency);
@@ -1169,6 +1212,7 @@ mod tests {
             surb_collapse: SurbCollapseState::Clear,
             loopback: LoopbackWindow::new(epoch),
             starvation: StarvationParams::default(),
+            latency: LatencyScoringParams::default(),
         }
     }
 

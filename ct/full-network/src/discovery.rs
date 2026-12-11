@@ -13,7 +13,10 @@ use hopr_api::{
     ct::{CoverTrafficGeneration, ProbeRouting, ProbingTrafficGeneration},
     graph::{
         NetworkGraphTraverse, NetworkGraphView,
-        traits::{EdgeImmediateProtocolObservable, EdgeLinkObservable, EdgeNetworkObservableRead, EdgeObservableRead},
+        function::EdgeValueFn,
+        traits::{
+            EdgeImmediateProtocolObservable, EdgeLinkObservable, EdgeNetworkObservableRead, EdgeObservableRead, ValueFn,
+        },
     },
     types::{
         crypto::types::OffchainPublicKey,
@@ -614,6 +617,75 @@ where
             .any(|(src, dst)| self.graph.edge(&src, &dst).as_ref().is_some_and(edge_has_surb_anomaly))
     }
 
+    /// Validates a carried `ProbeRouting::Looping` route against the current graph topology,
+    /// closing-edge reachability, and loopback funding constraints (matching
+    /// `simple_loopback_to_self`), returning `true` only when it is still routable and at least
+    /// one edge shows a SURB anomaly.
+    fn carried_anomaly_is_valid(&self, route: &ProbeRouting) -> bool {
+        let ProbeRouting::Looping((
+            DestinationRouting::Forward {
+                forward_options: RoutingOptions::IntermediatePath(path),
+                ..
+            },
+            _,
+        )) = route
+        else {
+            return false;
+        };
+        let intermediates: Vec<OffchainPublicKey> = path
+            .as_ref()
+            .iter()
+            .filter_map(|node| match node {
+                NodeId::Offchain(key) => Some(*key),
+                _ => None,
+            })
+            .collect();
+        if intermediates.len() != path.as_ref().len()
+            || !(MIN_LOOPBACK_HOPS..=MAX_LOOPBACK_HOPS).contains(&intermediates.len())
+            || intermediates.contains(&self.me)
+        {
+            return false;
+        }
+        let mut unique = HashSet::with_capacity(intermediates.len());
+        if !intermediates.iter().all(|k| unique.insert(*k)) {
+            return false;
+        }
+        let edges: Vec<_> = loopback_edge_pairs(self.me, &intermediates).collect();
+        let Some(closing) = edges.last() else {
+            return false;
+        };
+        // Closing edge `last_relay -> me` must still exist and not be known disconnected.
+        let Some(closing_obs) = self.graph.edge(&closing.0, &closing.1) else {
+            return false;
+        };
+        if closing_obs.immediate_qos().and_then(|imm| imm.is_connected()) == Some(false) {
+            return false;
+        }
+        let value_fn = EdgeValueFn::forward_without_self_loopback(
+            std::num::NonZeroUsize::new(edges.len()).expect("loopback has at least 3 edges"),
+            hopr_network_graph::DEFAULT_EDGE_PENALTY,
+            0.0,
+            self.graph.ticket_face_value(),
+        );
+        let mut cost = value_fn.initial_value();
+        let min_value = value_fn.min_value();
+        let eval = value_fn.into_value_fn();
+        let mut has_anomaly = edge_has_surb_anomaly(&closing_obs);
+        for (idx, (src, dst)) in edges[..edges.len() - 1].iter().enumerate() {
+            let Some(obs) = self.graph.edge(src, dst) else {
+                return false;
+            };
+            if edge_has_surb_anomaly(&obs) {
+                has_anomaly = true;
+            }
+            cost = eval(cost, &obs, idx);
+            if min_value.is_some_and(|min| cost < min) {
+                return false;
+            }
+        }
+        has_anomaly
+    }
+
     /// The next loopback path, taken from the persistent cursor over the current pass.
     fn next(&mut self, control: &ControlState) -> Option<ProbeRouting> {
         let current_gen = self.wake_generation.load(std::sync::atomic::Ordering::Acquire);
@@ -625,7 +697,7 @@ where
         {
             self.pass.paths[self.pass.cursor + 1..]
                 .iter()
-                .filter(|(route, _)| self.route_has_surb_anomaly(route))
+                .filter(|(route, _)| self.carried_anomaly_is_valid(route))
                 .cloned()
                 .collect()
         } else {
@@ -662,10 +734,10 @@ where
     fn rebuild_pass(&mut self, control: &ControlState, wake_generation: u64, carried_anomalies: Vec<WeightedRoute>) {
         let mut anomalies: Vec<WeightedRoute> = Vec::new();
         let mut anomaly_ids: HashSet<PathId> = HashSet::new();
-        // Seed any anomalous routes already detected in the outgoing pass so bounded resampling
+        // Seed any still-valid anomalous routes detected in the outgoing pass so bounded resampling
         // in a large graph cannot drop them back out of Tier 1.
         for route in carried_anomalies {
-            if self.route_has_surb_anomaly(&route.0)
+            if self.carried_anomaly_is_valid(&route.0)
                 && let Some(id) = route_path_id(&route.0)
                 && anomaly_ids.insert(id)
             {

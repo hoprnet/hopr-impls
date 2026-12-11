@@ -38,8 +38,10 @@ pub use petgraph::traverse::{FocusRelevance, FocusedLoopback, MAX_LOOPBACK_HOPS,
 #[cfg(feature = "petgraph")]
 pub use petgraph::*;
 pub use weight::{
-    DEFAULT_MIN_LOOPBACK_RETURN_RATE, DEFAULT_MIN_LOOPBACKS_FOR_RATE, LOOPBACK_WINDOW, MAX_LOOPBACK_WINDOW,
-    MIN_LOOPBACK_WINDOW, Observations, PROBE_SUCCESS_AVERAGING_WINDOW, StarvationParams, validate_loopback_window,
+    DEFAULT_INTERMEDIATE_LATENCY_WINDOW, DEFAULT_LATENCY_HALF_SCORE_MS, DEFAULT_MIN_LOOPBACK_RETURN_RATE,
+    DEFAULT_MIN_LOOPBACKS_FOR_RATE, DEFAULT_NO_LATENCY_DATA_FLOOR, DEFAULT_UNMEASURED_LATENCY_SCORE, LOOPBACK_WINDOW,
+    LatencyScoringParams, MAX_INTERMEDIATE_LATENCY_WINDOW, MAX_LOOPBACK_WINDOW, MIN_LOOPBACK_WINDOW, Observations,
+    PROBE_SUCCESS_AVERAGING_WINDOW, StarvationParams, validate_loopback_window,
 };
 
 /// A thread-safe, shareable handle to a [`ChannelGraph`].

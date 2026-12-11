@@ -20,9 +20,19 @@ pub struct TransportLinkMeasurement {
     /// Recorded probe outcomes, successful or not. The EMA cannot express "no samples yet":
     /// an all-failed stream holds exactly `0.0`, the same as its initial value.
     samples: u64,
+    /// Latency curve and no-timing floor parameters inherited from [`ChannelGraphConfig`].
+    latency: LatencyScoringParams,
 }
 
 impl TransportLinkMeasurement {
+    /// Creates an empty measurement stream using custom latency scoring parameters.
+    pub(super) fn with_latency(latency: LatencyScoringParams) -> Self {
+        Self {
+            latency,
+            ..Self::default()
+        }
+    }
+
     /// A success that carries no timing: counts toward the rate and leaves the latency average alone.
     #[cfg_attr(not(feature = "petgraph"), allow(dead_code))]
     pub(super) fn credit(&mut self) {
@@ -75,58 +85,148 @@ impl EdgeLinkObservable for TransportLinkMeasurement {
 
     /// `None` until a probe has been recorded; `Some(0.0)` once measured and found unusable.
     fn score(&self) -> Option<f64> {
-        self.average_probe_rate()
-            .map(|rate| rate * self.average_latency().map_or(NO_LATENCY_DATA_FLOOR, latency_score))
+        self.average_probe_rate().map(|rate| {
+            rate * self
+                .average_latency()
+                .map_or(self.latency.no_latency_data_floor, |d| self.latency.latency_score(d))
+        })
     }
 }
 
-/// Half-score latency for the smooth continuous latency curve (`1.0 / (1.0 + ms / 100.0)`).
+/// Default half-score latency in milliseconds for the smooth continuous latency curve
+/// (`1.0 / (1.0 + ms / half_score_ms)`).
 ///
 /// At 0 ms the multiplier is 1.0; at 100 ms it equals `DEFAULT_EDGE_PENALTY` (0.5); strictly
 /// decreasing across the entire domain with no step-band cliffs or blind spots.
-const LATENCY_HALF_SCORE_MS: f64 = 100.0;
+pub const DEFAULT_LATENCY_HALF_SCORE_MS: f64 = 100.0;
 
-/// Latency multiplier for an intermediate edge that carries delivery evidence (SURBs or un-timed
-/// loopback credits) without any latency measurement on either stream. Matches 100 ms (`0.5`), so
-/// at equal delivery rate any measured link faster than 100 ms outranks an unmeasured-latency
-/// SURB-only link (the composed score remains `rate * latency_factor`).
-pub(super) const UNMEASURED_LATENCY_SCORE: f64 = 0.5;
+/// Default latency multiplier for an intermediate edge that carries delivery evidence (SURBs or
+/// un-timed loopback credits) without any latency measurement on either stream. Matches 100 ms
+/// (`0.5`), so at equal delivery rate any measured link faster than 100 ms outranks an
+/// unmeasured-latency SURB-only link (the composed score remains `rate * latency_factor`).
+pub const DEFAULT_UNMEASURED_LATENCY_SCORE: f64 = 0.5;
 
-/// What a *measured* latency is worth. The lower the latency, the more useful the link.
-///
-/// Takes a `Duration` rather than an `Option` deliberately. What the absence of a latency costs is
-/// the caller's decision, not this function's: a link that was probed and never answered has earned
-/// [`NO_LATENCY_DATA_FLOOR`], while an intermediate edge known only from SURB round-trips has no
-/// latency to report *by construction* and falls back to the immediate latency or
-/// [`UNMEASURED_LATENCY_SCORE`].
-pub(super) fn latency_score(latency: std::time::Duration) -> f64 {
-    let ms = latency.as_secs_f64() * 1000.0;
-    1.0 / (1.0 + ms.max(0.0) / LATENCY_HALF_SCORE_MS)
-}
+/// Default latency factor for a link whose probes produced no timing at all.
+pub const DEFAULT_NO_LATENCY_DATA_FLOOR: f64 = 0.05;
 
-/// Latency factor for a link whose probes produced no timing at all.
-const NO_LATENCY_DATA_FLOOR: f64 = 0.05;
-
-/// Window size for the intermediate latency minimum estimator.
+/// Default window size for the intermediate latency minimum estimator.
 ///
 /// HOPR relays inject strictly positive random exponential mixing delays (RFC-0006 §4). Taking
-/// the minimum of the last `INTERMEDIATE_LATENCY_WINDOW` residual samples strips random mixing
-/// spikes while converging to true congestion within five samples.
-const INTERMEDIATE_LATENCY_WINDOW: usize = 5;
+/// the minimum of the last `DEFAULT_INTERMEDIATE_LATENCY_WINDOW` residual samples strips random
+/// mixing spikes while converging to true congestion within five samples.
+pub const DEFAULT_INTERMEDIATE_LATENCY_WINDOW: usize = 5;
 
-/// Fixed-size sliding window keeping the minimum residual latency of the last few loopback probes.
-#[derive(Debug, Copy, Clone, Default, PartialEq)]
+/// Upper bound on [`LatencyScoringParams::intermediate_latency_window`], keeping `Observations`
+/// fixed-size and `Copy`.
+pub const MAX_INTERMEDIATE_LATENCY_WINDOW: usize = 32;
+
+/// Parameters controlling how edge latencies are smoothed and mapped to score multipliers.
+///
+/// Built from [`ChannelGraphConfig::latency`](crate::ChannelGraphConfig::latency) and handed to
+/// every edge the graph creates.
+#[derive(Debug, Copy, Clone, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default, deny_unknown_fields)
+)]
+pub struct LatencyScoringParams {
+    /// Half-score latency in milliseconds for `1.0 / (1.0 + ms / half_score_ms)`. Must be finite
+    /// and strictly positive.
+    pub half_score_ms: f64,
+    /// Latency multiplier for an intermediate edge with delivery evidence (SURBs or un-timed
+    /// loopback credits) and no latency measurement on either stream. In `[0, 1]`.
+    pub unmeasured_latency_score: f64,
+    /// Latency factor for a link whose probes produced no timing at all. In `[0, 1]`.
+    pub no_latency_data_floor: f64,
+    /// Number of recent loopback residual samples kept by the intermediate latency sliding-minimum
+    /// estimator. In `1..=MAX_INTERMEDIATE_LATENCY_WINDOW`.
+    pub intermediate_latency_window: usize,
+}
+
+impl Default for LatencyScoringParams {
+    fn default() -> Self {
+        Self {
+            half_score_ms: DEFAULT_LATENCY_HALF_SCORE_MS,
+            unmeasured_latency_score: DEFAULT_UNMEASURED_LATENCY_SCORE,
+            no_latency_data_floor: DEFAULT_NO_LATENCY_DATA_FLOOR,
+            intermediate_latency_window: DEFAULT_INTERMEDIATE_LATENCY_WINDOW,
+        }
+    }
+}
+
+impl LatencyScoringParams {
+    /// Rejects parameters that would produce NaN/infinite scores or an invalid sliding window.
+    pub fn validate(&self) -> Result<(), String> {
+        if !(self.half_score_ms.is_finite() && self.half_score_ms > 0.0) {
+            return Err(format!(
+                "half_score_ms must be finite and > 0, got {}",
+                self.half_score_ms
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.unmeasured_latency_score) {
+            return Err(format!(
+                "unmeasured_latency_score must be in [0, 1], got {}",
+                self.unmeasured_latency_score
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.no_latency_data_floor) {
+            return Err(format!(
+                "no_latency_data_floor must be in [0, 1], got {}",
+                self.no_latency_data_floor
+            ));
+        }
+        if !(1..=MAX_INTERMEDIATE_LATENCY_WINDOW).contains(&self.intermediate_latency_window) {
+            return Err(format!(
+                "intermediate_latency_window must be in 1..={MAX_INTERMEDIATE_LATENCY_WINDOW}, got {}",
+                self.intermediate_latency_window
+            ));
+        }
+        Ok(())
+    }
+
+    /// Maps a *measured* latency to its score multiplier in `(0, 1]`.
+    ///
+    /// Takes a `Duration` rather than an `Option` deliberately. What the absence of a latency costs
+    /// is the caller's decision: a link whose probes never answered earns `no_latency_data_floor`,
+    /// while a SURB-only intermediate edge falls back to immediate latency or
+    /// `unmeasured_latency_score`.
+    pub(super) fn latency_score(&self, latency: std::time::Duration) -> f64 {
+        let ms = latency.as_secs_f64() * 1000.0;
+        1.0 / (1.0 + ms.max(0.0) / self.half_score_ms)
+    }
+}
+
+/// Fixed-capacity sliding window keeping the minimum residual latency of the last few loopback probes.
+#[derive(Debug, Copy, Clone, PartialEq)]
 pub(super) struct MinLatencyWindow {
-    samples_ms: [f64; INTERMEDIATE_LATENCY_WINDOW],
+    samples_ms: [f64; MAX_INTERMEDIATE_LATENCY_WINDOW],
+    window_len: u8,
     count: u8,
     next: u8,
 }
 
+impl Default for MinLatencyWindow {
+    fn default() -> Self {
+        Self::with_window(DEFAULT_INTERMEDIATE_LATENCY_WINDOW)
+    }
+}
+
 impl MinLatencyWindow {
+    pub(super) fn with_window(window_len: usize) -> Self {
+        Self {
+            samples_ms: [0.0; MAX_INTERMEDIATE_LATENCY_WINDOW],
+            window_len: window_len.clamp(1, MAX_INTERMEDIATE_LATENCY_WINDOW) as u8,
+            count: 0,
+            next: 0,
+        }
+    }
+
     pub(super) fn record(&mut self, latency: std::time::Duration) {
+        let cap = self.window_len.max(1);
         self.samples_ms[usize::from(self.next)] = latency.as_secs_f64() * 1000.0;
-        self.next = (self.next + 1) % INTERMEDIATE_LATENCY_WINDOW as u8;
-        self.count = self.count.saturating_add(1).min(INTERMEDIATE_LATENCY_WINDOW as u8);
+        self.next = (self.next + 1) % cap;
+        self.count = self.count.saturating_add(1).min(cap);
     }
 
     pub(super) fn min(&self) -> Option<std::time::Duration> {
