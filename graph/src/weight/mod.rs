@@ -107,13 +107,12 @@ impl Observations {
         self.restamp_starved();
     }
 
-    /// Whether the graph has judged this edge dead: nothing has come back over it, by traffic or by
-    /// loopback. Production routing leaves such an edge out; probing still walks it, because a returning
-    /// loop is the only way it can be seen to recover.
+    /// Whether the graph has judged this edge dead at `now`: nothing has come back over it, by
+    /// traffic or by loopback. Production routing leaves such an edge out; probing still walks it,
+    /// because a returning loop is the only way it can be seen to recover.
     #[cfg_attr(not(feature = "petgraph"), allow(dead_code))]
-    pub(crate) fn is_starved(&self) -> bool {
-        self.intermediate_probe
-            .is_some_and(|i| i.relay_starved_at(std::time::Instant::now()))
+    pub(crate) fn is_starved_at(&self, now: std::time::Instant) -> bool {
+        self.intermediate_probe.is_some_and(|i| i.relay_starved_at(now))
     }
 
     /// The neighbour ping reads the verdict of the edge's loopback stream; see `relay_starved_at`.
@@ -127,15 +126,16 @@ impl Observations {
     /// Aggregate edge score evaluated against a caller-supplied clock (avoids repeated `Instant::now()`
     /// calls during path search).
     pub(crate) fn score_at(&self, now: std::time::Instant) -> Option<f64> {
-        if self.intermediate_probe.is_some_and(|i| i.relay_starved_at(now)) {
-            return Some(0.0);
-        }
-
         let fallback_latency = self.immediate_probe.and_then(|m| m.average_latency_at(now));
-        let immediate = self.immediate_probe.and_then(|m| m.score_at(now));
-        let intermediate = self
+        let intermediate = match self
             .intermediate_probe
-            .and_then(|m| m.live_score_with_fallback_at(now, fallback_latency));
+            .map(|m| m.evaluate_at(now, fallback_latency))
+        {
+            Some(IntermediateEval::Starved) => return Some(0.0),
+            Some(IntermediateEval::Live(score)) => score,
+            None => None,
+        };
+        let immediate = self.immediate_probe.and_then(|m| m.score_at(now));
 
         match (immediate, intermediate) {
             (Some(immediate), Some(intermediate)) => Some((immediate + intermediate) / 2.0),
@@ -529,6 +529,52 @@ impl TransportIntermediates {
     pub(crate) fn live_score_at(&self, now: std::time::Instant) -> Option<f64> {
         self.live_score_with_fallback_at(now, None)
     }
+}
+
+/// Single-pass evaluation of [`TransportIntermediates`] at a fixed clock instant, avoiding
+/// duplicate SURB and loopback window scans between starvation checks and scoring.
+enum IntermediateEval {
+    Starved,
+    Live(Option<f64>),
+}
+
+impl TransportIntermediates {
+    /// Evaluates starvation and live score in one pass over the SURB and loopback windows.
+    fn evaluate_at(&self, now: std::time::Instant, fallback_latency: Option<std::time::Duration>) -> IntermediateEval {
+        let traffic = self.surb_delivery_rate_at(now);
+        let loopback_delivers = self.loopback.delivers_at(now, self.starvation);
+
+        let delivers = match (traffic.map(|rate| rate > 0.0), loopback_delivers) {
+            (Some(a), Some(b)) => Some(a || b),
+            (a, b) => a.or(b),
+        };
+        if delivers == Some(false) {
+            return IntermediateEval::Starved;
+        }
+
+        let probe = self.link.average_probe_rate();
+        let rate = if loopback_delivers == Some(true)
+            && !self.loopback.lost_run_implausible_at(now)
+            && self.surb_collapse != SurbCollapseState::Unconfirmed
+        {
+            match (traffic, probe) {
+                (Some(traffic), Some(probe)) => Some(traffic.max(probe)),
+                (traffic, probe) => traffic.or(probe),
+            }
+        } else {
+            traffic.or(probe)
+        };
+
+        let Some(rate) = rate else {
+            return IntermediateEval::Live(None);
+        };
+        let latency_factor = self
+            .latency_window
+            .min()
+            .or(fallback_latency)
+            .map_or(self.latency.unmeasured_latency_score, |d| self.latency.latency_score(d));
+        IntermediateEval::Live(Some(rate * latency_factor))
+    }
 
     /// Like [`Self::live_score_at`], using `fallback_latency` (from an edge's immediate probe
     /// stream) when the intermediate stream has no measured latency of its own.
@@ -545,6 +591,9 @@ impl TransportIntermediates {
             .map_or(self.latency.unmeasured_latency_score, |d| self.latency.latency_score(d));
         Some(rate * latency_factor)
     }
+}
+
+impl TransportIntermediates {
 
     /// Whether real SURB traffic currently provides healthy delivery evidence for this edge.
     ///
@@ -689,8 +738,9 @@ impl TransportIntermediates {
 
     /// [`Self::surb_delivery_rate`] against a caller-supplied clock.
     pub(crate) fn surb_delivery_rate_at(&self, now: std::time::Instant) -> Option<f64> {
-        let value = self.surb.value(now)?;
+        // Short-circuit before touching `WindowedRatio` on edges that have never carried SURBs.
         let peak = self.peak_at(now)?;
+        let value = self.surb.value(now)?;
         // SURBs minted over the edge and none ever returned: there is no baseline to compare with,
         // and that absence is the evidence. Reading it as "no evidence" let a relay that drops
         // everything keep a full score (hopr-impls#81). The first returned SURB lifts the peak.
@@ -703,8 +753,12 @@ impl TransportIntermediates {
         // the window, because eleven healthy slices outvote the one bad one. Folding the trend in
         // makes that visible within a slice or two -- deliberately as a soft discount rather than a
         // gate, so a relay is displaced by better-scoring peers rather than excluded outright.
-        Some(match self.surb_trend_at(now) {
-            Some(trend) if trend < SURB_TREND_FLOOR => against_peak * trend,
+        let trend = (value > 0.0)
+            .then(|| self.surb.recent_value(SURB_RECENT_SLICES, now))
+            .flatten()
+            .map(|recent| (recent / value).clamp(0.0, 1.0));
+        Some(match trend {
+            Some(t) if t < SURB_TREND_FLOOR => against_peak * t,
             _ => against_peak,
         })
     }

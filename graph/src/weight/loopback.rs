@@ -119,6 +119,8 @@ pub(super) struct LoopbackWindow {
     buckets: [LoopbackBucket; LOOPBACK_BUCKETS],
     /// Loops lost in a row since the latest one that came back.
     pub(super) lost_run: u32,
+    /// `false` until at least one loopback has been recorded; lets `counts_at` short-circuit in O(1).
+    has_records: bool,
 }
 
 impl LoopbackWindow {
@@ -135,6 +137,7 @@ impl LoopbackWindow {
             bucket_width: window / LOOPBACK_BUCKETS as u32,
             buckets: [LoopbackBucket::default(); LOOPBACK_BUCKETS],
             lost_run: 0,
+            has_records: false,
         }
     }
 
@@ -156,11 +159,18 @@ impl LoopbackWindow {
     }
 
     fn slot_of(&self, now: std::time::Instant) -> u64 {
-        let slot = now.saturating_duration_since(self.epoch).as_nanos() / self.bucket_width.as_nanos();
-        u64::try_from(slot).unwrap_or(u64::MAX)
+        let elapsed_ns = now.saturating_duration_since(self.epoch).as_nanos();
+        let width_ns = self.bucket_width.as_nanos();
+        // Both values fit in u64 for ~584 years of uptime; avoid software 128-bit division on the hot path.
+        if elapsed_ns <= u64::MAX as u128 && width_ns <= u64::MAX as u128 {
+            (elapsed_ns as u64) / (width_ns as u64)
+        } else {
+            u64::try_from(elapsed_ns / width_ns).unwrap_or(u64::MAX)
+        }
     }
 
     pub(super) fn record_at(&mut self, returned: bool, now: std::time::Instant) {
+        self.has_records = true;
         let slot = self.slot_of(now);
         let bucket = &mut self.buckets[(slot % LOOPBACK_BUCKETS as u64) as usize];
         // The bucket belongs to an earlier lap of the ring: its outcomes are out of the window.
@@ -179,6 +189,9 @@ impl LoopbackWindow {
 
     /// Loops that crossed the edge in the window, and how many of them returned.
     fn counts_at(&self, now: std::time::Instant) -> (u32, u32) {
+        if !self.has_records {
+            return (0, 0);
+        }
         let current = self.slot_of(now);
         self.buckets
             .iter()

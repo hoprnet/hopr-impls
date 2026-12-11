@@ -130,7 +130,7 @@ where
             value_fn(c, w, i)
         },
         // A starved edge is what probing must still reach, so only routing leaves it out.
-        move |w| starved == StarvedEdges::Walk || !w.is_starved(),
+        move |w| starved == StarvedEdges::Walk || !w.is_starved_at(now),
         move |visited, child| {
             let Some(pw) = pairwise else {
                 return true;
