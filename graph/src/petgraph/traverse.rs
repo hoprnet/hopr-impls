@@ -796,14 +796,9 @@ impl ChannelGraph {
 fn closing_neighbors(inner: &InnerGraph, me: NodeIndex) -> HashSet<NodeIndex> {
     inner
         .graph
-        .neighbors_directed(me, petgraph::Direction::Incoming)
-        .filter(|neighbor| {
-            inner
-                .graph
-                .edges_connecting(*neighbor, me)
-                .next()
-                .is_some_and(|e| e.weight().immediate_qos().and_then(|imm| imm.is_connected()) != Some(false))
-        })
+        .edges_directed(me, petgraph::Direction::Incoming)
+        .filter(|edge| edge.weight().immediate_qos().and_then(|imm| imm.is_connected()) != Some(false))
+        .map(|edge| edge.source())
         .collect()
 }
 
