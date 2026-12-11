@@ -573,7 +573,16 @@ impl TransportIntermediates {
                 }
             }
             Some(_) => {
-                self.surb_collapse = SurbCollapseState::Clear;
+                // Once in `Unconfirmed`, a tiny trickle after prolonged zero delivery can make
+                // `recent / full` clamp to 1.0 even while actual delivery remains far below
+                // `SURB_HEALTHY_FLOOR`. Require real delivery recovery before clearing `Unconfirmed`.
+                if self.surb_collapse != SurbCollapseState::Unconfirmed
+                    || self
+                        .surb_delivery_rate_at(now)
+                        .is_some_and(|rate| rate >= SURB_HEALTHY_FLOOR)
+                {
+                    self.surb_collapse = SurbCollapseState::Clear;
+                }
             }
             None => {
                 // Once all healthy slices age out of the full window while zero-return reports keep
@@ -702,8 +711,13 @@ impl EdgeLinkObservable for TransportIntermediates {
     fn record(&mut self, measurement: EdgeTransportMeasurement) {
         self.loopback.record_at(measurement.is_ok(), std::time::Instant::now());
         if let Ok(latency) = measurement {
+            if self.latency_jointly_inferred {
+                // Replace jointly inferred guesses on the first isolated measurement so an
+                // under-estimated split cannot pin the 5-sample minimum below the true link latency.
+                self.latency_window = MinLatencyWindow::default();
+                self.latency_jointly_inferred = false;
+            }
             self.latency_window.record(latency);
-            self.latency_jointly_inferred = false;
             if self.surb_collapse == SurbCollapseState::Unconfirmed {
                 self.surb_collapse = SurbCollapseState::ConfirmedByLoopback;
             }
@@ -2484,6 +2498,41 @@ mod starvation_params_tests {
                 );
             }
         }
+
+        // A tiny trickle (1/20) at t=42 makes `recent / full` clamp to 1.0, yet actual delivery
+        // stays far below `SURB_HEALTHY_FLOOR`: must NOT clear `Unconfirmed` or restore the t=0 loop.
+        let t42 = base + std::time::Duration::from_secs(42);
+        inter.record_surb_round_trips_at(20, 1, t42);
+        assert_eq!(
+            inter.surb_collapse,
+            SurbCollapseState::Unconfirmed,
+            "a 1/20 trickle after full collapse must not clear Unconfirmed"
+        );
+        let rate_t42 = inter.average_probe_rate_at(t42).expect("rate present");
+        assert!(
+            rate_t42 < 0.25,
+            "a 1/20 trickle must not restore stale pre-collapse loopback floor, got {rate_t42}"
+        );
+    }
+
+    #[test]
+    fn first_isolated_latency_measurement_should_discard_prior_jointly_inferred_samples() {
+        let mut obs = Observations::default();
+        obs.record_joint_intermediate_latency(std::time::Duration::from_millis(100));
+        assert_eq!(
+            obs.intermediate_qos().and_then(|q| q.average_latency()),
+            Some(std::time::Duration::from_millis(100))
+        );
+        assert!(obs.intermediate_qos().is_some_and(|q| q.is_latency_jointly_inferred()));
+
+        // First isolated measurement (150ms) must replace the 100ms joint guess rather than keeping
+        // 100ms pinned as the sliding minimum.
+        obs.record(EdgeWeightType::Intermediate(Ok(std::time::Duration::from_millis(150))));
+        assert_eq!(
+            obs.intermediate_qos().and_then(|q| q.average_latency()),
+            Some(std::time::Duration::from_millis(150))
+        );
+        assert!(!obs.intermediate_qos().is_some_and(|q| q.is_latency_jointly_inferred()));
     }
 
     #[test]

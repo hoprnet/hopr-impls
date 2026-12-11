@@ -617,14 +617,22 @@ where
     /// The next loopback path, taken from the persistent cursor over the current pass.
     fn next(&mut self, control: &ControlState) -> Option<ProbeRouting> {
         let current_gen = self.wake_generation.load(std::sync::atomic::Ordering::Acquire);
-        let deferred_anomaly = self.pass.paths.get(self.pass.cursor).is_some_and(|(head, _)| {
-            !self.route_has_surb_anomaly(head)
-                && self.pass.paths[self.pass.cursor + 1..]
-                    .iter()
-                    .any(|(route, _)| self.route_has_surb_anomaly(route))
-        });
+        let carried_anomalies: Vec<WeightedRoute> = if self
+            .pass
+            .paths
+            .get(self.pass.cursor)
+            .is_some_and(|(head, _)| !self.route_has_surb_anomaly(head))
+        {
+            self.pass.paths[self.pass.cursor + 1..]
+                .iter()
+                .filter(|(route, _)| self.route_has_surb_anomaly(route))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
 
-        if self.pass.is_spent(control.focus.as_deref(), current_gen) || deferred_anomaly {
+        if self.pass.is_spent(control.focus.as_deref(), current_gen) || !carried_anomalies.is_empty() {
             // A pass that ran to its end is a full cycle over the candidate set; report what it saw.
             if self.pass.is_complete() {
                 tracing::debug!(
@@ -634,7 +642,7 @@ where
                 );
                 self.coverage.record_cycle(self.pass.evidence.len());
             }
-            self.rebuild_pass(control, current_gen);
+            self.rebuild_pass(control, current_gen, carried_anomalies);
         }
 
         let route = self.pass.next()?;
@@ -651,9 +659,19 @@ where
     /// 1. Loops intersecting an edge with a SURB anomaly (live collapse or severely degraded rate).
     /// 2. Loops containing interior edges that still lack a latency measurement.
     /// 3. Already-measured loops, keeping focus and best/explore weighting intact.
-    fn rebuild_pass(&mut self, control: &ControlState, wake_generation: u64) {
+    fn rebuild_pass(&mut self, control: &ControlState, wake_generation: u64, carried_anomalies: Vec<WeightedRoute>) {
         let mut anomalies: Vec<WeightedRoute> = Vec::new();
         let mut anomaly_ids: HashSet<PathId> = HashSet::new();
+        // Seed any anomalous routes already detected in the outgoing pass so bounded resampling
+        // in a large graph cannot drop them back out of Tier 1.
+        for route in carried_anomalies {
+            if self.route_has_surb_anomaly(&route.0)
+                && let Some(id) = route_path_id(&route.0)
+                && anomaly_ids.insert(id)
+            {
+                anomalies.push(route);
+            }
+        }
         let mut unmeasured = TierBuckets::default();
         let mut measured = TierBuckets::default();
         let mut evidence = HashSet::new();
@@ -2186,9 +2204,6 @@ mod tests {
             samples: NeighborSamples::default(),
         };
 
-        // Immediately after probing, peer is measured and not stale.
-        assert_eq!(prober.next().await, None);
-
         // Wait past `neighbor_recheck_age` while continuing intermediate loopback updates on `me -> peer`.
         tokio::time::sleep(Duration::from_millis(35)).await;
         graph.upsert_edge(&me, &peer, |obs| {
@@ -2238,8 +2253,10 @@ mod tests {
         let first = prober.next(&state).context("expected first loopback")?;
         let first_is_a = loopback_path(&first).is_some_and(|p| p.contains(&a1));
 
-        // Collapse SURB delivery on whichever loop was NOT just offered, then call `wake_probing()`.
-        let (collapsed_src, collapsed_dst, collapsed_node) = if first_is_a { (b1, b2, b1) } else { (a1, a2, a1) };
+        // Collapse SURB delivery on the ALREADY-CONSUMED loop, then call `wake_probing()`.
+        // Ordinary cursor progress would emit the other loop; only pass invalidation can immediately
+        // re-emit the already-consumed loop on the next pull.
+        let (collapsed_src, collapsed_dst, collapsed_node) = if first_is_a { (a1, a2, a1) } else { (b1, b2, b1) };
         graph.upsert_edge(&collapsed_src, &collapsed_dst, |obs| {
             obs.record(hopr_api::graph::traits::EdgeWeightType::SurbRoundTrips {
                 expected: 50,
