@@ -3966,7 +3966,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-network-graph"
-version = "0.13.1"
+version = "0.13.2"
 dependencies = [
  "anyhow",
  "assertables",

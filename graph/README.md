@@ -67,6 +67,75 @@ The private reporter applies a 5-second deadline and a 32 KiB record budget, emi
 and `analysis_required`. Graph observations are not atomic with any other component. `HOPR_STATE_DUMP_INTERVAL` defaults to 60 seconds,
 accepts 5 through 86400, and disables reads at zero.
 
+## Dumping the whole graph
+
+The sampled reporter keeps a few local edges inside a fixed budget. For a complete dump, `ChannelGraph::archive` captures every edge
+incident to this node, plus every edge updated at or after a watermark (`Selection::Delta { since }`), or all edges (`Selection::Full`), and
+`GraphArchive::write_ndjson` writes the result to any `Write`. The module needs the `serde` feature and adds no dependency. It leaves the
+sampled reporter and its record unchanged.
+
+Each row reuses the sampled projection (`GraphObservation`) and adds probe sample counts, disconnects, the starvation verdict, and the
+loopback, traffic and SURB delivery rates. Unobserved values are `null`, never `0`, except `updated_at_ms`, which is `0` for an edge that
+never recorded a measurement. A value that is not finite is written as `null`. Edge rows name nodes by index into the node table, so a
+consumer rebuilds the network from the stream alone. A delta carries no tombstones: a removed edge shows up in the next full dump, and the
+header's `graph_node_count` and `graph_edge_count` let a consumer notice the drift. A delta whose `since` is later than the clock reads now,
+as after a clock step backward, is written as a full dump. A backward step smaller than the interval between dumps can still hide an update
+from one delta until the next full dump. The update time (`updated_at_ms`) of an edge changes on probes, SURB round-trips, credited
+loopbacks, balance, connection and acknowledgement events. An edge that never recorded one has an update time of zero, so a delta carries it
+only when it is local. A change of relayer health, or a starvation verdict that lapses with its window, changes no update time, so only
+local edges and the full dump carry it.
+
+The host owns everything outside the stream. It should:
+
+1. Run the capture off the async executor, for example in `spawn_blocking`, as the sampled reporter does. `archive` takes the same locks as
+   the sampled reporter and never holds two at once, and its temporary memory grows with the number of selected edges.
+2. Pass `captured_at` of the previous dump as `since` of the next delta. A delta whose `since_ms` differs from the previous
+   `collected_at_ms` shows a lost file.
+3. Write each dump to a temporary file in the target directory and rename it, create it with mode 0600 (it maps peer keys to this node's
+   channels), and wrap the writer in a buffer or compressor.
+4. Bound retention by file count and total bytes, and log a write failure without propagating it to the node.
+5. Dump a delta at the sampled reporter's cadence and a full dump every 30 minutes. A host that wants one plain file at one interval can use
+   the runner below instead.
+
+### Periodic dump from the environment
+
+`ChannelGraph::run_archive_dumps` writes the archive to a file on a timer. Two environment variables drive it, and a host runs it next to
+`run_state_reporting`:
+
+```rust,ignore
+let dumps = graph.clone();
+tokio::spawn(async move { dumps.run_archive_dumps().await });
+```
+
+| Variable                           | Meaning                                                                                                                                                                                                   | Default             |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------- |
+| `HOPR_IMPLS_GRAPH_DUMP_STATE_PATH` | The file the dump is written to. Unset, empty or blank: nothing is written, and `run_archive_dumps` returns at once.                                                                                      | unset (no dump)     |
+| `HOPR_IMPLS_GRAPH_DUMP_FREQUENCY`  | The time between two dumps: a humantime duration (`600s`, `10m`, `1h 30m`) or a whole number of seconds (`600`), from 5 seconds to 24 hours. Unset, empty or blank: `600s`. Only read when a path is set. | `600s` (10 minutes) |
+
+The names, the default and the bounds are also exported from `hopr_network_graph::archive` as `PATH_VAR`, `FREQUENCY_VAR`,
+`DEFAULT_FREQUENCY`, `MIN_FREQUENCY` and `MAX_FREQUENCY`, and `DumpConfig::from_env` reads them.
+
+- The first dump is written at the start, and the next ones follow at every interval. The interval runs between two ticks, so a dump that
+  takes longer than the interval is followed by the next one at once.
+- Every dump is a full archive and replaces the previous file. The archive goes to `<path>.tmp`, is synced, and is renamed over the path, so
+  a reader sees the previous dump or the new one, never half of either. On Unix the file is readable by its owner only, because it maps peer
+  keys to this node's channels. The directory must exist; it is not created. A file at `<path>.tmp` is replaced at every dump. A relative
+  path is resolved against the working directory at every dump. Writers in one process take turns; separate processes must not share a path,
+  because the temporary name is fixed.
+- The file is plain NDJSON, not compressed: about 440 bytes per edge, which is 2.9 MB for 6,749 edges and 175 MB for 400,000 edges, written
+  again at every interval. Compress or ship the finished file with a process of your own.
+- A dump that fails is logged at `warn` with its path and error, and the next one is tried at the next interval. A dump that succeeds is
+  logged at `info` as `event=graph_state_dump` with `path`, `nodes`, `edges`, `bytes` and `elapsed_ms`.
+- When a path is set, a frequency that is not UTF-8, not a duration, or outside the bounds makes `run_archive_dumps` return a
+  `DumpConfigError` before anything is written, and logs it at `error`. Without a path the frequency is not checked. An unset, empty or
+  blank variable is never an error.
+- The capture and the file write run in `spawn_blocking`. The capture holds the graph's read lock once per dump for the copy (about 190 ms
+  at 400,000 edges, see the benchmark).
+
+`cargo bench -p hopr-network-graph --features serde --bench archive_bench` prints the size of `Observations`, capture time, bytes per edge,
+and how long a concurrent writer waits during a capture. Set `ARCHIVE_BENCH_SIZES=NODESxDENSITY,...` to measure other graph sizes and
+`ARCHIVE_BENCH_DUMP=<path>` to keep the NDJSON of the last size.
+
 ## Loopback window
 
 The graph counts the outcome of a loopback over an edge for `LOOPBACK_WINDOW`, 60 seconds by default, which suits most callers.
