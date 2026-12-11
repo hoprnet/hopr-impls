@@ -85,14 +85,39 @@ impl Observations {
         self.health = health;
     }
 
-    /// Credits a returned loopback to this edge without a latency; see [`TransportIntermediates::credit_loopback`].
+    /// Records a SURB round-trip report using caller-captured timestamps, avoiding repeated
+    /// `SystemTime::now()` / `Instant::now()` syscalls across edges of the same loop.
     #[cfg_attr(not(feature = "petgraph"), allow(dead_code))]
+    pub(crate) fn record_surb_at(
+        &mut self,
+        expected: u64,
+        observed: u64,
+        now_unix: std::time::Duration,
+        now_instant: std::time::Instant,
+    ) {
+        self.last_update = now_unix;
+        self.intermediate_mut()
+            .record_surb_round_trips_at(expected, observed, now_instant);
+        self.restamp_starved_at(now_instant);
+    }
+
+    /// Credits a returned loopback using caller-captured timestamps.
+    #[cfg_attr(not(feature = "petgraph"), allow(dead_code))]
+    pub(crate) fn credit_loopback_at(&mut self, now_unix: std::time::Duration, now_instant: std::time::Instant) {
+        self.last_update = now_unix;
+        self.intermediate_mut().credit_loopback_at(now_instant);
+        self.restamp_starved_at(now_instant);
+    }
+
+    /// Credits a returned loopback to this edge without a latency; see [`TransportIntermediates::credit_loopback`].
+    #[cfg(test)]
     pub(crate) fn credit_loopback(&mut self) {
-        self.last_update = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        self.intermediate_mut().credit_loopback();
-        self.restamp_starved();
+        self.credit_loopback_at(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default(),
+            std::time::Instant::now(),
+        );
     }
 
     /// Records a residual latency split jointly across multiple unmeasured interior edges of a
@@ -122,7 +147,13 @@ impl Observations {
 
     /// The neighbour ping reads the verdict of the edge's loopback stream; see `relay_starved_at`.
     fn restamp_starved(&mut self) {
-        let now = std::time::Instant::now();
+        if self.immediate_probe.is_none() {
+            return;
+        }
+        self.restamp_starved_at(std::time::Instant::now());
+    }
+
+    fn restamp_starved_at(&mut self, now: std::time::Instant) {
         if let Some(immediate) = self.immediate_probe.as_mut() {
             immediate.relay_starved_until = self.intermediate_probe.and_then(|i| i.starvation_expiry_at(now));
         }
@@ -656,28 +687,52 @@ impl TransportIntermediates {
         self.surb.record_expected(expected, now);
         self.surb.record_observed(observed, now);
 
-        if let Some(v) = self.surb.value(now) {
+        // Compute `full` and `recent` once per report instead of rescanning the window for peak,
+        // trend, delivery-rate recovery, and zero-delivery checks separately.
+        let full = self.surb.value(now);
+        let peak = if let Some(v) = full {
+            let next_peak = self.peak_at(now).unwrap_or(0.0).max(v);
             self.surb_peak = Some(SurbPeak {
-                value: self.peak_at(now).unwrap_or(0.0).max(v),
+                value: next_peak,
                 at: now,
             });
-        }
+            Some(next_peak)
+        } else {
+            self.peak_at(now)
+        };
 
-        match self.surb_trend_at(now) {
-            Some(trend) if trend < SURB_TREND_FLOOR => {
+        let trend = match full {
+            Some(v) if v > 0.0 => self
+                .surb
+                .recent_value(SURB_RECENT_SLICES, now)
+                .map(|recent| (recent / v).clamp(0.0, 1.0)),
+            _ => None,
+        };
+
+        match trend {
+            Some(t) if t < SURB_TREND_FLOOR => {
                 if self.surb_collapse == SurbCollapseState::Clear {
                     self.surb_collapse = SurbCollapseState::Unconfirmed;
                 }
             }
-            Some(_) => {
+            Some(t) => {
                 // Once in `Unconfirmed`, a tiny trickle after prolonged zero delivery can make
                 // `recent / full` clamp to 1.0 even while actual delivery remains far below
                 // `SURB_HEALTHY_FLOOR`. Require real delivery recovery before clearing `Unconfirmed`.
-                if self.surb_collapse != SurbCollapseState::Unconfirmed
-                    || self
-                        .surb_delivery_rate_at(now)
-                        .is_some_and(|rate| rate >= SURB_HEALTHY_FLOOR)
-                {
+                let recovered = self.surb_collapse != SurbCollapseState::Unconfirmed
+                    || match (full, peak) {
+                        (Some(v), Some(p)) if p > 0.0 => {
+                            let against_peak = (v / p.max(MIN_SURB_PEAK_FLOOR)).clamp(0.0, 1.0);
+                            let rate = if t < SURB_TREND_FLOOR {
+                                against_peak * t
+                            } else {
+                                against_peak
+                            };
+                            rate >= SURB_HEALTHY_FLOOR
+                        }
+                        _ => false,
+                    };
+                if recovered {
                     self.surb_collapse = SurbCollapseState::Clear;
                 }
             }
@@ -686,7 +741,7 @@ impl TransportIntermediates {
                 // arriving, `full` reaches 0.0 and `surb_trend_at` returns `None`. Keep an active
                 // collapse latched so stale pre-collapse loopbacks cannot restore the score without
                 // a fresh return; clear only once SURB zero-delivery evidence is gone.
-                let still_zero_delivery = self.surb.value(now).is_some_and(|v| v <= 0.0);
+                let still_zero_delivery = full.is_some_and(|v| v <= 0.0);
                 if !still_zero_delivery {
                     self.surb_collapse = SurbCollapseState::Clear;
                 }
@@ -780,8 +835,8 @@ impl TransportIntermediates {
     /// writing the latency it already carries back would pin a stale value, and a loop's round trip
     /// cannot be split between its edges.
     #[cfg_attr(not(feature = "petgraph"), allow(dead_code))]
-    fn credit_loopback(&mut self) {
-        self.loopback.record_at(true, std::time::Instant::now());
+    fn credit_loopback_at(&mut self, now: std::time::Instant) {
+        self.loopback.record_at(true, now);
         self.link.credit();
         if self.surb_collapse == SurbCollapseState::Unconfirmed {
             self.surb_collapse = SurbCollapseState::ConfirmedByLoopback;

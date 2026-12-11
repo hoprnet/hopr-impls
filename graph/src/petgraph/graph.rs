@@ -26,6 +26,9 @@ use crate::{
 pub(crate) struct InnerGraph {
     pub(crate) graph: StableDiGraph<OffchainPublicKey, ()>,
     pub(crate) weights: Vec<Observations>,
+    /// O(1) endpoint-pair to edge index lookup, avoiding O(deg_out) linked-list walks on
+    /// `edge`, `has_edge`, `upsert_edge`, and telemetry attribution.
+    pub(crate) edge_index: HashMap<(NodeIndex, NodeIndex), EdgeIndex>,
     pub(crate) indices: BiHashMap<OffchainPublicKey, NodeIndex>,
     /// Reverse of [`path_id::encode`](crate::petgraph::path_id::encode), maintained beside `indices`.
     ///
@@ -40,6 +43,12 @@ pub(crate) struct InnerGraph {
 }
 
 impl InnerGraph {
+    /// O(1) edge lookup by endpoint indices.
+    #[inline]
+    pub(crate) fn find_edge(&self, src: NodeIndex, dst: NodeIndex) -> Option<EdgeIndex> {
+        self.edge_index.get(&(src, dst)).copied()
+    }
+
     /// Returns the weight of a live edge, or `None` if the edge index is absent.
     #[inline]
     pub(crate) fn edge_weight(&self, edge: EdgeIndex) -> Option<&Observations> {
@@ -62,7 +71,32 @@ impl InnerGraph {
             self.weights.resize(idx + 1, Observations::default());
         }
         self.weights[idx] = weight;
+        self.edge_index.insert((src, dst), edge_idx);
         edge_idx
+    }
+
+    /// Removes a directed edge from both the topology graph and the O(1) endpoint index.
+    pub(crate) fn remove_edge_between(&mut self, src: NodeIndex, dst: NodeIndex) {
+        if let Some(edge_idx) = self.edge_index.remove(&(src, dst)) {
+            self.graph.remove_edge(edge_idx);
+        }
+    }
+
+    /// Removes a node and all of its incident edges from both the topology graph and the O(1)
+    /// endpoint index.
+    pub(crate) fn remove_node_by_index(&mut self, idx: NodeIndex) {
+        use petgraph::visit::EdgeRef;
+
+        let incident: Vec<(NodeIndex, NodeIndex)> = self
+            .graph
+            .edges_directed(idx, petgraph::Direction::Outgoing)
+            .chain(self.graph.edges_directed(idx, petgraph::Direction::Incoming))
+            .map(|e| (e.source(), e.target()))
+            .collect();
+        for pair in incident {
+            self.edge_index.remove(&pair);
+        }
+        self.graph.remove_node(idx);
     }
 
     /// Records a node's health on every edge into it; `1.0` clears it. An edge added later starts
@@ -353,6 +387,7 @@ impl ChannelGraph {
             inner: Arc::new(RwLock::new(InnerGraph {
                 graph,
                 weights: Vec::new(),
+                edge_index: HashMap::new(),
                 indices,
                 slots,
                 affiliations: HashMap::new(),
@@ -546,14 +581,14 @@ impl hopr_api::graph::NetworkGraphView for ChannelGraph {
         let (Some(src_idx), Some(dest_idx)) = (inner.indices.get_by_left(src), inner.indices.get_by_left(dest)) else {
             return false;
         };
-        inner.graph.contains_edge(*src_idx, *dest_idx)
+        inner.find_edge(*src_idx, *dest_idx).is_some()
     }
 
     fn edge(&self, src: &Self::NodeId, dest: &Self::NodeId) -> Option<Self::Observed> {
         let inner = self.inner.read();
         let src_idx = inner.indices.get_by_left(src)?;
         let dest_idx = inner.indices.get_by_left(dest)?;
-        let edge_idx = inner.graph.find_edge(*src_idx, *dest_idx)?;
+        let edge_idx = inner.find_edge(*src_idx, *dest_idx)?;
         inner.edge_weight(edge_idx).copied()
     }
 
@@ -597,7 +632,7 @@ impl hopr_api::graph::NetworkGraphWrite for ChannelGraph {
         if let Some((_, idx)) = inner.indices.remove_by_left(key) {
             inner.release_slot(key, idx);
             inner.affiliations.remove(&idx);
-            inner.graph.remove_node(idx);
+            inner.remove_node_by_index(idx);
         }
     }
 
@@ -614,7 +649,7 @@ impl hopr_api::graph::NetworkGraphWrite for ChannelGraph {
             .copied()
             .ok_or(ChannelGraphError::PublicKeyNodeNotFound(*dest))?;
 
-        if inner.graph.find_edge(src_idx, dest_idx).is_none() {
+        if inner.find_edge(src_idx, dest_idx).is_none() {
             inner.add_edge_with_weight(
                 src_idx,
                 dest_idx,
@@ -630,9 +665,8 @@ impl hopr_api::graph::NetworkGraphWrite for ChannelGraph {
         if let (Some(src_idx), Some(dest_idx)) = (
             inner.indices.get_by_left(src).copied(),
             inner.indices.get_by_left(dest).copied(),
-        ) && let Some(edge_idx) = inner.graph.find_edge(src_idx, dest_idx)
-        {
-            inner.graph.remove_edge(edge_idx);
+        ) {
+            inner.remove_edge_between(src_idx, dest_idx);
         }
     }
 
@@ -668,7 +702,7 @@ impl hopr_api::graph::NetworkGraphWrite for ChannelGraph {
             idx
         };
 
-        let edge_idx = inner.graph.find_edge(src_idx, dest_idx).unwrap_or_else(|| {
+        let edge_idx = inner.find_edge(src_idx, dest_idx).unwrap_or_else(|| {
             inner.add_edge_with_weight(
                 src_idx,
                 dest_idx,

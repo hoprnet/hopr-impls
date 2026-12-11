@@ -70,7 +70,7 @@ impl GraphStateRead for ChannelGraph {
                     );
                 }
             }
-            let self_loop = usize::from(inner.graph.contains_edge(me, me));
+            let self_loop = usize::from(inner.find_edge(me, me).is_some());
             state.local_edges_omitted =
                 state.incoming_edges + state.outgoing_edges - self_loop - state.local_edges.len();
         }
@@ -123,7 +123,7 @@ fn path_edge(inner: &InnerGraph, source: u64, destination: u64) -> GraphEdge {
     let src = resolve(source);
     let dst = resolve(destination);
     if let (Ok(src), Ok(dst)) = (src, dst)
-        && let Some(edge) = inner.graph.find_edge(src, dst)
+        && let Some(edge) = inner.find_edge(src, dst)
         && let Some(weight) = inner.edge_weight(edge)
     {
         return present(inner, src, dst, weight);
