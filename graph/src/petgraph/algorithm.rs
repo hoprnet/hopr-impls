@@ -516,19 +516,17 @@ where
     // Helper: collect, pre-filter, and randomly order eligible outgoing edges for `node` at
     // `depth` (where `depth = visited.len() - 1` is the 0-based hop index about to be traversed).
     let collect_ordered = |node: NodeIndex,
-                               depth: usize,
-                               visited: &[NodeIndex],
-                               visited_mask: &[bool],
-                               rng: &mut rand::rngs::ThreadRng,
-                               observe: &mut O|
+                           depth: usize,
+                           visited: &[NodeIndex],
+                           visited_mask: &[bool],
+                           rng: &mut rand::rngs::ThreadRng,
+                           observe: &mut O|
      -> Vec<(NodeIndex, EdgeIndex)> {
         let is_final_hop = depth + 1 == length;
         let is_penultimate_hop = depth + 2 == length;
 
         // O(1) final hop for a singleton target: at most one edge `node -> dst`.
-        if is_final_hop
-            && let (TargetSet::Single(dst), Some(inc)) = (&to, &incoming_to_single)
-        {
+        if is_final_hop && let (TargetSet::Single(dst), Some(inc)) = (&to, &incoming_to_single) {
             if let Some(edge_idx) = inc[node.index()] {
                 return vec![(*dst, edge_idx)];
             }
@@ -611,7 +609,10 @@ where
                     })
                     .collect();
                 keyed.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-                keyed.into_iter().map(|(_, child, edge_idx)| (child, edge_idx)).collect()
+                keyed
+                    .into_iter()
+                    .map(|(_, child, edge_idx)| (child, edge_idx))
+                    .collect()
             }
         }
     };

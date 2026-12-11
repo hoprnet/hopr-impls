@@ -16,9 +16,7 @@ use hopr_api::{
     },
     types::crypto::prelude::Keypair,
 };
-use hopr_network_graph::{
-    ChannelGraph, FocusedLoopback, NodeAffiliation, NodeAffiliationStore, Observations,
-};
+use hopr_network_graph::{ChannelGraph, FocusedLoopback, NodeAffiliation, NodeAffiliationStore, Observations};
 
 const BENCH_EDGE_PENALTY: f64 = 0.5;
 const BENCH_MIN_ACK_RATE: f64 = 0.0;
@@ -87,7 +85,9 @@ fn build_graph(node_count: usize, density: usize, with_affiliations: bool) -> (C
             let j = (i + step) % node_count;
             graph.upsert_edge(&keys[i], &keys[j], |obs| {
                 obs.record(EdgeWeightType::Connected(true));
-                obs.record(EdgeWeightType::Immediate(Ok(Duration::from_millis(20 + (step % 80) as u64))));
+                obs.record(EdgeWeightType::Immediate(Ok(Duration::from_millis(
+                    20 + (step % 80) as u64,
+                ))));
                 obs.record(EdgeWeightType::Intermediate(Ok(Duration::from_millis(
                     20 + (step % 80) as u64,
                 ))));
@@ -187,12 +187,14 @@ fn bench_search_extended(c: &mut Criterion) {
             },
         );
 
-        let exits: HashSet<OffchainPublicKey> = [keys[size / 3], keys[size / 2], keys[size - 1]]
-            .into_iter()
-            .collect();
-        group.bench_with_input(BenchmarkId::new("focused_loopback_2hop_take100", &param), &size, |b, _| {
-            b.iter(|| black_box(graph_plain.focused_loopback(2, Some(100), black_box(&exits))));
-        });
+        let exits: HashSet<OffchainPublicKey> = [keys[size / 3], keys[size / 2], keys[size - 1]].into_iter().collect();
+        group.bench_with_input(
+            BenchmarkId::new("focused_loopback_2hop_take100", &param),
+            &size,
+            |b, _| {
+                b.iter(|| black_box(graph_plain.focused_loopback(2, Some(100), black_box(&exits))));
+            },
+        );
     }
 
     group.finish();

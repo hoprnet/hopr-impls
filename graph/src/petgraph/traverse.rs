@@ -235,11 +235,7 @@ where
 
             // Convert node indices to public keys; strip `source` (first element).
             // path_id retains all indices including source for stable caching.
-            let nodes: Vec<OffchainPublicKey> = node_indices
-                .iter()
-                .skip(1)
-                .map(|&v| inner.graph[v])
-                .collect();
+            let nodes: Vec<OffchainPublicKey> = node_indices.iter().skip(1).map(|&v| inner.graph[v]).collect();
             // After stripping source: intermediates + destination = length nodes.
             // `simple_paths` additionally pops the destination; the others return as-is.
             if nodes.len() != length {
@@ -1087,8 +1083,7 @@ impl FocusedLoopback for ChannelGraph {
             )
             .into_iter()
             .filter_map(|(mut relays, mut path_id, _)| {
-                let ids: smallvec::SmallVec<[NodeIndex; 4]> =
-                    relays.iter().map(&index_of).collect::<Option<_>>()?;
+                let ids: smallvec::SmallVec<[NodeIndex; 4]> = relays.iter().map(&index_of).collect::<Option<_>>()?;
                 if relays.len() != hops || ids.contains(&me) {
                     return None;
                 }
