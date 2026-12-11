@@ -97,11 +97,14 @@ impl StarvationParams {
 }
 
 /// One bucket of loopback outcomes over an edge, tagged with which bucket of time it is.
+///
+/// `slot` fits in `u32` (136+ years at the 1 s minimum bucket width) and per-bucket loop counts fit
+/// in `u16` (up to 65,535 loops per bucket), halving the ring footprint from 192 B to 96 B.
 #[derive(Debug, Copy, Clone, Default, PartialEq)]
 struct LoopbackBucket {
-    slot: u64,
-    sent: u32,
-    returned: u32,
+    slot: u32,
+    sent: u16,
+    returned: u16,
 }
 
 /// Loopbacks over an edge that returned, against all of them, over the last window (60 s by default).
@@ -114,8 +117,8 @@ struct LoopbackBucket {
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub(super) struct LoopbackWindow {
     epoch: std::time::Instant,
-    /// Span of one bucket: the window over [`LOOPBACK_BUCKETS`].
-    pub(super) bucket_width: std::time::Duration,
+    /// Span of one bucket in nanoseconds: the window over [`LOOPBACK_BUCKETS`].
+    bucket_width_ns: u64,
     buckets: [LoopbackBucket; LOOPBACK_BUCKETS],
     /// Loops lost in a row since the latest one that came back.
     pub(super) lost_run: u32,
@@ -132,13 +135,19 @@ impl LoopbackWindow {
     ///
     /// `window` must pass [`validate_loopback_window`], or the bucket width is zero.
     pub(super) fn with_window(epoch: std::time::Instant, window: std::time::Duration) -> Self {
+        let width = window / LOOPBACK_BUCKETS as u32;
         Self {
             epoch,
-            bucket_width: window / LOOPBACK_BUCKETS as u32,
+            bucket_width_ns: u64::try_from(width.as_nanos()).unwrap_or(u64::MAX).max(1),
             buckets: [LoopbackBucket::default(); LOOPBACK_BUCKETS],
             lost_run: 0,
             has_records: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn bucket_width(&self) -> std::time::Duration {
+        std::time::Duration::from_nanos(self.bucket_width_ns)
     }
 
     /// Whether the loops lost in a row since the latest one that came back are more than the edge's return
@@ -158,21 +167,20 @@ impl LoopbackWindow {
         (1.0 - rate).powi(run) < LOST_RUN_SIGNIFICANCE
     }
 
-    fn slot_of(&self, now: std::time::Instant) -> u64 {
+    fn slot_of(&self, now: std::time::Instant) -> u32 {
         let elapsed_ns = now.saturating_duration_since(self.epoch).as_nanos();
-        let width_ns = self.bucket_width.as_nanos();
-        // Both values fit in u64 for ~584 years of uptime; avoid software 128-bit division on the hot path.
-        if elapsed_ns <= u64::MAX as u128 && width_ns <= u64::MAX as u128 {
-            (elapsed_ns as u64) / (width_ns as u64)
+        let slot = if elapsed_ns <= u64::MAX as u128 {
+            (elapsed_ns as u64) / self.bucket_width_ns
         } else {
-            u64::try_from(elapsed_ns / width_ns).unwrap_or(u64::MAX)
-        }
+            u64::try_from(elapsed_ns / u128::from(self.bucket_width_ns)).unwrap_or(u64::MAX)
+        };
+        u32::try_from(slot).unwrap_or(u32::MAX)
     }
 
     pub(super) fn record_at(&mut self, returned: bool, now: std::time::Instant) {
         self.has_records = true;
         let slot = self.slot_of(now);
-        let bucket = &mut self.buckets[(slot % LOOPBACK_BUCKETS as u64) as usize];
+        let bucket = &mut self.buckets[(slot as usize) % LOOPBACK_BUCKETS];
         // The bucket belongs to an earlier lap of the ring: its outcomes are out of the window.
         if bucket.slot != slot {
             *bucket = LoopbackBucket {
@@ -192,16 +200,17 @@ impl LoopbackWindow {
         if !self.has_records {
             return (0, 0);
         }
-        let current = self.slot_of(now);
+        let current = u64::from(self.slot_of(now));
         self.buckets
             .iter()
             .filter(|bucket| {
-                bucket.sent > 0 && bucket.slot <= current && bucket.slot + LOOPBACK_BUCKETS as u64 > current
+                let slot = u64::from(bucket.slot);
+                bucket.sent > 0 && slot <= current && slot + LOOPBACK_BUCKETS as u64 > current
             })
             .fold((0u32, 0u32), |(sent, returned), bucket| {
                 (
-                    sent.saturating_add(bucket.sent),
-                    returned.saturating_add(bucket.returned),
+                    sent.saturating_add(u32::from(bucket.sent)),
+                    returned.saturating_add(u32::from(bucket.returned)),
                 )
             })
     }
@@ -241,18 +250,21 @@ impl LoopbackWindow {
             return None;
         }
 
-        let current = self.slot_of(now);
+        let current = u64::from(self.slot_of(now));
         let mut active: [(u64, u32, u32); LOOPBACK_BUCKETS] = [(0, 0, 0); LOOPBACK_BUCKETS];
         let mut len = 0usize;
         let mut total_sent = 0u32;
         let mut total_returned = 0u32;
 
         for bucket in &self.buckets {
-            if bucket.sent > 0 && bucket.slot <= current && bucket.slot + LOOPBACK_BUCKETS as u64 > current {
-                active[len] = (bucket.slot, bucket.sent, bucket.returned);
+            let slot = u64::from(bucket.slot);
+            if bucket.sent > 0 && slot <= current && slot + LOOPBACK_BUCKETS as u64 > current {
+                let sent = u32::from(bucket.sent);
+                let returned = u32::from(bucket.returned);
+                active[len] = (slot, sent, returned);
                 len += 1;
-                total_sent = total_sent.saturating_add(bucket.sent);
-                total_returned = total_returned.saturating_add(bucket.returned);
+                total_sent = total_sent.saturating_add(sent);
+                total_returned = total_returned.saturating_add(returned);
             }
         }
         let active = &mut active[..len];
@@ -280,7 +292,7 @@ impl LoopbackWindow {
         }
 
         let expiry_slot = clearing_slot.saturating_add(LOOPBACK_BUCKETS as u64);
-        let nanos = u128::from(expiry_slot).saturating_mul(self.bucket_width.as_nanos());
+        let nanos = u128::from(expiry_slot).saturating_mul(u128::from(self.bucket_width_ns));
         let secs = u64::try_from(nanos / 1_000_000_000).ok()?;
         let subsec_nanos = (nanos % 1_000_000_000) as u32;
         self.epoch.checked_add(std::time::Duration::new(secs, subsec_nanos))
