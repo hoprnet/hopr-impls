@@ -1,6 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashSet, VecDeque},
     hash::RandomState,
     sync::Arc,
     time::Instant,
@@ -14,7 +14,10 @@ use hopr_api::{
     },
     types::internal::routing::PathId,
 };
-use petgraph::{graph::NodeIndex, visit::EdgeRef};
+use petgraph::{
+    graph::NodeIndex,
+    visit::{EdgeRef, NodeIndexable},
+};
 
 use crate::{
     ChannelGraph,
@@ -853,26 +856,42 @@ pub enum FocusRelevance {
     Forward,
 }
 
+/// Unreached sentinel for dense `NodeIndex` BFS distance tables.
+const UNREACHED: u8 = u8::MAX;
+
 /// Edge distances from `sources` along `direction`, up to [`MAX_PATH_EDGES`].
 ///
-/// `avoid` is reached but not expanded, since no path passes through `me`.
+/// Stored as a dense `Vec<u8>` indexed by `NodeIndex::index()` instead of a `HashMap` to avoid
+/// cryptographic hashing during BFS. `avoid` is reached but not expanded, since no path passes
+/// through `me`.
 fn distances(
     inner: &InnerGraph,
     sources: impl IntoIterator<Item = NodeIndex>,
     direction: petgraph::Direction,
     avoid: Option<NodeIndex>,
-) -> HashMap<NodeIndex, usize> {
-    let mut dist: HashMap<NodeIndex, usize> = sources.into_iter().map(|source| (source, 0)).collect();
-    let mut queue: VecDeque<NodeIndex> = dist.keys().copied().collect();
+) -> Vec<u8> {
+    let bound = inner.graph.node_bound();
+    let mut dist = vec![UNREACHED; bound];
+    let mut queue: VecDeque<NodeIndex> = VecDeque::new();
+
+    for source in sources {
+        let idx = source.index();
+        if idx < bound && dist[idx] == UNREACHED {
+            dist[idx] = 0;
+            queue.push_back(source);
+        }
+    }
 
     while let Some(node) = queue.pop_front() {
-        let reached = dist[&node];
-        if reached >= MAX_PATH_EDGES || Some(node) == avoid {
+        let reached = dist[node.index()];
+        if usize::from(reached) >= MAX_PATH_EDGES || Some(node) == avoid {
             continue;
         }
+        let next_dist = reached + 1;
         for next in inner.graph.neighbors_directed(node, direction) {
-            if let std::collections::hash_map::Entry::Vacant(slot) = dist.entry(next) {
-                slot.insert(reached + 1);
+            let slot = &mut dist[next.index()];
+            if *slot == UNREACHED {
+                *slot = next_dist;
                 queue.push_back(next);
             }
         }
@@ -880,72 +899,104 @@ fn distances(
     dist
 }
 
-/// What links the exits to `me`: the edges of their return paths, and the relays of forward paths.
+/// What links the exits to `me`: dense BFS distance tables for return edges and forward relays.
 struct FocusPaths {
-    /// Edges `u → v` on some path from an exit to `me` with at most [`MAX_LOOPBACK_HOPS`] relays.
-    return_edges: HashSet<(NodeIndex, NodeIndex)>,
-    /// Relays on some path from `me` to an exit with at most [`MAX_LOOPBACK_HOPS`] relays.
-    forward_relays: HashSet<NodeIndex>,
+    from_exits: Vec<u8>,
+    to_me: Vec<u8>,
+    from_me: Vec<u8>,
+    to_exits: Vec<u8>,
 }
 
 impl FocusPaths {
-    fn new(inner: &InnerGraph, me: NodeIndex, exits: &HashSet<NodeIndex>) -> Self {
+    fn new(inner: &InnerGraph, me: NodeIndex, exits: &[NodeIndex]) -> Self {
         use petgraph::Direction::{Incoming, Outgoing};
 
         let from_exits = distances(inner, exits.iter().copied(), Outgoing, Some(me));
         let to_me = distances(inner, [me], Incoming, None);
-        let return_edges = from_exits
-            .iter()
-            .filter(|(node, _)| **node != me)
-            .flat_map(|(node, reached)| {
-                let to_me = &to_me;
-                inner
-                    .graph
-                    .neighbors_directed(*node, Outgoing)
-                    .filter(move |next| to_me.get(next).is_some_and(|left| reached + 1 + left <= MAX_PATH_EDGES))
-                    .map(|next| (*node, next))
-            })
-            .collect();
-
         let from_me = distances(inner, [me], Outgoing, None);
         let to_exits = distances(inner, exits.iter().copied(), Incoming, Some(me));
-        let forward_relays = from_me
-            .iter()
-            .filter(|(node, _)| **node != me)
-            .filter(|(node, reached)| to_exits.get(node).is_some_and(|left| *reached + left <= MAX_PATH_EDGES))
-            .map(|(node, _)| *node)
-            .collect();
 
         Self {
-            return_edges,
-            forward_relays,
+            from_exits,
+            to_me,
+            from_me,
+            to_exits,
         }
     }
 
-    /// The paths, plus everything within [`FOCUS_RADIUS`] of them. `me` is kept but never grown from.
-    fn neighborhood(&self, inner: &InnerGraph, me: NodeIndex, exits: &HashSet<NodeIndex>) -> HashSet<NodeIndex> {
-        let mut nodes: HashSet<NodeIndex> = self
-            .forward_relays
-            .iter()
-            .chain(exits)
-            .copied()
-            .chain(self.return_edges.iter().flat_map(|(from, to)| [*from, *to]))
-            .collect();
-        nodes.insert(me);
-
-        let mut frontier: Vec<NodeIndex> = nodes.iter().copied().filter(|node| *node != me).collect();
-        for _ in 0..FOCUS_RADIUS {
-            frontier = frontier
-                .into_iter()
-                .flat_map(|node| {
-                    [petgraph::Direction::Outgoing, petgraph::Direction::Incoming]
-                        .into_iter()
-                        .flat_map(move |direction| inner.graph.neighbors_directed(node, direction))
-                })
-                .filter(|next| *next != me && nodes.insert(*next))
-                .collect();
+    /// Whether directed edge `u -> v` lies on some return path from an exit to `me` of at most
+    /// [`MAX_PATH_EDGES`] edges (`u != me`).
+    #[inline]
+    fn is_return_edge(&self, u: NodeIndex, v: NodeIndex, me: NodeIndex) -> bool {
+        if u == me {
+            return false;
         }
-        nodes
+        let reached = self.from_exits.get(u.index()).copied().unwrap_or(UNREACHED);
+        let left = self.to_me.get(v.index()).copied().unwrap_or(UNREACHED);
+        reached != UNREACHED && left != UNREACHED && usize::from(reached) + 1 + usize::from(left) <= MAX_PATH_EDGES
+    }
+
+    /// The paths, plus everything within [`FOCUS_RADIUS`] of them. `me` is kept but never grown from.
+    fn neighborhood(&self, inner: &InnerGraph, me: NodeIndex, exits: &[NodeIndex]) -> HashSet<NodeIndex> {
+        let bound = inner.graph.node_bound();
+        let mut in_set = vec![false; bound];
+        let mut frontier: Vec<NodeIndex> = Vec::new();
+
+        let mut add = |node: NodeIndex| {
+            let idx = node.index();
+            if idx < bound && !in_set[idx] {
+                in_set[idx] = true;
+                if node != me {
+                    frontier.push(node);
+                }
+            }
+        };
+
+        add(me);
+        for &exit in exits {
+            add(exit);
+        }
+
+        // Seed forward relays (`from_me[x] + to_exits[x] <= MAX_PATH_EDGES`) and return-path
+        // vertices (`from_exits[x] + to_me[x] <= MAX_PATH_EDGES`). Every endpoint of a return edge
+        // `(u, v)` with `from_exits[u] + 1 + to_me[v] <= MAX_PATH_EDGES` satisfies this bound by
+        // shortest-path triangle inequality, avoiding an O(E) edge-pair HashSet construction.
+        for idx in 0..bound {
+            if idx == me.index() {
+                continue;
+            }
+            let on_forward = self.from_me[idx] != UNREACHED
+                && self.to_exits[idx] != UNREACHED
+                && usize::from(self.from_me[idx]) + usize::from(self.to_exits[idx]) <= MAX_PATH_EDGES;
+            let on_return = self.from_exits[idx] != UNREACHED
+                && self.to_me[idx] != UNREACHED
+                && usize::from(self.from_exits[idx]) + usize::from(self.to_me[idx]) <= MAX_PATH_EDGES;
+            if on_forward || on_return {
+                add(NodeIndex::new(idx));
+            }
+        }
+
+        for _ in 0..FOCUS_RADIUS {
+            let mut next_frontier = Vec::new();
+            for node in frontier {
+                for direction in [petgraph::Direction::Outgoing, petgraph::Direction::Incoming] {
+                    for next in inner.graph.neighbors_directed(node, direction) {
+                        let idx = next.index();
+                        if next != me && idx < bound && !in_set[idx] {
+                            in_set[idx] = true;
+                            next_frontier.push(next);
+                        }
+                    }
+                }
+            }
+            frontier = next_frontier;
+        }
+
+        in_set
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, present)| present.then_some(NodeIndex::new(idx)))
+            .collect()
     }
 }
 
@@ -974,7 +1025,7 @@ impl FocusedLoopback for ChannelGraph {
             let Some(&me) = inner.indices.get_by_left(&self.me) else {
                 return vec![];
             };
-            let exits: HashSet<NodeIndex> = exits
+            let exits: Vec<NodeIndex> = exits
                 .iter()
                 .filter_map(|key| inner.indices.get_by_left(key).copied())
                 .filter(|idx| *idx != me)
@@ -999,8 +1050,21 @@ impl FocusedLoopback for ChannelGraph {
                 hopr_api::graph::NetworkGraphView::ticket_face_value(self),
             );
 
-            let has_edge = |from: NodeIndex, to: NodeIndex| inner.graph.edges_connecting(from, to).next().is_some();
+            // Precompute incoming predecessors of each exit in O(deg_in(exit)) so forward-relevance
+            // checks are O(1) array lookups instead of scanning all outgoing edges per candidate relay.
+            let bound = inner.graph.node_bound();
+            let exit_predecessors: Vec<(NodeIndex, Vec<bool>)> = exits
+                .iter()
+                .map(|&exit| {
+                    let mut preds = vec![false; bound];
+                    for pred in inner.graph.neighbors_directed(exit, petgraph::Direction::Incoming) {
+                        preds[pred.index()] = true;
+                    }
+                    (exit, preds)
+                })
+                .collect();
             let index_of = |key: &OffchainPublicKey| inner.indices.get_by_left(key).copied();
+            let me_slot = path_id::encode(&self.me);
 
             let mut ranked = find_paths(
                 &inner,
@@ -1021,36 +1085,31 @@ impl FocusedLoopback for ChannelGraph {
                 &mut search,
             )
             .into_iter()
-            .filter_map(|(mut relays, ..)| {
-                let ids: Vec<NodeIndex> = relays.iter().map(&index_of).collect::<Option<_>>()?;
+            .filter_map(|(mut relays, mut path_id, _)| {
+                let ids: smallvec::SmallVec<[NodeIndex; 4]> =
+                    relays.iter().map(&index_of).collect::<Option<_>>()?;
                 if relays.len() != hops || ids.contains(&me) {
                     return None;
                 }
 
                 // A relay with an edge into an exit makes the relays up to it a path to that exit.
                 let forward = ids.iter().enumerate().any(|(at, relay)| {
-                    exits
+                    exit_predecessors
                         .iter()
-                        .any(|exit| has_edge(*relay, *exit) && !ids[..=at].contains(exit))
+                        .any(|(exit, preds)| preds[relay.index()] && !ids[..=at].contains(exit))
                 });
                 let returning = ids
                     .windows(2)
                     .map(|pair| (pair[0], pair[1]))
                     .chain(ids.last().map(|last| (*last, me)))
-                    .any(|edge| paths.return_edges.contains(&edge));
+                    .any(|(u, v)| paths.is_return_edge(u, v, me));
                 let relevance = match (forward, returning) {
                     (true, _) => FocusRelevance::Forward,
                     (false, true) => FocusRelevance::Return,
                     (false, false) => return None,
                 };
 
-                // Slots are key-derived and the closing `me` follows the last relay, as in
-                // `simple_loopback_to_self`.
-                let mut path_id: PathId = Default::default();
-                for (slot, key) in path_id.iter_mut().zip(std::iter::once(&self.me).chain(&relays)) {
-                    *slot = path_id::encode(key);
-                }
-                *path_id.get_mut(hops + 1)? = path_id::encode(&self.me);
+                *path_id.get_mut(hops + 1)? = me_slot;
                 relays.push(self.me);
                 Some((relays, path_id, relevance))
             })
