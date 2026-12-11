@@ -19,6 +19,7 @@
 //! - presence of peer for immediate direct network connection and its quality (`Option<ImmediateQoS>`)
 //! - presence of intermediate connection through other nodes (`Option<IntermediateQoS>`)
 
+pub mod affiliation;
 #[cfg(feature = "petgraph")]
 pub mod petgraph;
 
@@ -32,7 +33,12 @@ pub mod render;
 mod state_dump;
 pub mod weight;
 
+pub use affiliation::{
+    AffiliationConfig, AffiliationMatch, DEFAULT_IPV4_PREFIX_LEN, DEFAULT_IPV6_PREFIX_LEN, NodeAffiliation,
+};
 use hopr_api::OffchainPublicKey;
+#[cfg(feature = "petgraph")]
+pub use petgraph::graph::NodeAffiliationStore;
 #[cfg(feature = "petgraph")]
 pub use petgraph::traverse::{FocusRelevance, FocusedLoopback, MAX_LOOPBACK_HOPS, MIN_LOOPBACK_HOPS};
 #[cfg(feature = "petgraph")]

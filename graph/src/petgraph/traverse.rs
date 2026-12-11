@@ -51,13 +51,31 @@ pub(crate) enum StarvedEdges {
     Walk,
 }
 
-/// Core path-finding routine that runs `all_simple_paths_multi_where` on the
+/// Pairwise relay-distinctness filter checked dynamically against already-visited path hops.
+#[derive(Clone, Copy)]
+pub(crate) struct PairwiseFilter {
+    pub(crate) config: crate::AffiliationConfig,
+    pub(crate) me: Option<NodeIndex>,
+    pub(crate) exit: Option<NodeIndex>,
+    /// Fixed destination endpoint (`Some(end)` for `simple_paths`, `None` for `simple_paths_from`).
+    pub(crate) destination: Option<NodeIndex>,
+}
+
+/// Static node exclusion set and optional pairwise relay filter applied during DFS.
+#[derive(Default)]
+pub(crate) struct ExclusionFilter<'a> {
+    pub(crate) excluded_nodes: Option<&'a HashSet<NodeIndex>>,
+    pub(crate) pairwise: Option<PairwiseFilter>,
+}
+
+/// Core path-finding routine that runs `all_simple_paths_multi_observed` on the
 /// inner petgraph.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn find_paths<C>(
     inner: &InnerGraph,
     source: NodeIndex,
     destinations: &HashSet<NodeIndex>,
+    exclusion: ExclusionFilter<'_>,
     allowed_nodes: Option<&HashSet<NodeIndex>>,
     length: usize,
     take_count: Option<usize>,
@@ -92,11 +110,12 @@ where
             s * s
         }),
     };
-    let paths = all_simple_paths_multi_observed::<Vec<_>, _, RandomState, _, _, _, _, _>(
+    let pairwise = exclusion.pairwise;
+    let paths = all_simple_paths_multi_observed::<Vec<_>, _, RandomState, _, _, _, _, _, _>(
         &inner.graph,
         source,
         destinations,
-        None,
+        exclusion.excluded_nodes,
         allowed_nodes,
         intermediates,
         Some(intermediates),
@@ -112,6 +131,17 @@ where
         },
         // A starved edge is what probing must still reach, so only routing leaves it out.
         move |w| starved == StarvedEdges::Walk || !w.is_starved(),
+        move |visited, child| {
+            let Some(pw) = pairwise else {
+                return true;
+            };
+            if pw.destination == Some(child) || pw.me == Some(child) {
+                return true;
+            }
+            visited.iter().all(|&prior| {
+                pw.me == Some(prior) || pw.exit == Some(prior) || !inner.nodes_affiliated(prior, child, &pw.config)
+            })
+        },
         edge_order,
         |visited, edge, reason| {
             let mut search = diagnostics.borrow_mut();
@@ -124,6 +154,7 @@ where
             }
             let rejection = match reason {
                 BranchDecision::BelowMinimum => Some("value_below_minimum"),
+                BranchDecision::Excluded => Some("node_excluded"),
                 BranchDecision::TargetTooEarly => Some("target_reached_before_requested_length"),
                 BranchDecision::DepthLimit => Some("requested_length_exhausted_before_target"),
                 _ => None,
@@ -158,6 +189,7 @@ where
             }
             search.rejected_examples_omitted = search
                 .below_minimum
+                .saturating_add(search.excluded_skipped)
                 .saturating_add(search.target_too_early)
                 .saturating_add(search.depth_limited)
                 .saturating_sub(u64::from(search.rejected_edge.is_some()));
@@ -271,30 +303,114 @@ impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
                 search.outcome = "destination_missing";
                 return Default::default();
             };
-            let end = HashSet::from_iter([*end]);
+            let end_idx = *end;
+            let end = HashSet::from_iter([end_idx]);
+
+            let ctx = crate::correlation::current_search_context();
+            let scoped_exit = ctx.and_then(|c| c.exit);
+            let relaxed = ctx.is_some_and(|c| c.relax_affiliation);
+            let exit_key = scoped_exit.or_else(|| {
+                if *source == self.me && *destination != self.me {
+                    Some(*destination)
+                } else if *destination == self.me && *source != self.me {
+                    Some(*source)
+                } else {
+                    None
+                }
+            });
+            let me_idx = inner.indices.get_by_left(&self.me).copied();
+            let exit_idx = exit_key.and_then(|k| inner.indices.get_by_left(&k).copied());
+
+            let initial_value = value_fn.initial_value();
+            let min_value = value_fn.min_value();
+            let value_fn = value_fn.into_value_fn();
+
+            let excluded = if self.affiliation.enabled && !relaxed {
+                let mut excl = match exit_idx {
+                    Some(ex) => {
+                        let mut set = inner.affiliated_node_indices(ex, &[*start, end_idx], &self.affiliation);
+                        if ex != *start && ex != end_idx {
+                            set.insert(ex);
+                        }
+                        set
+                    }
+                    None => HashSet::new(),
+                };
+                if let Some(me) = me_idx {
+                    excl.remove(&me);
+                }
+                excl
+            } else {
+                HashSet::new()
+            };
+
+            let pairwise = (self.affiliation.enabled && !relaxed && self.affiliation.enforce_distinct_relays)
+                .then_some(PairwiseFilter {
+                    config: self.affiliation,
+                    me: me_idx,
+                    exit: exit_idx,
+                    destination: Some(end_idx),
+                });
 
             // find_paths returns [intermediates…, destination]; pop destination since caller
             // supplies it as an explicit input argument and it must not repeat in the path body.
-            find_paths(
+            let mut found = find_paths(
                 &inner,
                 *start,
                 &end,
+                ExclusionFilter {
+                    excluded_nodes: (!excluded.is_empty()).then_some(&excluded),
+                    pairwise,
+                },
                 None,
                 length,
                 take_count,
-                value_fn.initial_value(),
-                value_fn.min_value(),
-                value_fn.into_value_fn(),
+                initial_value.clone(),
+                min_value.clone(),
+                value_fn.clone(),
                 StarvedEdges::Exclude,
                 self.edge_penalty,
                 &mut search,
-            )
-            .into_iter()
-            .map(|(mut nodes, path_id, cost)| {
-                nodes.pop(); // strip destination — caller already knows it
-                (nodes, path_id, cost)
-            })
-            .collect()
+            );
+
+            if found.is_empty()
+                && self.affiliation.enabled
+                && !relaxed
+                && scoped_exit.is_none()
+                && self.affiliation.fallback_when_exhausted
+                && search.excluded_skipped > 0
+            {
+                tracing::warn!(
+                    %source,
+                    %destination,
+                    length,
+                    excluded_skipped = search.excluded_skipped,
+                    "no unaffiliated paths found; retrying without affiliation exclusion"
+                );
+                found = find_paths(
+                    &inner,
+                    *start,
+                    &end,
+                    ExclusionFilter::default(),
+                    None,
+                    length,
+                    take_count,
+                    initial_value,
+                    min_value,
+                    value_fn,
+                    StarvedEdges::Exclude,
+                    self.edge_penalty,
+                    &mut search,
+                );
+            }
+
+            found
+                .into_iter()
+                .map(|(mut nodes, path_id, cost)| {
+                    nodes.pop(); // strip destination — caller already knows it
+                    (nodes, path_id, cost)
+                })
+                .collect()
         })();
         self.finish_search(
             search,
@@ -344,20 +460,94 @@ impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
 
             let destinations: HashSet<NodeIndex> = inner.graph.node_indices().filter(|idx| idx != start).collect();
 
-            find_paths(
+            let ctx = crate::correlation::current_search_context();
+            let scoped_exit = ctx.and_then(|c| c.exit);
+            let relaxed = ctx.is_some_and(|c| c.relax_affiliation);
+            let exit_key = scoped_exit.or_else(|| (*source != self.me).then_some(*source));
+            let me_idx = inner.indices.get_by_left(&self.me).copied();
+            let exit_idx = exit_key.and_then(|k| inner.indices.get_by_left(&k).copied());
+
+            let initial_value = value_fn.initial_value();
+            let min_value = value_fn.min_value();
+            let value_fn = value_fn.into_value_fn();
+
+            let excluded = if self.affiliation.enabled && !relaxed {
+                let mut excl = match exit_idx {
+                    Some(ex) => {
+                        let mut set = inner.affiliated_node_indices(ex, &[*start], &self.affiliation);
+                        if ex != *start {
+                            set.insert(ex);
+                        }
+                        set
+                    }
+                    None => HashSet::new(),
+                };
+                if let Some(me) = me_idx {
+                    excl.remove(&me);
+                }
+                excl
+            } else {
+                HashSet::new()
+            };
+
+            let pairwise = (self.affiliation.enabled && !relaxed && self.affiliation.enforce_distinct_relays)
+                .then_some(PairwiseFilter {
+                    config: self.affiliation,
+                    me: me_idx,
+                    exit: exit_idx,
+                    destination: None,
+                });
+
+            let mut found = find_paths(
                 &inner,
                 *start,
                 &destinations,
+                ExclusionFilter {
+                    excluded_nodes: (!excluded.is_empty()).then_some(&excluded),
+                    pairwise,
+                },
                 None,
                 length,
                 take_count,
-                value_fn.initial_value(),
-                value_fn.min_value(),
-                value_fn.into_value_fn(),
+                initial_value.clone(),
+                min_value.clone(),
+                value_fn.clone(),
                 StarvedEdges::Exclude,
                 self.edge_penalty,
                 &mut search,
-            )
+            );
+
+            if found.is_empty()
+                && self.affiliation.enabled
+                && !relaxed
+                && scoped_exit.is_none()
+                && self.affiliation.fallback_when_exhausted
+                && search.excluded_skipped > 0
+            {
+                tracing::warn!(
+                    %source,
+                    length,
+                    excluded_skipped = search.excluded_skipped,
+                    "no unaffiliated prefix paths found; retrying without affiliation exclusion"
+                );
+                found = find_paths(
+                    &inner,
+                    *start,
+                    &destinations,
+                    ExclusionFilter::default(),
+                    None,
+                    length,
+                    take_count,
+                    initial_value,
+                    min_value,
+                    value_fn,
+                    StarvedEdges::Exclude,
+                    self.edge_penalty,
+                    &mut search,
+                );
+            }
+
+            found
         })();
         self.finish_search(
             search,
@@ -425,6 +615,7 @@ impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
                         &inner,
                         *me_idx,
                         &connected_neighbors,
+                        ExclusionFilter::default(),
                         None,
                         hops,
                         take_count,
@@ -820,6 +1011,7 @@ impl FocusedLoopback for ChannelGraph {
                 &inner,
                 me,
                 &focused_closing,
+                ExclusionFilter::default(),
                 Some(&neighborhood),
                 hops,
                 // Unrelated loops inside the neighborhood come out in no useful order, so the bound applies after
@@ -2201,5 +2393,127 @@ mod tests {
         assert_eq!(query["destination"], dest.to_string());
         assert_eq!(query["length"], "1");
         assert_eq!(query["take_count"], "Some(1)");
+    }
+
+    #[test]
+    fn search_diagnostics_should_record_node_excluded_when_affiliation_exhausts_relays() -> anyhow::Result<()> {
+        let me = pubkey_from(&SECRET_0);
+        let relay = pubkey_from(&SECRET_1);
+        let exit = pubkey_from(&SECRET_2);
+
+        let graph = ChannelGraph::with_config(
+            me,
+            crate::ChannelGraphConfig {
+                affiliation: crate::AffiliationConfig {
+                    fallback_when_exhausted: false,
+                    ..crate::AffiliationConfig::default()
+                },
+                ..crate::ChannelGraphConfig::default()
+            },
+        )
+        .map_err(anyhow::Error::msg)?;
+
+        graph.add_node(relay);
+        graph.add_node(exit);
+        mark_edge_connected(&graph, &me, &relay);
+        graph.add_edge(&relay, &exit)?;
+
+        let shared_safe = hopr_api::Address::from([7u8; 20]);
+        crate::NodeAffiliationStore::set_node_affiliation(
+            &graph,
+            &exit,
+            crate::NodeAffiliation::default().with_safe(shared_safe),
+        );
+        crate::NodeAffiliationStore::set_node_affiliation(
+            &graph,
+            &relay,
+            crate::NodeAffiliation::default().with_safe(shared_safe),
+        );
+
+        let value_fn = EdgeValueFn::forward(
+            std::num::NonZeroUsize::new(2).unwrap(),
+            TEST_EDGE_PENALTY,
+            TEST_MIN_ACK_RATE,
+            None,
+        );
+        let paths = graph.simple_paths(&me, &exit, 2, None, value_fn);
+        assert!(paths.is_empty());
+
+        let snapshot = graph.searches.snapshot();
+        assert_eq!(snapshot.empty, 1);
+        let sample = snapshot.samples.first().context("missing search diagnostic sample")?;
+        assert!(sample.excluded_skipped > 0);
+        assert_eq!(sample.rejected_reason, Some("node_excluded"));
+        Ok(())
+    }
+
+    #[test]
+    fn simple_paths_from_and_mid_path_queries_should_cover_fallback_and_disabled_modes() -> anyhow::Result<()> {
+        let me = pubkey_from(&SECRET_0);
+        let relay = pubkey_from(&SECRET_1);
+        let exit = pubkey_from(&SECRET_2);
+        let shared_safe = hopr_api::Address::from([11u8; 20]);
+
+        // Direct `simple_paths_from(&exit, 1, ...)` with all neighbors affiliated falls back when
+        // `fallback_when_exhausted = true` (default) and returns empty when `false`.
+        let graph_soft = ChannelGraph::new(me);
+        graph_soft.add_node(relay);
+        graph_soft.add_node(exit);
+        mark_edge_connected(&graph_soft, &exit, &relay);
+        mark_edge_connected(&graph_soft, &relay, &exit);
+        crate::NodeAffiliationStore::set_node_affiliation(
+            &graph_soft,
+            &exit,
+            crate::NodeAffiliation::default().with_safe(shared_safe),
+        );
+        crate::NodeAffiliationStore::set_node_affiliation(
+            &graph_soft,
+            &relay,
+            crate::NodeAffiliation::default().with_safe(shared_safe),
+        );
+
+        let vf = || {
+            EdgeValueFn::returning(
+                std::num::NonZeroUsize::new(1).unwrap(),
+                TEST_EDGE_PENALTY,
+                TEST_MIN_ACK_RATE,
+                None,
+            )
+        };
+        assert_eq!(
+            graph_soft.simple_paths_from(&exit, 1, None, vf()).len(),
+            1,
+            "direct simple_paths_from should fall back unconstrained when all neighbors are affiliated"
+        );
+        // Unscoped query where neither endpoint is `me` still traverses cleanly.
+        assert_eq!(graph_soft.simple_paths(&relay, &exit, 1, None, vf()).len(), 1);
+
+        // Disabled affiliation skips exclusion on `simple_paths_from` too.
+        let graph_disabled = ChannelGraph::with_config(
+            me,
+            crate::ChannelGraphConfig {
+                affiliation: crate::AffiliationConfig {
+                    enabled: false,
+                    ..crate::AffiliationConfig::default()
+                },
+                ..crate::ChannelGraphConfig::default()
+            },
+        )
+        .map_err(anyhow::Error::msg)?;
+        graph_disabled.add_node(relay);
+        graph_disabled.add_node(exit);
+        mark_edge_connected(&graph_disabled, &exit, &relay);
+        crate::NodeAffiliationStore::set_node_affiliation(
+            &graph_disabled,
+            &exit,
+            crate::NodeAffiliation::default().with_safe(shared_safe),
+        );
+        crate::NodeAffiliationStore::set_node_affiliation(
+            &graph_disabled,
+            &relay,
+            crate::NodeAffiliation::default().with_safe(shared_safe),
+        );
+        assert_eq!(graph_disabled.simple_paths_from(&exit, 1, None, vf()).len(), 1);
+        Ok(())
     }
 }

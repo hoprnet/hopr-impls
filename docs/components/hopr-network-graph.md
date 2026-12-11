@@ -20,29 +20,32 @@ bounded multi-hop path queries for data routing and probing.
 
 | Module                                       | Role                                                                                                                                                                         |
 | -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `affiliation`                                | `AffiliationConfig`, `AffiliationMatch`, `NodeAffiliation`: Safe, Safe owner, and configurable IPv4/IPv6 prefix matching with global-IP filtering                            |
 | `weight/` (`mod`, `link`, `loopback`)        | `Observations`, `TransportImmediates`, `TransportIntermediates`, continuous latency scoring, 5-sample minimum window, SURB window/collapse state, loopback starvation window |
-| `petgraph/graph`                             | `ChannelGraph`, `ChannelGraphConfig`, `InnerGraph`, key-derived slot index, `NetworkGraphView`/`Write`/`Connectivity`                                                        |
+| `petgraph/graph`                             | `ChannelGraph`, `ChannelGraphConfig`, `InnerGraph`, `NodeAffiliationStore`, key-derived slot index, `NetworkGraphView`/`Write`/`Connectivity`                                |
 | `petgraph/update`                            | `NetworkGraphUpdate`: neighbor probes, loopback residual attribution, SURB round-trip attribution, relayer health                                                            |
-| `petgraph/traverse`                          | `NetworkGraphTraverse` (`simple_paths`, `simple_paths_from`, `simple_loopback_to_self`) and `FocusedLoopback`                                                                |
-| `petgraph/algorithm`                         | Bounded simple-path DFS with uniform (probing) and Efraimidis-Spirakis weighted-random (data) edge ordering                                                                  |
+| `petgraph/traverse`                          | `NetworkGraphTraverse` (`simple_paths` and `simple_paths_from` with config-driven affiliation exclusion, `simple_loopback_to_self`) and `FocusedLoopback`                    |
+| `petgraph/algorithm`                         | Bounded simple-path DFS with node/pairwise exclusion and uniform (probing) or Efraimidis-Spirakis weighted-random (data) edge ordering                                       |
 | `petgraph/path_id`                           | Key-derived non-zero 64-bit `PathId` slot encoding and fail-closed slot resolution                                                                                           |
-| `diagnostics` / `correlation` / `state_dump` | Bounded `StateDump` snapshots, search journal, and thread-local `SearchContext`                                                                                              |
+| `diagnostics` / `correlation` / `state_dump` | Bounded `StateDump` snapshots, search journal, and thread-local `SearchContext` (including optional `exit` and `relax_affiliation` scope)                                    |
 | `render` (`graph-api`)                       | Optional graph rendering helpers                                                                                                                                             |
 
 ## Public API
 
-| Item                                           | What it does                                                                                          |
-| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `ChannelGraph` / `SharedChannelGraph`          | Thread-safe (`RwLock`) directed graph implementing `hopr-api` graph traits                            |
-| `ChannelGraphConfig`                           | Validated graph construction config (`edge_penalty`, `min_ack_rate`, `starvation`, `loopback_window`) |
-| `Observations`                                 | Per-edge observation record (`EdgeObservableRead` / `EdgeObservableWrite`)                            |
-| `TransportImmediates`                          | Direct neighbor connectivity, EMA(3) latency, probe/ack rates, disconnects                            |
-| `TransportIntermediates`                       | Channel balance, 5-sample min latency, SURB window/health/anomaly, loopback rate                      |
-| `StarvationParams`                             | Loopback starvation threshold (`min_loopbacks_for_rate`, `min_return_rate`)                           |
-| `FocusedLoopback` / `FocusRelevance`           | Exit-neighborhood loopback search ranked `Forward` ahead of `Return`                                  |
-| `correlation::SearchContext`                   | Synchronous thread-local selection/search ID propagation                                              |
-| `LOOPBACK_WINDOW` / `validate_loopback_window` | Default 60 s loopback retention window and `[12s, 1h]` bounds validator                               |
-| `PROBE_SUCCESS_AVERAGING_WINDOW`               | Probe EMA window (`5` samples), floor for `EgressConfig::stable_samples`                              |
+| Item                                           | What it does                                                                                                                                                                   |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ChannelGraph` / `SharedChannelGraph`          | Thread-safe (`RwLock`) directed graph implementing `hopr-api` graph traits and `NodeAffiliationStore`                                                                          |
+| `ChannelGraphConfig`                           | Validated graph config (`edge_penalty`, `min_ack_rate`, `starvation`, `loopback_window`, `affiliation`)                                                                        |
+| `AffiliationConfig` / `NodeAffiliation`        | Configurable exit/pairwise exclusion policy (Safe, Safe owners, IP subnets with configurable prefix lengths defaulting to IPv4 `/16` and IPv6 `/32`, fallback toggle) and data |
+| `NodeAffiliationStore`                         | Trait (implemented for `ChannelGraph` and `Arc<T>`) to attach, clear, and query node affiliation metadata                                                                      |
+| `Observations`                                 | Per-edge observation record (`EdgeObservableRead` / `EdgeObservableWrite`)                                                                                                     |
+| `TransportImmediates`                          | Direct neighbor connectivity, EMA(3) latency, probe/ack rates, disconnects                                                                                                     |
+| `TransportIntermediates`                       | Channel balance, 5-sample min latency, SURB window/health/anomaly, loopback rate                                                                                               |
+| `StarvationParams`                             | Loopback starvation threshold (`min_loopbacks_for_rate`, `min_return_rate`)                                                                                                    |
+| `FocusedLoopback` / `FocusRelevance`           | Exit-neighborhood loopback search ranked `Forward` ahead of `Return`                                                                                                           |
+| `correlation::SearchContext`                   | Synchronous thread-local selection/search ID, `exit`, and `relax_affiliation` propagation                                                                                      |
+| `LOOPBACK_WINDOW` / `validate_loopback_window` | Default 60 s loopback retention window and `[12s, 1h]` bounds validator                                                                                                        |
+| `PROBE_SUCCESS_AVERAGING_WINDOW`               | Probe EMA window (`5` samples), floor for `EgressConfig::stable_samples`                                                                                                       |
 
 ## Interactions
 
