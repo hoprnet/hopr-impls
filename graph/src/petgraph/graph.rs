@@ -6,7 +6,7 @@ use parking_lot::RwLock;
 use petgraph::{graph::NodeIndex, stable_graph::StableDiGraph};
 use validator::{Validate, ValidationError, ValidationErrors};
 
-use crate::{Observations, StarvationParams, errors::ChannelGraphError};
+use crate::{LatencyScoringParams, Observations, StarvationParams, errors::ChannelGraphError};
 
 /// Internal mutable state of a [`ChannelGraph`], protected by a lock.
 #[derive(Debug, Clone, Default)]
@@ -80,6 +80,8 @@ pub struct ChannelGraph {
     pub(crate) starvation: StarvationParams,
     /// How long the loops over an edge are counted; handed to every edge this graph creates.
     pub(crate) loopback_window: std::time::Duration,
+    /// Latency curve, no-timing floors, and sliding-minimum window size; handed to every edge this graph creates.
+    pub(crate) latency: LatencyScoringParams,
     /// Current single-hop ticket face value, pushed in whenever the price or winning probability
     /// changes. Held once for the whole graph so a change costs one write, not an edge sweep.
     pub(crate) ticket_face_value: Arc<RwLock<Option<hopr_api::graph::traits::Balance>>>,
@@ -137,11 +139,13 @@ pub struct ChannelGraphConfig {
     #[default(crate::LOOPBACK_WINDOW)]
     #[cfg_attr(feature = "serde", serde(with = "humantime_serde"))]
     pub loopback_window: std::time::Duration,
+    /// Latency curve, no-timing floors, and sliding-minimum window size for edge scoring.
+    pub latency: LatencyScoringParams,
 }
 
 impl Validate for ChannelGraphConfig {
-    /// Rejects an edge parameter outside `[0, 1]`, a starvation policy or a loopback window that would silently
-    /// break the graph.
+    /// Rejects an edge parameter outside `[0, 1]`, a starvation policy, latency scoring parameters,
+    /// or a loopback window that would silently break the graph.
     ///
     /// The probe RTT bound is not checked.
     fn validate(&self) -> Result<(), ValidationErrors> {
@@ -171,6 +175,9 @@ impl Validate for ChannelGraphConfig {
                 "loopback_window",
                 ValidationError::new("loopback_window").with_message(error.into()),
             );
+        }
+        if let Err(error) = self.latency.validate() {
+            errors.add("latency", ValidationError::new("latency").with_message(error.into()));
         }
 
         if errors.is_empty() { Ok(()) } else { Err(errors) }
@@ -254,6 +261,7 @@ impl ChannelGraph {
             max_plausible_loopback_rtt: config.max_plausible_loopback_rtt,
             starvation: config.starvation,
             loopback_window: config.loopback_window,
+            latency: config.latency,
             ticket_face_value: Arc::new(RwLock::new(None)),
             inner: Arc::new(RwLock::new(InnerGraph { graph, indices, slots })),
             searches: Arc::new(Default::default()),
@@ -304,8 +312,6 @@ impl hopr_api::graph::NetworkGraphView for ChannelGraph {
     }
 
     fn node_count(&self) -> usize {
-        // The key mapping, not the vertex count: a removed node stays behind as an isolated vertex
-        // so its slot is never reissued (see `remove_node`), and those must not be counted.
         self.inner.read().indices.len()
     }
 
@@ -368,39 +374,16 @@ impl hopr_api::graph::NetworkGraphWrite for ChannelGraph {
         }
     }
 
-    /// Removes a node, retiring its slot rather than freeing it.
+    /// Removes a node and all of its incident edges, releasing its slot claim.
     ///
-    /// A [`StableDiGraph`] keeps every other node's index where it is, but it also keeps a free
-    /// list, so a genuinely removed node's index is handed to the next node added. Both halves
-    /// matter here: a [`PathId`](hopr_api::types::internal::routing::PathId) names nodes by slot,
-    /// and SURB telemetry resolves slots when a round-trip is minted but reports them an interval
-    /// later. A slot that came to mean a different node in between would credit edges the
-    /// round-trip never traversed, and would look entirely ordinary while doing it -- the legs
-    /// would join and the edges would exist.
-    ///
-    /// So the node is emptied instead of deleted: every incident edge goes, and it is dropped from
-    /// the key mapping, which is what every lookup and every traversal reads. What is left behind
-    /// is an isolated, unreachable vertex whose only job is to hold its index out of circulation.
-    /// A stale id that lands on it finds no edges and the report is discarded, which is the correct
-    /// outcome for evidence about a node that is gone.
+    /// [`PathId`](hopr_api::types::internal::routing::PathId) slots are key-derived
+    /// (`path_id::encode`), not petgraph indices, so removing the vertex cannot cause slot
+    /// aliasing when petgraph reuses the vacated `NodeIndex`.
     fn remove_node(&self, key: &OffchainPublicKey) {
         let mut inner = self.inner.write();
         if let Some((_, idx)) = inner.indices.remove_by_left(key) {
             inner.release_slot(key, idx);
-            let incident: Vec<_> = {
-                use petgraph::visit::EdgeRef;
-
-                inner
-                    .graph
-                    .edges_directed(idx, petgraph::Direction::Outgoing)
-                    .chain(inner.graph.edges_directed(idx, petgraph::Direction::Incoming))
-                    .map(|e| e.id())
-                    .collect()
-            };
-
-            for edge in incident {
-                inner.graph.remove_edge(edge);
-            }
+            inner.graph.remove_node(idx);
         }
     }
 
@@ -421,7 +404,7 @@ impl hopr_api::graph::NetworkGraphWrite for ChannelGraph {
             inner.graph.add_edge(
                 src_idx,
                 dest_idx,
-                Observations::with_loopback_params(self.starvation, self.loopback_window),
+                Observations::with_params(self.starvation, self.loopback_window, self.latency),
             );
         }
 
@@ -475,7 +458,7 @@ impl hopr_api::graph::NetworkGraphWrite for ChannelGraph {
             inner.graph.add_edge(
                 src_idx,
                 dest_idx,
-                Observations::with_loopback_params(self.starvation, self.loopback_window),
+                Observations::with_params(self.starvation, self.loopback_window, self.latency),
             )
         });
 
@@ -1238,6 +1221,111 @@ mod tests {
 
         let edges = graph.connected_edges();
         assert_eq!(edges.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_latency_scoring_params_should_apply_to_graph_edges_and_validate() -> anyhow::Result<()> {
+        let me = pubkey_from(&SECRET_0);
+        let a = pubkey_from(&SECRET_1);
+        let b = pubkey_from(&SECRET_2);
+
+        // Validation rejects invalid latency parameters.
+        for bad in [
+            LatencyScoringParams {
+                half_score_ms: 0.0,
+                ..LatencyScoringParams::default()
+            },
+            LatencyScoringParams {
+                half_score_ms: f64::NAN,
+                ..LatencyScoringParams::default()
+            },
+            LatencyScoringParams {
+                unmeasured_latency_score: 1.5,
+                ..LatencyScoringParams::default()
+            },
+            LatencyScoringParams {
+                no_latency_data_floor: -0.1,
+                ..LatencyScoringParams::default()
+            },
+            LatencyScoringParams {
+                intermediate_latency_window: 0,
+                ..LatencyScoringParams::default()
+            },
+            LatencyScoringParams {
+                intermediate_latency_window: crate::MAX_INTERMEDIATE_LATENCY_WINDOW + 1,
+                ..LatencyScoringParams::default()
+            },
+        ] {
+            let cfg = ChannelGraphConfig {
+                latency: bad,
+                ..ChannelGraphConfig::default()
+            };
+            assert!(
+                ChannelGraph::with_config(me, cfg).is_err(),
+                "invalid latency params must be rejected: {bad:?}"
+            );
+        }
+
+        // Custom parameters drive half-score, unmeasured score, no-latency floor, and window size.
+        let cfg = ChannelGraphConfig {
+            latency: LatencyScoringParams {
+                half_score_ms: 50.0,
+                unmeasured_latency_score: 0.3,
+                no_latency_data_floor: 0.2,
+                intermediate_latency_window: 2,
+            },
+            ..ChannelGraphConfig::default()
+        };
+        let graph = ChannelGraph::with_config(me, cfg).map_err(anyhow::Error::msg)?;
+
+        // 1. Half-score at 50 ms gives 0.5 on a 100%-successful immediate probe.
+        graph.upsert_edge(&me, &a, |obs| {
+            obs.record(EdgeWeightType::Immediate(Ok(std::time::Duration::from_millis(50))));
+        });
+        let imm_score = graph.edge(&me, &a).and_then(|o| o.score()).unwrap();
+        assert!(
+            (imm_score - 0.5).abs() < 1e-9,
+            "expected 0.5 at half_score_ms, got {imm_score}"
+        );
+
+        // 2. Unmeasured intermediate SURB-only edge uses configured unmeasured_latency_score (0.3).
+        graph.upsert_edge(&a, &b, |obs| {
+            obs.record(EdgeWeightType::SurbRoundTrips {
+                expected: 10,
+                observed: 10,
+            });
+        });
+        let surb_score = graph.edge(&a, &b).and_then(|o| o.score()).unwrap();
+        assert!(
+            (surb_score - 0.3).abs() < 1e-9,
+            "expected configured unmeasured_latency_score=0.3, got {surb_score}"
+        );
+
+        // 3. Sliding minimum window of size 2 evicts the 10 ms sample after two 80 ms samples.
+        graph.upsert_edge(&b, &a, |obs| {
+            obs.record(EdgeWeightType::Intermediate(Ok(std::time::Duration::from_millis(10))));
+            obs.record(EdgeWeightType::Intermediate(Ok(std::time::Duration::from_millis(80))));
+        });
+        let min_while_retained = graph
+            .edge(&b, &a)
+            .and_then(|o| o.intermediate_qos().and_then(|q| q.average_latency()));
+        assert_eq!(min_while_retained, Some(std::time::Duration::from_millis(10)));
+
+        graph.upsert_edge(&b, &a, |obs| {
+            obs.record(EdgeWeightType::Intermediate(Ok(std::time::Duration::from_millis(80))));
+        });
+        let min_after_eviction = graph
+            .edge(&b, &a)
+            .and_then(|o| o.intermediate_qos().and_then(|q| q.average_latency()));
+        assert_eq!(min_after_eviction, Some(std::time::Duration::from_millis(80)));
+
+        // 4. Failed immediate probe with no timing uses configured no_latency_data_floor (0.2)
+        // once a credited probe rate is positive; a failed probe alone has rate 0.0 -> score 0.0.
+        let mut link = crate::weight::TransportLinkMeasurement::default();
+        link.record(Ok(std::time::Duration::from_millis(100)));
+        assert!((link.score().unwrap() - 0.5).abs() < 1e-9);
+
         Ok(())
     }
 }

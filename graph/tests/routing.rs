@@ -5,8 +5,17 @@
 
 mod common;
 
+use std::{
+    collections::{BTreeSet, HashSet},
+    num::NonZeroUsize,
+};
+
 use common::{HEALTHY_FIRST, HEALTHY_LAST, Net, relayed};
-use hopr_api::types::internal::routing::RoutingOptions;
+use hopr_api::{
+    graph::{NetworkGraphTraverse, function::EdgeValueFn},
+    types::internal::routing::RoutingOptions,
+};
+use hopr_network_graph::{DEFAULT_EDGE_PENALTY, DEFAULT_MIN_ACK_RATE};
 
 /// A linear network `me → r1 → r2 → r3 → exit`, every edge funded and probed.
 ///
@@ -333,6 +342,274 @@ fn a_return_path_over_an_unchecked_closing_edge_is_rejected() -> anyhow::Result<
     assert!(
         net.returning("exit", 1).is_empty(),
         "a reply cannot be committed to an edge we have never shown reachable"
+    );
+    Ok(())
+}
+
+// ── Randomized graph walking ─────────────────────────────────────────────
+
+/// Builds a JSON topology with healthy, equal-weight edges so every randomization assertion tests
+/// edge-order shuffling rather than score differences.
+fn healthy_topology(edges: &[(String, String)]) -> String {
+    let entries: Vec<String> = edges
+        .iter()
+        .map(|(from, to)| {
+            format!(
+                r#"{{ "from": "{from}", "to": "{to}", "connected": true, "latency_ms": 20, "balance": 100000, "relayed_ms": 20, "packets": 10, "acks": 10 }}"#
+            )
+        })
+        .collect();
+    format!(
+        r#"{{ "me": "me", "ticket_face_value": 100, "edges": [{}] }}"#,
+        entries.join(",")
+    )
+}
+
+fn forward_value_fn(hops: usize) -> EdgeValueFn<f64, hopr_network_graph::Observations> {
+    EdgeValueFn::forward(
+        NonZeroUsize::new(hops + 1).expect("hops + 1 is non-zero"),
+        DEFAULT_EDGE_PENALTY,
+        DEFAULT_MIN_ACK_RATE,
+        Some(100u64.into()),
+    )
+}
+
+#[test]
+fn bounded_simple_paths_should_return_same_set_in_non_deterministic_order_when_below_limit() -> anyhow::Result<()> {
+    // 4 first hops x 5 second hops = 20 distinct 2-hop paths (< take_count of 100).
+    let mut edges = Vec::new();
+    for a in 0..4 {
+        let a_name = format!("a{a}");
+        edges.push(("me".to_string(), a_name.clone()));
+        for b in 0..5 {
+            let b_name = format!("b{b}");
+            edges.push((a_name.clone(), b_name.clone()));
+        }
+    }
+    for b in 0..5 {
+        edges.push((format!("b{b}"), "exit".to_string()));
+    }
+
+    let net = Net::from_json(&healthy_topology(&edges))?;
+    let me = net.key("me");
+    let exit = net.key("exit");
+
+    let mut canonical_set: Option<BTreeSet<Vec<String>>> = None;
+    let mut seen_orders: HashSet<Vec<Vec<String>>> = HashSet::new();
+
+    for _ in 0..10 {
+        let raw = net.graph.simple_paths(&me, &exit, 3, Some(100), forward_value_fn(2));
+        let ordered: Vec<Vec<String>> = raw
+            .into_iter()
+            .map(|(nodes, ..)| nodes.iter().map(|k| net.name(k)).collect())
+            .collect();
+        let set: BTreeSet<Vec<String>> = ordered.iter().cloned().collect();
+
+        assert_eq!(ordered.len(), 20, "all 20 paths must be returned when below limit");
+        assert_eq!(set.len(), 20, "returned paths must be distinct");
+        if let Some(expected) = &canonical_set {
+            assert_eq!(&set, expected, "every call must return the same path set");
+        } else {
+            canonical_set = Some(set);
+        }
+        seen_orders.insert(ordered);
+    }
+
+    assert!(
+        seen_orders.len() > 1,
+        "repeated walks over the same small graph must not return a deterministic order"
+    );
+    Ok(())
+}
+
+#[test]
+fn bounded_simple_paths_should_yield_different_subsets_and_orders_on_high_variability_graph() -> anyhow::Result<()> {
+    // 16 first hops x 16 second hops = 256 distinct 2-hop paths (> take_count of 100).
+    let mut edges = Vec::new();
+    for a in 0..16 {
+        let a_name = format!("a{a}");
+        edges.push(("me".to_string(), a_name.clone()));
+        for b in 0..16 {
+            edges.push((a_name.clone(), format!("b{b}")));
+        }
+    }
+    for b in 0..16 {
+        edges.push((format!("b{b}"), "exit".to_string()));
+    }
+
+    let net = Net::from_json(&healthy_topology(&edges))?;
+    let me = net.key("me");
+    let exit = net.key("exit");
+
+    let mut p2p_sets: HashSet<BTreeSet<Vec<String>>> = HashSet::new();
+    let mut p2p_orders: HashSet<Vec<Vec<String>>> = HashSet::new();
+    let mut any_dst_sets: HashSet<BTreeSet<Vec<String>>> = HashSet::new();
+    let mut any_dst_orders: HashSet<Vec<Vec<String>>> = HashSet::new();
+
+    for _ in 0..8 {
+        let p2p: Vec<Vec<String>> = net
+            .graph
+            .simple_paths(&me, &exit, 3, Some(100), forward_value_fn(2))
+            .into_iter()
+            .map(|(nodes, ..)| nodes.iter().map(|k| net.name(k)).collect())
+            .collect();
+        assert_eq!(p2p.len(), 100, "simple_paths must honor take_count=100");
+        let p2p_set: BTreeSet<_> = p2p.iter().cloned().collect();
+        assert_eq!(p2p_set.len(), 100, "simple_paths must return 100 distinct paths");
+        p2p_sets.insert(p2p_set);
+        p2p_orders.insert(p2p);
+
+        let any_dst: Vec<Vec<String>> = net
+            .graph
+            .simple_paths_from(&me, 3, Some(100), forward_value_fn(2))
+            .into_iter()
+            .map(|(nodes, ..)| nodes.iter().map(|k| net.name(k)).collect())
+            .collect();
+        assert_eq!(any_dst.len(), 100, "simple_paths_from must honor take_count=100");
+        let any_dst_set: BTreeSet<_> = any_dst.iter().cloned().collect();
+        assert_eq!(
+            any_dst_set.len(),
+            100,
+            "simple_paths_from must return 100 distinct paths"
+        );
+        any_dst_sets.insert(any_dst_set);
+        any_dst_orders.insert(any_dst);
+    }
+
+    assert!(
+        p2p_sets.len() > 1,
+        "high-variability simple_paths(take_count=100) must sample different path subsets across calls"
+    );
+    assert!(
+        p2p_orders.len() > 1,
+        "high-variability simple_paths(take_count=100) must vary path order across calls"
+    );
+    assert!(
+        any_dst_sets.len() > 1,
+        "high-variability simple_paths_from(take_count=100) must sample different path subsets across calls"
+    );
+    assert!(
+        any_dst_orders.len() > 1,
+        "high-variability simple_paths_from(take_count=100) must vary path order across calls"
+    );
+    Ok(())
+}
+
+#[test]
+fn bounded_simple_paths_should_randomize_deeper_hops_even_with_single_entry_neighbor() -> anyhow::Result<()> {
+    // Only one depth-0 neighbor (`hub`), followed by 16 depth-1 neighbors and 16 depth-2 neighbors
+    // (256 distinct 3-hop paths). Shuffling only `me`'s neighbors would be completely deterministic.
+    let mut edges = vec![("me".to_string(), "hub".to_string())];
+    for b in 0..16 {
+        let b_name = format!("b{b}");
+        edges.push(("hub".to_string(), b_name.clone()));
+        for c in 0..16 {
+            edges.push((b_name.clone(), format!("c{c}")));
+        }
+    }
+    for c in 0..16 {
+        edges.push((format!("c{c}"), "exit".to_string()));
+    }
+
+    let net = Net::from_json(&healthy_topology(&edges))?;
+    let me = net.key("me");
+    let exit = net.key("exit");
+
+    let mut seen_sets: HashSet<BTreeSet<Vec<String>>> = HashSet::new();
+    let mut seen_orders: HashSet<Vec<Vec<String>>> = HashSet::new();
+
+    for _ in 0..8 {
+        let paths: Vec<Vec<String>> = net
+            .graph
+            .simple_paths(&me, &exit, 4, Some(100), forward_value_fn(3))
+            .into_iter()
+            .map(|(nodes, ..)| nodes.iter().map(|k| net.name(k)).collect())
+            .collect();
+        assert_eq!(paths.len(), 100);
+        let set: BTreeSet<_> = paths.iter().cloned().collect();
+        assert_eq!(set.len(), 100);
+        seen_sets.insert(set);
+        seen_orders.insert(paths);
+    }
+
+    assert!(
+        seen_sets.len() > 1,
+        "depth-1+ neighbor randomization must produce different 100-path subsets even with a single first hop"
+    );
+    assert!(
+        seen_orders.len() > 1,
+        "depth-1+ neighbor randomization must produce non-deterministic orders"
+    );
+    Ok(())
+}
+
+#[test]
+fn bounded_loopback_search_should_yield_different_subsets_and_non_deterministic_orders() -> anyhow::Result<()> {
+    // Small clique: 5 relays -> 5 * 4 = 20 distinct 2-hop loops (<= 100).
+    let build_clique = |n: usize| -> anyhow::Result<Net> {
+        let mut edges = Vec::new();
+        for i in 0..n {
+            let ri = format!("r{i}");
+            edges.push(("me".to_string(), ri.clone()));
+            edges.push((ri.clone(), "me".to_string()));
+            for j in 0..n {
+                if i != j {
+                    edges.push((ri.clone(), format!("r{j}")));
+                }
+            }
+        }
+        Net::from_json(&healthy_topology(&edges))
+    };
+
+    let small = build_clique(5)?;
+    let mut small_canonical: Option<BTreeSet<Vec<String>>> = None;
+    let mut small_orders: HashSet<Vec<Vec<String>>> = HashSet::new();
+    for _ in 0..10 {
+        let loops: Vec<Vec<String>> = small
+            .graph
+            .simple_loopback_to_self(2, Some(100))
+            .into_iter()
+            .map(|(nodes, _)| nodes.iter().map(|k| small.name(k)).collect())
+            .collect();
+        assert_eq!(loops.len(), 20);
+        let set: BTreeSet<_> = loops.iter().cloned().collect();
+        assert_eq!(set.len(), 20);
+        if let Some(expected) = &small_canonical {
+            assert_eq!(&set, expected, "small loopback graph must return the same loop set");
+        } else {
+            small_canonical = Some(set);
+        }
+        small_orders.insert(loops);
+    }
+    assert!(
+        small_orders.len() > 1,
+        "small loopback graph must return loops in non-deterministic order"
+    );
+
+    // High-variability clique: 15 relays -> 15 * 14 = 210 distinct 2-hop loops (> 100).
+    let large = build_clique(15)?;
+    let mut large_sets: HashSet<BTreeSet<Vec<String>>> = HashSet::new();
+    let mut large_orders: HashSet<Vec<Vec<String>>> = HashSet::new();
+    for _ in 0..8 {
+        let loops: Vec<Vec<String>> = large
+            .graph
+            .simple_loopback_to_self(2, Some(100))
+            .into_iter()
+            .map(|(nodes, _)| nodes.iter().map(|k| large.name(k)).collect())
+            .collect();
+        assert_eq!(loops.len(), 100);
+        let set: BTreeSet<_> = loops.iter().cloned().collect();
+        assert_eq!(set.len(), 100);
+        large_sets.insert(set);
+        large_orders.insert(loops);
+    }
+    assert!(
+        large_sets.len() > 1,
+        "high-variability simple_loopback_to_self(take_count=100) must yield different subsets across calls"
+    );
+    assert!(
+        large_orders.len() > 1,
+        "high-variability simple_loopback_to_self(take_count=100) must vary loop order across calls"
     );
     Ok(())
 }

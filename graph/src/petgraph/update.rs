@@ -126,21 +126,27 @@ fn resolve_loopback_edges(
     Some(edges)
 }
 
-/// Resolves the edges a SURB round-trip traversed, across both of its legs.
+/// Resolves the edges a SURB round-trip traversed, across both of its legs, along with the total
+/// hop count of the loop.
 ///
 /// The two legs overlap at the replier: the forward path ends where the return path begins. That
 /// shared node is what makes the join unambiguous, so the trim uses real information rather than
 /// guessing at where the padding starts.
 ///
+/// Under RFC-0004 / RFC-0014 §4.4.1 Phase 2, the final forward hop (`r_last -> replier`) needs no
+/// on-chain channel and may have no edge in the graph. Both endpoint slots must still resolve to
+/// live nodes, and every monetized forward hop and every return hop must exist in the graph; only
+/// that single channel-less final forward edge is skipped if absent.
+///
 /// Slots are key-derived (see [`path_id`](crate::petgraph::path_id)), so `0` is unambiguously
 /// padding and a slot is never handed to a different node. Returns `None` when the legs do not join,
-/// do not come home, or name a node or edge the graph no longer has — attributing a stale round-trip
-/// would credit edges it never used.
+/// do not come home, carry non-zero trailing padding, or name a node or required edge the graph no
+/// longer has.
 fn resolve_round_trip_edges(
     inner: &InnerGraph,
     me: &hopr_api::OffchainPublicKey,
     paths: &hopr_api::graph::ForwardAndReturnPath,
-) -> Option<Vec<EdgeIndex>> {
+) -> Option<(Vec<EdgeIndex>, usize)> {
     let me_val = crate::petgraph::path_id::encode(me);
     let replier = paths.reply[0];
 
@@ -153,14 +159,26 @@ fn resolve_round_trip_edges(
     let forward_end = paths.forward.iter().position(|&v| v == replier)?;
     let reply_end = paths.reply[1..].iter().position(|&v| v == me_val).map(|p| p + 1)?;
 
+    // Reject non-zero trailing padding after the endpoints, matching `resolve_loopback_edges`.
+    if paths.forward[forward_end + 1..].iter().any(|&slot| slot != 0) {
+        tracing::warn!("surb round-trip forward leg has non-padding slots after the replier");
+        return None;
+    }
+    if paths.reply[reply_end + 1..].iter().any(|&slot| slot != 0) {
+        tracing::warn!("surb round-trip reply leg has non-padding slots after self");
+        return None;
+    }
+
     let loop_nodes: Vec<u64> = paths.forward[..=forward_end]
         .iter()
         .chain(paths.reply[1..=reply_end].iter())
         .copied()
         .collect();
 
-    let mut edges = Vec::with_capacity(loop_nodes.len().saturating_sub(1));
-    for pair in loop_nodes.windows(2) {
+    let total_hops = loop_nodes.len().saturating_sub(1);
+    let final_forward_edge_idx = forward_end.checked_sub(1);
+    let mut edges = Vec::with_capacity(total_hops);
+    for (edge_pos, pair) in loop_nodes.windows(2).enumerate() {
         // Resolved against the nodes actually present, so a slot belonging to a node that has since
         // been removed cannot alias whichever node now occupies its old index.
         let (Some(from), Some(to)) = (
@@ -170,13 +188,18 @@ fn resolve_round_trip_edges(
             tracing::trace!("surb round-trip slot does not resolve to a known node, cannot attribute");
             return None;
         };
-        // A missing edge means the path is stale; attributing the rest would credit edges the
-        // round-trip may never have used.
-        let edge = inner.graph.find_edge(from, to)?;
-        edges.push(edge);
+        match inner.graph.find_edge(from, to) {
+            Some(edge) => edges.push(edge),
+            // Phase-2 channel-less final forward hop (`r_last -> replier`): skip instead of
+            // discarding telemetry for every other edge on the loop.
+            None if Some(edge_pos) == final_forward_edge_idx => {
+                tracing::trace!("skipping absent channel-less final forward edge on surb round-trip");
+            }
+            None => return None,
+        }
     }
 
-    (!edges.is_empty()).then_some(edges)
+    (!edges.is_empty()).then_some((edges, total_hops))
 }
 
 impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
@@ -234,15 +257,15 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                     tracing::warn!("self not present in the graph; dropping surb round-trip");
                     return;
                 }
-                let Some(edges) = resolve_round_trip_edges(&inner, &self.me, &telemetry.paths) else {
+                let Some((edges, total_hops)) = resolve_round_trip_edges(&inner, &self.me, &telemetry.paths) else {
                     return;
                 };
-                // Two edges (me -> X -> me) is one hop each way, which is what a neighbour ping's pong is. It
+                // Two hops (me -> X -> me) is one hop each way, which is what a neighbour ping's pong is. It
                 // needs no ticket, so a relay dropping what it should forward still answers, and its 1/1 would
-                // keep that relay's edge alive. A direct session reports the same two edges and is dropped
+                // keep that relay's edge alive. A direct session reports the same two hops and is dropped
                 // with it: the telemetry cannot tell them apart.
-                if edges.len() == 2 {
-                    tracing::trace!("two-edge (one-hop) surb round-trip says nothing about relaying, dropping it");
+                if total_hops <= 2 {
+                    tracing::trace!("two-hop (direct) surb round-trip says nothing about relaying, dropping it");
                     return;
                 }
 
@@ -300,17 +323,36 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                     return;
                 };
 
-                let target_idx = edges.len() - 2;
+                // Select which interior edge(s) receive residual latency attribution:
+                // - On a 2-hop loop (`me->a->b->me`, 3 edges), `1..len-1` is `[1]` (`a->b`).
+                // - On a 3-hop loop (`me->a->b->c->me`, 4 edges), `1..len-1` is `[1, 2]` (`a->b`, `b->c`). Targeting
+                //   unmeasured or still-jointly-inferred interior edges lets 3-hop loops populate `a->b` (or re-split
+                //   residuals across both until independent evidence separates them) so a single mixing outlier never
+                //   freezes both edges permanently.
+                let eligible_interior: smallvec::SmallVec<[usize; 2]> = (1..edges.len() - 1)
+                    .filter(|&i| {
+                        inner
+                            .graph
+                            .edge_weight(edges[i])
+                            .and_then(|w| w.intermediate_qos())
+                            .is_none_or(|q| q.average_latency().is_none() || q.is_latency_jointly_inferred())
+                    })
+                    .collect();
+                let target_indices: smallvec::SmallVec<[usize; 2]> = if !eligible_interior.is_empty() {
+                    eligible_interior
+                } else {
+                    smallvec::smallvec![edges.len() - 2]
+                };
 
                 // Attributed duration = total RTT - the latencies of the *other* edges on the
                 // loop, each taken from its intermediate QoS where available and its immediate QoS
-                // otherwise. What remains is the target edge's own latency.
+                // otherwise. What remains is split across `target_indices`.
                 //
                 // `timestamp()` is the probe's creation time (unix epoch millis), so the
                 // RTT is the elapsed time until now. A timestamp in the future (backward
                 // clock drift) underflows and is discarded rather than recorded as a
                 // zero-duration RTT. Values above the plausibility cap (clock skew, stale
-                // telemetry) are likewise discarded instead of poisoning the latency EMA.
+                // telemetry) are likewise discarded instead of poisoning the latency window.
                 let now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -327,14 +369,12 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                     );
                     return;
                 }
-                // Everything *except* the target: the residual is meant to be the target's own
-                // latency, so subtracting our current estimate of it too would yield the error in
-                // that estimate rather than a new measurement — and would drive the residual to
-                // zero exactly when the estimates are good.
+                // Everything *except* the target(s): subtracting our current estimate of a target
+                // would yield the error in that estimate rather than a new measurement.
                 let mut known_latency = std::time::Duration::ZERO;
 
                 for (i, &edge) in edges.iter().enumerate() {
-                    if i == target_idx {
+                    if target_indices.contains(&i) {
                         continue;
                     }
                     if let Some(weight) = inner.graph.edge_weight(edge) {
@@ -350,73 +390,59 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                     }
                 }
 
-                // The loop returned over every edge on it, which is the evidence against a timeout on
-                // each. Only the target's latency is isolated above, so the others get a success with no
-                // latency: writing back the value an edge already carries would pin it. The edge back
-                // into `me` is credited too, though it is not a hop anyone chooses on the way out: it is
-                // the last edge of a return path, and a returned loop is the only unambiguous evidence it
-                // delivers. (A failed loop does not blame it, see below.) The target edge is skipped
-                // because it is recorded below; on a 2-hop loop it is also the first hop, and crediting
-                // it here would count the loop twice.
+                // Every non-target edge gets a loopback survival credit without modifying its
+                // latency estimate.
                 edges
                     .iter()
                     .enumerate()
-                    .filter(|&(i, _)| i != target_idx)
+                    .filter(|&(i, _)| !target_indices.contains(&i))
                     .for_each(|(_, &edge)| {
                         let Some(weight) = inner.graph.edge_weight_mut(edge) else {
                             tracing::warn!(?edge, "loopback edge vanished between resolution and crediting");
                             return;
                         };
-                        // A success must be recorded or the failures alone would make the edge look dead.
                         weight.credit_loopback();
                     });
 
-                // A saturating subtraction would turn "the known latencies already account for the
-                // whole round trip" into a measured zero — and a zero latency scores in the *fastest*
-                // band, so a clamp would be read as the best possible link. The residual is only a
-                // measurement while it stays positive; otherwise this probe tells us nothing about
-                // the target's speed and no latency is recorded for it.
-                // A saturating subtraction would turn "the other edges already account for the whole
-                // round trip" into a measured zero — and zero scores in the *fastest* latency band,
-                // so a clamp would read as the best possible link.
-                //
-                // The probe still succeeded, though, and the timeout branch below records failures
-                // unconditionally. Dropping the success here too would let an edge whose neighbours
-                // over-account accrue failures only and decay to looking dead. So the success is
-                // credited with the latency the edge already carries, leaving its average untouched
-                // while the probe rate still counts. With nothing carried yet there is no honest
-                // figure to record and the sample is skipped.
-                let attributed_duration = match total_rtt.checked_sub(known_latency) {
-                    Some(residual) => residual,
-                    None => {
-                        let carried = inner
-                            .graph
-                            .edge_weight(edges[target_idx])
-                            .and_then(|w| w.intermediate_qos().and_then(|q| q.average_latency()));
-                        tracing::trace!(
-                            total_rtt_ms = total_rtt.as_millis(),
-                            known_ms = known_latency.as_millis(),
-                            "known latencies already account for the loopback RTT, no new latency to attribute"
-                        );
-                        match carried {
-                            Some(latency) => latency,
-                            None => return,
+                // When known latencies already account for the full RTT, there is no valid
+                // residual latency to record (clamping to zero would fabricate a 0 ms link).
+                // The loop still succeeded, though, so credit loopback survival on every target
+                // edge without touching its latency estimate.
+                let Some(residual) = total_rtt.checked_sub(known_latency) else {
+                    tracing::trace!(
+                        total_rtt_ms = total_rtt.as_millis(),
+                        known_ms = known_latency.as_millis(),
+                        "known latencies already account for the loopback RTT, crediting survival without latency"
+                    );
+                    for &target_idx in &target_indices {
+                        if let Some(weight) = inner.graph.edge_weight_mut(edges[target_idx]) {
+                            weight.credit_loopback();
                         }
                     }
+                    return;
                 };
 
-                tracing::trace!(
-                    target_edge = edges[target_idx].index(),
-                    attributed_ms = attributed_duration.as_millis(),
-                    total_rtt_ms = total_rtt.as_millis(),
-                    path_edges = edges.len(),
-                    "loopback probe attributed to intermediate edge"
-                );
+                let is_joint = target_indices.len() > 1;
+                let per_target = residual / target_indices.len() as u32;
+                for &target_idx in &target_indices {
+                    tracing::trace!(
+                        target_edge = edges[target_idx].index(),
+                        attributed_ms = per_target.as_millis(),
+                        total_rtt_ms = total_rtt.as_millis(),
+                        path_edges = edges.len(),
+                        is_joint,
+                        "loopback probe attributed to intermediate edge"
+                    );
 
-                if let Some(weight) = inner.graph.edge_weight_mut(edges[target_idx]) {
-                    weight.record(EdgeWeightType::Intermediate(Ok(attributed_duration)));
-                } else {
-                    tracing::trace!("failed to find target edge for loopback probe attribution");
+                    if let Some(weight) = inner.graph.edge_weight_mut(edges[target_idx]) {
+                        if is_joint {
+                            weight.record_joint_intermediate_latency(per_target);
+                        } else {
+                            weight.record(EdgeWeightType::Intermediate(Ok(per_target)));
+                        }
+                    } else {
+                        tracing::trace!("failed to find target edge for loopback probe attribution");
+                    }
                 }
             }
             MeasurableEdge::Probe(Err(hopr_api::graph::NetworkGraphError::ProbeNeighborTimeout(ref peer))) => {
@@ -1260,22 +1286,22 @@ mod tests {
 
         send_loopback(&graph, &[me, a, b, c, me], 300);
 
-        // Edge b→c (target) should have the intermediate QoS
-        let obs = graph.edge(&b, &c).context("edge b→c should exist")?;
-        let qos = obs
-            .intermediate_qos()
-            .context("intermediate QoS should be present on b→c")?;
-        assert_in_delta!(
-            qos.average_latency().context("latency should be set")?.as_millis(),
-            300,
-            25
-        ); // no preceding intermediate latencies, so full RTT is attributed
+        // Both unmeasured interior edges (a→b and b→c) split the 300ms residual evenly (~150ms each).
+        for (from, to) in [(a, b), (b, c)] {
+            let obs = graph.edge(&from, &to).context("interior edge should exist")?;
+            let qos = obs
+                .intermediate_qos()
+                .context("intermediate QoS should be present on interior edge")?;
+            assert_in_delta!(
+                qos.average_latency().context("latency should be set")?.as_millis(),
+                150,
+                25
+            );
+        }
 
-        // Earlier edges are credited too: the loop returned over them
+        // First edge is credited too: the loop returned over it
         let obs_me_a = graph.edge(&me, &a).context("edge me→a should exist")?;
         assert!(obs_me_a.intermediate_qos().is_some());
-        let obs_a_b = graph.edge(&a, &b).context("edge a→b should exist")?;
-        assert!(obs_a_b.intermediate_qos().is_some());
 
         Ok(())
     }
@@ -1641,7 +1667,12 @@ mod tests {
             None,
             "the removed node's slot must resolve to nothing"
         );
-        // The index b held is still a live petgraph index; the point is that no slot maps onto it.
+        // The index b held is removed from petgraph as well; no slot maps onto it.
+        assert_eq!(
+            inner.graph.node_count(),
+            inner.indices.len(),
+            "removed nodes must not leak isolated petgraph vertices"
+        );
         assert!(
             inner.indices.get_by_right(&b_index).is_none(),
             "the vacated index must be claimed by no key"
@@ -1860,15 +1891,18 @@ mod tests {
         // Total RTT = 100ms, but preceding latency is 500ms → 100 - 500 saturates to 0
         send_loopback(&graph, &[me, a, b, c, me], 100);
 
-        // Nothing is attributed. A clamp is not a measurement: recording the saturated zero would
-        // put this edge in the *fastest* latency band on the strength of knowing nothing about it.
-        assert!(
-            graph
-                .edge(&b, &c)
-                .and_then(|obs| obs.intermediate_qos().cloned())
-                .is_none(),
-            "a round trip already accounted for by the other edges says nothing about the target"
+        // No latency is fabricated (clamping to zero would score as a 0 ms link), while survival
+        // is still credited so the edge does not accrue timeouts alone.
+        let qos = graph
+            .edge(&b, &c)
+            .and_then(|obs| obs.intermediate_qos().cloned())
+            .context("loopback survival must be credited on target edge")?;
+        assert_eq!(
+            qos.average_latency(),
+            None,
+            "a round trip already accounted for by the other edges must not fabricate latency"
         );
+        assert_eq!(qos.loopback_rate(), Some(1.0));
 
         Ok(())
     }
