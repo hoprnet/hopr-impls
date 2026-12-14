@@ -613,4 +613,58 @@ mod tests {
 
         Ok(())
     }
+
+    #[tokio::test]
+    async fn a_redemption_held_back_while_a_probe_is_outstanding_is_retryable_not_rejected() -> anyhow::Result<()> {
+        let ckp = ChainKeypair::from_secret(&PRIVATE_KEY_1)?;
+        // The hold has a floor of 1 second (`write_health::MIN_HOLD`), so this is the shortest the
+        // connector accepts.
+        const HOLD: Duration = Duration::from_secs(1);
+        let cfg = crate::BlockchainConnectorConfig {
+            write_stall: crate::WriteStallConfig {
+                threshold: 1,
+                hold: HOLD,
+            },
+            ..Default::default()
+        };
+        let mut connector = HoprBlockchainConnector::new(
+            ckp.clone(),
+            cfg,
+            prepare_client()?,
+            crate::InMemoryBackend::default(),
+            crate::SafePayloadGenerator::new(
+                &ckp,
+                hopr_api::types::chain::contract_addresses_for_network("piz-palu-staging")
+                    .expect("network contracts")
+                    .1,
+                MODULE_ADDR.into(),
+            ),
+        );
+        connector.connect().await?;
+
+        // One unanswered write past the hold admits a probe; a second write must be held back while
+        // that probe is still unresolved.
+        connector.write_health.record_unanswered();
+        tokio::time::sleep(HOLD + Duration::from_millis(100)).await;
+        assert!(connector.write_health.try_admit(), "the probe itself must be admitted");
+
+        match connector.redeem_ticket(redeemable_ticket()?).await {
+            Err(TicketRedeemError::ProcessingError(_, error)) => {
+                assert!(
+                    !matches!(error, ConnectorError::InnerTxFailed(_)),
+                    "a held-back write is not an inner transaction failure"
+                );
+                assert!(
+                    error.as_hopr_action_rejection().is_none(),
+                    "a held-back write is not a Blokli action rejection"
+                );
+            }
+            Err(TicketRedeemError::Rejected(_, reason)) => {
+                anyhow::bail!("a write held back for probing must stay retryable, not rejected as: {reason}")
+            }
+            Ok(_) => anyhow::bail!("the gate must have held this write back while the probe is outstanding"),
+        }
+
+        Ok(())
+    }
 }

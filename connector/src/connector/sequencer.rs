@@ -253,6 +253,10 @@ where
                             match submission_write_health(outcome) {
                                 Some(true) => write_health.record_answered(),
                                 Some(false) => write_health.record_unanswered(),
+                                // An accepted or deduplicated submission goes on to tracking, which
+                                // resolves a probe slot later; every other outcome is terminal here, so
+                                // a probe held for it must be released now.
+                                None if submission_is_terminal(outcome) => write_health.release_probe(),
                                 None => {}
                             }
                             // Only a submission that reached Blokli has a submit duration worth reporting.
@@ -547,6 +551,12 @@ fn submission_write_health(outcome: &str) -> Option<bool> {
     }
 }
 
+/// Whether a submission `outcome` never becomes a tracked transaction, so a write-health probe held
+/// for it must be released at once instead of waiting for a track result that will never come.
+fn submission_is_terminal(outcome: &str) -> bool {
+    !matches!(outcome, "accepted" | "deduplicated")
+}
+
 /// Outcome of a chain write whose tracking failed.
 ///
 /// A tracking timeout is its own outcome: the transaction may still confirm, so reporting it as a
@@ -643,12 +653,18 @@ where
             .await
             .map_err(|_| {
                 self.queue_depth.dequeued();
+                self.write_health.release_probe();
                 ConnectorError::InvalidState("transaction queue dropped")
             })?;
 
         // Created before the future exists, so dropping it unpolled still counts the abandonment.
-        // The write is alive on chain in that case: counting a failure would misreport it.
-        let abandoned = AbandonGuard::new(move || record_caller_abandoned(operation));
+        // The write is alive on chain in that case: counting a failure would misreport it, but a
+        // probe slot it held must still be released, or it would lock out every later write.
+        let write_health = self.write_health.clone();
+        let abandoned = AbandonGuard::new(move || {
+            record_caller_abandoned(operation);
+            write_health.release_probe();
+        });
         Ok(async move {
             let result = async {
                 let tx_id = notifier_rx

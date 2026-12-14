@@ -1442,6 +1442,15 @@ where
             chain_info.expected_block_time,
             self.cfg.tx_timeout_floor,
         );
+        // `ComponentStatus` has no way to say "probing" without a breaking change, so a stalled write
+        // path is gated here: once reported healthy again, only one write goes out until it resolves.
+        // Checked right before handing the write to the sequencer, which releases it if admission here
+        // turns out not to be followed by a tracked result.
+        if !self.write_health.try_admit() {
+            return Err(ConnectorError::InvalidState(
+                "the write path is probing after a stall; wait for the outstanding write to resolve",
+            ));
+        }
         Ok(self
             .sequencer
             .enqueue_transaction(tx_req, tx_timeout, custom_signer, operation)
