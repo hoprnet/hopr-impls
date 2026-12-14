@@ -213,63 +213,13 @@ impl LoopbackWindow {
         Some(returned > 0)
     }
 
-    /// The earliest instant at which expiring buckets clear a current starvation verdict, or `None`
-    /// when the window is not currently starved.
-    ///
-    /// Walks active buckets in chronological order (at most [`LOOPBACK_BUCKETS`] = 12) so an older
-    /// burst of failures followed by a later return expires as soon as the failures roll out,
-    /// rather than waiting until the newer return's bucket expires.
-    pub(super) fn starvation_expiry_at(
-        &self,
-        now: std::time::Instant,
-        params: StarvationParams,
-    ) -> Option<std::time::Instant> {
-        if self.delivers_at(now, params) != Some(false) {
-            return None;
-        }
-
-        let current = self.slot_of(now);
-        let mut active: [(u64, u32, u32); LOOPBACK_BUCKETS] = [(0, 0, 0); LOOPBACK_BUCKETS];
-        let mut len = 0usize;
-        let mut total_sent = 0u32;
-        let mut total_returned = 0u32;
-
-        for bucket in &self.buckets {
-            if bucket.sent > 0 && bucket.slot <= current && bucket.slot + LOOPBACK_BUCKETS as u64 > current {
-                active[len] = (bucket.slot, bucket.sent, bucket.returned);
-                len += 1;
-                total_sent = total_sent.saturating_add(bucket.sent);
-                total_returned = total_returned.saturating_add(bucket.returned);
-            }
-        }
-        let active = &mut active[..len];
-        active.sort_unstable_by_key(|(slot, ..)| *slot);
-
-        let is_starved = |sent: u32, returned: u32| -> bool {
-            if sent == 0 {
-                return false;
-            }
-            if sent >= params.min_loopbacks_for_rate {
-                (f64::from(returned) / f64::from(sent)) < params.min_return_rate
-            } else {
-                returned == 0
-            }
-        };
-
-        let mut clearing_slot = active.last()?.0;
-        for &(slot, sent, returned) in active.iter() {
-            total_sent = total_sent.saturating_sub(sent);
-            total_returned = total_returned.saturating_sub(returned);
-            if !is_starved(total_sent, total_returned) {
-                clearing_slot = slot;
-                break;
-            }
-        }
-
-        let expiry_slot = clearing_slot.saturating_add(LOOPBACK_BUCKETS as u64);
-        let nanos = u128::from(expiry_slot).saturating_mul(self.bucket_width.as_nanos());
+    /// Start of the bucket `ahead` buckets after the one holding `now`: the instants at which the
+    /// oldest bucket in the window expires.
+    pub(super) fn slot_start_at(&self, now: std::time::Instant, ahead: u64) -> Option<std::time::Instant> {
+        let slot = self.slot_of(now).saturating_add(ahead);
+        let nanos = u128::from(slot).saturating_mul(self.bucket_width.as_nanos());
         let secs = u64::try_from(nanos / 1_000_000_000).ok()?;
-        let subsec_nanos = (nanos % 1_000_000_000) as u32;
-        self.epoch.checked_add(std::time::Duration::new(secs, subsec_nanos))
+        self.epoch
+            .checked_add(std::time::Duration::new(secs, (nanos % 1_000_000_000) as u32))
     }
 }

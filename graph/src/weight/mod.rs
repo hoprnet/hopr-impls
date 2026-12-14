@@ -15,13 +15,13 @@ pub use link::{
     DEFAULT_UNMEASURED_LATENCY_SCORE, LatencyScoringParams, MAX_INTERMEDIATE_LATENCY_WINDOW,
     PROBE_SUCCESS_AVERAGING_WINDOW, TransportLinkMeasurement,
 };
-use loopback::LoopbackWindow;
+#[cfg(test)]
+use loopback::LOOPBACK_BUCKET_WIDTH;
 pub use loopback::{
     DEFAULT_MIN_LOOPBACK_RETURN_RATE, DEFAULT_MIN_LOOPBACKS_FOR_RATE, LOOPBACK_WINDOW, MAX_LOOPBACK_WINDOW,
     MIN_LOOPBACK_WINDOW, StarvationParams, validate_loopback_window,
 };
-#[cfg(test)]
-use loopback::{LOOPBACK_BUCKET_WIDTH, LOOPBACK_BUCKETS};
+use loopback::{LOOPBACK_BUCKETS, LoopbackWindow};
 
 /// Observations related to a specific peer in the network.
 #[derive(Debug, Copy, Clone, Default, PartialEq)]
@@ -167,7 +167,7 @@ impl EdgeObservableWrite for Observations {
                 self.intermediate_mut().record_surb_round_trips(expected, observed);
             }
             EdgeWeightType::ImmediateProtocolConformance { num_packets, num_acks } => {
-                if num_packets == 0 {
+                if num_packets == 0 && num_acks == 0 {
                     // An empty flush carries no conformance evidence; decaying on it would erode a
                     // failing ack rate back to unobserved.
                     self.restamp_starved();
@@ -175,13 +175,15 @@ impl EdgeObservableWrite for Observations {
                 }
                 let imm = self.immediate_mut();
                 let packets = num_packets as f64;
-                let acks = num_acks.min(num_packets) as f64;
+                // The transport flushes sent packets and received ACKs independently, so a report may
+                // carry ACKs for packets counted in another one; `ack_rate` clamps the ratio.
+                let acks = num_acks as f64;
                 let mut carried_sent = imm.messages_sent * ACK_DECAY;
                 let mut carried_acks = imm.acks_received * ACK_DECAY;
                 // Cap historical inertia to the geometric steady-state multiple of the current
                 // report so a high-volume burst cannot mask sustained low-volume silence.
                 let max_carried = packets * (ACK_DECAY / (1.0 - ACK_DECAY));
-                if carried_sent > max_carried && carried_sent > 0.0 {
+                if packets > 0.0 && carried_sent > max_carried && carried_sent > 0.0 {
                     let scale = max_carried / carried_sent;
                     carried_sent = max_carried;
                     carried_acks *= scale;
@@ -399,6 +401,8 @@ pub struct TransportIntermediates {
     balance: Option<hopr_api::graph::traits::Balance>,
     /// Delivery observed from real SURB traffic rather than from probes.
     surb: WindowedRatio<SURB_BUCKETS>,
+    /// The instant `surb`'s buckets are counted from, which the window does not expose.
+    surb_epoch: std::time::Instant,
     /// Highest delivery ratio this edge has reached, and when it was last raised.
     ///
     /// The absolute ratio is not a delivery rate: `expected` counts SURBs *minted*, and the
@@ -438,6 +442,7 @@ impl Default for TransportIntermediates {
             latency_jointly_inferred: false,
             balance: None,
             surb: WindowedRatio::new(SURB_BUCKET_WIDTH, now),
+            surb_epoch: now,
             surb_peak: None,
             surb_collapse: SurbCollapseState::Clear,
             loopback: LoopbackWindow::new(now),
@@ -495,9 +500,27 @@ impl TransportIntermediates {
         if !self.relay_starved_at(now) {
             return None;
         }
-        self.loopback
-            .starvation_expiry_at(now, self.starvation)
-            .or_else(|| now.checked_add(self.surb.window()))
+        // The verdict only changes when a bucket of either window ages out, so the first of those
+        // instants at which the combined verdict clears is the deadline.
+        let surb_width = self.surb.window() / SURB_BUCKETS as u32;
+        let mut boundaries: Vec<_> = (1..=SURB_BUCKETS as u64)
+            .filter_map(|k| {
+                let slot = u64::try_from(
+                    now.saturating_duration_since(self.surb_epoch).as_nanos() / surb_width.as_nanos().max(1),
+                )
+                .ok()?
+                .saturating_add(k);
+                self.surb_epoch
+                    .checked_add(surb_width.checked_mul(u32::try_from(slot).ok()?)?)
+            })
+            .chain((1..=LOOPBACK_BUCKETS as u64).filter_map(|k| self.loopback.slot_start_at(now, k)))
+            .collect();
+        boundaries.sort_unstable();
+        boundaries
+            .iter()
+            .copied()
+            .find(|&at| !self.relay_starved_at(at))
+            .or_else(|| boundaries.last().copied())
     }
 
     /// [`EdgeLinkObservable::average_probe_rate`] against a caller-supplied clock.
@@ -569,10 +592,9 @@ impl TransportIntermediates {
     }
 
     pub(crate) fn has_surb_anomaly_at(&self, now: std::time::Instant) -> bool {
-        self.surb_collapse == SurbCollapseState::Unconfirmed
-            || self
-                .surb_delivery_rate_at(now)
-                .is_some_and(|rate| rate < SURB_HEALTHY_FLOOR)
+        // The latch only counts while SURB evidence is live: once it ages out, nothing says the edge is failing.
+        self.surb_delivery_rate_at(now)
+            .is_some_and(|rate| self.surb_collapse == SurbCollapseState::Unconfirmed || rate < SURB_HEALTHY_FLOOR)
     }
 
     /// The share of loopbacks over this edge that returned in the last [`LOOPBACK_WINDOW`], or `None`
@@ -1208,6 +1230,7 @@ mod tests {
             latency_jointly_inferred: false,
             balance: None,
             surb: WindowedRatio::new(TEST_SLICE, epoch),
+            surb_epoch: epoch,
             surb_peak: None,
             surb_collapse: SurbCollapseState::Clear,
             loopback: LoopbackWindow::new(epoch),
@@ -2390,6 +2413,7 @@ mod loopback_window_tests {
         let epoch = Instant::now();
         let mut m = TransportIntermediates {
             surb: WindowedRatio::new(Duration::from_millis(20), epoch),
+            surb_epoch: epoch,
             loopback: LoopbackWindow::new(epoch),
             ..TransportIntermediates::default()
         };
@@ -2512,6 +2536,7 @@ mod starvation_params_tests {
         let mut inter = TransportIntermediates {
             loopback: LoopbackWindow::new(base),
             surb: WindowedRatio::new(SURB_BUCKET_WIDTH, base),
+            surb_epoch: base,
             ..TransportIntermediates::default()
         };
 
@@ -2612,6 +2637,115 @@ mod starvation_params_tests {
         assert!(
             score_t60 > 0.5,
             "immediate link score must not be held at 0.0 past t=60, got {score_t60}"
+        );
+    }
+
+    /// An intermediate stream whose loopback and SURB windows are counted from `base`.
+    fn aligned_at(base: std::time::Instant) -> TransportIntermediates {
+        TransportIntermediates {
+            loopback: LoopbackWindow::new(base),
+            surb: WindowedRatio::new(SURB_BUCKET_WIDTH, base),
+            surb_epoch: base,
+            ..TransportIntermediates::default()
+        }
+    }
+
+    #[test]
+    fn acks_reported_in_a_later_flush_than_their_packets_should_be_credited() {
+        let ack_rate = |obs: &Observations| obs.immediate_qos().and_then(|i| i.ack_rate());
+        let mut obs = Observations::default();
+
+        obs.record(EdgeWeightType::ImmediateProtocolConformance {
+            num_packets: 10,
+            num_acks: 0,
+        });
+        assert_eq!(ack_rate(&obs), Some(0.0));
+
+        obs.record(EdgeWeightType::ImmediateProtocolConformance {
+            num_packets: 0,
+            num_acks: 10,
+        });
+        assert_eq!(
+            ack_rate(&obs),
+            Some(1.0),
+            "ten ACKs for ten packets must count although they arrived in another flush"
+        );
+
+        let before = obs;
+        obs.record(EdgeWeightType::ImmediateProtocolConformance {
+            num_packets: 0,
+            num_acks: 0,
+        });
+        assert_eq!(ack_rate(&obs), ack_rate(&before), "an empty report is no evidence");
+    }
+
+    #[test]
+    fn acks_exceeding_the_packets_of_their_flush_should_still_be_credited() {
+        let mut obs = Observations::default();
+        obs.record(EdgeWeightType::ImmediateProtocolConformance {
+            num_packets: 10,
+            num_acks: 0,
+        });
+        obs.record(EdgeWeightType::ImmediateProtocolConformance {
+            num_packets: 2,
+            num_acks: 10,
+        });
+        let rate = obs.immediate_qos().and_then(|i| i.ack_rate()).expect("sampled");
+        assert!(rate > 0.5, "the late ACKs must lift the rate, got {rate}");
+    }
+
+    #[test]
+    fn starvation_deadline_should_follow_the_surb_window_not_unrelated_updates() {
+        let base = std::time::Instant::now();
+        let mut inter = aligned_at(base);
+        inter.record_surb_round_trips_at(10, 0, base);
+
+        let t24 = base + std::time::Duration::from_secs(24);
+        assert_eq!(inter.starvation_expiry_at(base), Some(t24));
+        assert_eq!(
+            inter.starvation_expiry_at(base + std::time::Duration::from_secs(20)),
+            Some(t24),
+            "re-reading later must not push the deadline past the SURB evidence"
+        );
+        assert!(!inter.relay_starved_at(t24));
+    }
+
+    #[test]
+    fn starvation_deadline_should_wait_for_the_surb_evidence_when_the_loop_ages_out_first() {
+        let base = std::time::Instant::now();
+        let mut inter = aligned_at(base);
+        inter.loopback.record_at(false, base);
+        let t54 = base + std::time::Duration::from_secs(54);
+        inter.record_surb_round_trips_at(10, 0, t54);
+        assert!(inter.relay_starved_at(t54));
+
+        let expiry = inter.starvation_expiry_at(t54).expect("starved");
+        assert!(
+            inter.relay_starved_at(base + std::time::Duration::from_secs(65)),
+            "the failed SURBs still starve the edge after the loop aged out"
+        );
+        assert_eq!(expiry, base + std::time::Duration::from_secs(78));
+        assert!(!inter.relay_starved_at(expiry));
+    }
+
+    #[test]
+    fn unconfirmed_anomaly_should_expire_with_its_surb_evidence() {
+        let base = std::time::Instant::now();
+        let mut inter = aligned_at(base);
+        for sec in (0..=14).step_by(2) {
+            inter.record_surb_round_trips_at(20, 20, base + std::time::Duration::from_secs(sec));
+        }
+        for sec in [16, 18] {
+            inter.record_surb_round_trips_at(20, 0, base + std::time::Duration::from_secs(sec));
+        }
+        assert_eq!(inter.surb_collapse, SurbCollapseState::Unconfirmed);
+        assert!(inter.has_surb_anomaly_at(base + std::time::Duration::from_secs(18)));
+
+        let t60 = base + std::time::Duration::from_secs(60);
+        assert_eq!(inter.surb_delivery_rate_at(t60), None);
+        assert!(
+            !inter.has_surb_anomaly_at(t60),
+            "without live SURB evidence the latched collapse must not drive probe priority"
         );
     }
 }
