@@ -14,7 +14,7 @@ use blokli_client::api::types::TransactionStatus;
 use hex_literal::hex;
 use hopr_api::{
     ComponentState,
-    chain::ChainWriteChannelOperations,
+    chain::{ChainReceipt, ChainWriteChannelOperations},
     node::ComponentStatusReporter,
     types::{
         crypto::prelude::{ChainKeypair, Keypair, OffchainKeypair},
@@ -24,6 +24,7 @@ use hopr_api::{
 };
 use hopr_chain_connector::{
     BlockchainConnectorConfig, HeadStallConfig, WriteStallConfig, create_trustless_hopr_blokli_connector,
+    errors::ConnectorError,
     testing::{BlokliTestClient, BlokliTestStateBuilder, FullStateEmulator},
 };
 
@@ -113,15 +114,16 @@ impl Drop for Silence {
 }
 
 /// Opens a channel to `peer` and waits for the write to resolve either way.
-async fn open_and_wait<C>(connector: &C, peer: &Address) -> bool
+///
+/// Returns the typed result rather than collapsing every failure to a bare `bool`: a write held
+/// back by the write-health gate before it ever reaches tracking and a genuine tracking timeout are
+/// both failures, but they are not the same failure, and a test asserting one must not silently
+/// accept the other instead.
+async fn open_and_wait<C>(connector: &C, peer: &Address) -> Result<ChainReceipt, C::Error>
 where
     C: ChainWriteChannelOperations,
-    C::Error: std::fmt::Debug,
 {
-    match connector.open_channel(peer, 10.into()).await {
-        Ok(receipt) => receipt.await.is_ok(),
-        Err(_) => false,
-    }
+    connector.open_channel(peer, 10.into()).await?.await
 }
 
 /// Blokli stops tracking the writes of a node that is otherwise healthy. After several writes in a row
@@ -147,17 +149,34 @@ async fn connector_should_report_degraded_when_writes_keep_timing_out() -> anyho
     );
 
     let _silence = Silence::start(&chain.client);
-    for peer in chain.peers.iter().take(6) {
+    let mut peers = chain.peers.iter();
+    // The default threshold is three: each of these must be a genuine tracking timeout, admitted
+    // normally and failing only once its own tracking gives up, not held back by the gate, which
+    // only starts refusing writes once the connector is already degraded.
+    for peer in peers.by_ref().take(3) {
+        let outcome = open_and_wait(&connector, peer).await;
         anyhow::ensure!(
-            !open_and_wait(&connector, peer).await,
+            !matches!(outcome, Err(ConnectorError::InvalidState(_))),
+            "must be a tracking timeout, not an admission gate error, got {outcome:?}"
+        );
+        anyhow::ensure!(
+            outcome.is_err(),
             "the write must have timed out while the chain is silent"
         );
     }
 
     assert!(
         connector.component_status().is_degraded(),
-        "six writes in a row timed out while reads kept working, so the chain must be reported as degraded, got {}",
+        "three writes in a row timed out while reads kept working, so the chain must be reported as degraded, got {}",
         connector.component_status()
+    );
+
+    // A write attempted while already degraded is a different failure: held back by the gate
+    // before it ever reaches tracking, not a new timeout.
+    let gated = open_and_wait(&connector, peers.next().expect("a peer")).await;
+    assert!(
+        matches!(gated, Err(ConnectorError::InvalidState(_))),
+        "a write attempted while already degraded must be held back by the gate, got {gated:?}"
     );
     Ok(())
 }
@@ -187,7 +206,7 @@ async fn connector_should_recover_when_a_write_gets_an_answer_after_the_hold() -
 
     let silence = Silence::start(&chain.client);
     for peer in peers.by_ref().take(3) {
-        open_and_wait(&connector, peer).await;
+        let _ = open_and_wait(&connector, peer).await;
     }
     anyhow::ensure!(
         connector.component_status().is_degraded(),
@@ -207,13 +226,13 @@ async fn connector_should_recover_when_a_write_gets_an_answer_after_the_hold() -
 
     let probe = peers.next().expect("a peer");
     assert!(
-        open_and_wait(&connector, probe).await,
+        open_and_wait(&connector, probe).await.is_ok(),
         "the chain answers again, so the probe write must confirm"
     );
 
     let _silence = Silence::start(&chain.client);
     for peer in peers.by_ref().take(2) {
-        open_and_wait(&connector, peer).await;
+        let _ = open_and_wait(&connector, peer).await;
     }
     assert!(
         connector.component_status().is_ready(),
@@ -246,7 +265,7 @@ async fn connector_should_admit_only_one_of_two_writes_racing_for_the_probe() ->
     let mut peers = chain.peers.iter();
 
     let silence = Silence::start(&chain.client);
-    open_and_wait(&connector, peers.next().expect("a peer")).await;
+    let _ = open_and_wait(&connector, peers.next().expect("a peer")).await;
     drop(silence);
     anyhow::ensure!(
         connector.component_status().is_degraded(),
@@ -304,7 +323,7 @@ async fn connector_should_stay_ready_below_the_stall_threshold() -> anyhow::Resu
 
     let _silence = Silence::start(&chain.client);
     for peer in chain.peers.iter().take(2) {
-        open_and_wait(&connector, peer).await;
+        let _ = open_and_wait(&connector, peer).await;
     }
 
     assert!(
@@ -345,7 +364,7 @@ async fn connector_should_name_the_writes_while_the_head_advances_and_the_head_o
     };
     let _silence = Silence::start(&chain.client);
     for peer in chain.peers.iter().take(3) {
-        open_and_wait(&connector, peer).await;
+        let _ = open_and_wait(&connector, peer).await;
     }
     let status = connector.component_status().to_string();
     anyhow::ensure!(

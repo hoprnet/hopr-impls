@@ -112,8 +112,9 @@ async fn connector_should_report_degraded_when_the_head_stops_advancing() -> any
         "the head did not move for longer than the stall time, so the chain must be degraded, got {status}"
     );
     assert!(
-        status.to_string().contains("head"),
-        "the reason must name the head, got {status}"
+        status.to_string().contains("stuck at block"),
+        "the fixture's head answers but never advances, so the reason must say it is stuck, not merely \
+         unreadable (both mention \"head\"), got {status}"
     );
     assert_eq!(connector.component_state(), ComponentState::Degraded);
     Ok(())
