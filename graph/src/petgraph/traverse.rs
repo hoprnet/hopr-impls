@@ -323,11 +323,25 @@ impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
             let me_idx = inner.indices.get_by_left(&self.me).copied();
             let exit_idx = exit_key.and_then(|k| inner.indices.get_by_left(&k).copied());
 
+            // The start is exempt from exclusion, but a scoped continuation starting at a relay must
+            // not run when that relay has since become affiliated with the exit (strict search only).
+            if scoped_exit.is_some()
+                && !relaxed
+                && let Some(ex) = exit_idx
+                && *start != ex
+                && Some(*start) != me_idx
+                && inner.nodes_affiliated(*start, ex, &self.affiliation)
+            {
+                search.outcome = "no_eligible_paths";
+                return Default::default();
+            }
+
             let initial_value = value_fn.initial_value();
             let min_value = value_fn.min_value();
             let value_fn = value_fn.into_value_fn();
 
-            let excluded = if self.affiliation.enabled {
+            // A scoped exit is kept out of relay slots even with affiliation disabled.
+            let excluded = if self.affiliation.enabled || scoped_exit.is_some() {
                 let mut excl = match exit_idx {
                     Some(ex) => {
                         // Relaxation drops the Safe/subnet checks, never the exit's own exclusion.
@@ -478,7 +492,8 @@ impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
             let min_value = value_fn.min_value();
             let value_fn = value_fn.into_value_fn();
 
-            let excluded = if self.affiliation.enabled {
+            // A scoped exit is kept out of relay slots even with affiliation disabled.
+            let excluded = if self.affiliation.enabled || scoped_exit.is_some() {
                 let mut excl = match exit_idx {
                     Some(ex) => {
                         // Relaxation drops the Safe/subnet checks, never the exit's own exclusion.

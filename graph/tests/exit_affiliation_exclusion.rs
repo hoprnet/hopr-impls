@@ -476,3 +476,123 @@ fn relaxed_phase2_prefix_search_should_still_exclude_scoped_exit_from_relay_slot
     );
     Ok(())
 }
+
+fn scoped_continuation_net(affiliation: AffiliationConfig) -> anyhow::Result<Net> {
+    let net = Net::from_json_with_affiliation(
+        r#"{
+          "me": "me",
+          "ticket_face_value": 100,
+          "edges": [
+            { "from": "relay", "to": "me", "connected": true, "latency_ms": 15, "balance": 100000, "relayed_ms": 20 }
+          ],
+          "nodes": ["exit"]
+        }"#,
+        affiliation,
+    )?;
+    net.set_affiliation("exit", NodeAffiliation::default().with_safe(addr(7)));
+    net.set_affiliation("relay", NodeAffiliation::default().with_safe(addr(7)));
+    Ok(net)
+}
+
+fn scoped_continuation_len(net: &Net, ctx: SearchContext) -> usize {
+    let value_fn = EdgeValueFn::returning(
+        std::num::NonZeroUsize::new(1).expect("non-zero"),
+        DEFAULT_EDGE_PENALTY,
+        DEFAULT_MIN_ACK_RATE,
+        Some(100u64.into()),
+    );
+    with_search_context(ctx, || {
+        net.graph
+            .simple_paths(&net.key("relay"), &net.key("me"), 1, None, value_fn)
+    })
+    .len()
+}
+
+#[test]
+fn scoped_continuation_should_recheck_first_relay_affiliation_with_exit_under_hard_exclusion() -> anyhow::Result<()> {
+    let hard = AffiliationConfig {
+        fallback_when_exhausted: false,
+        ..AffiliationConfig::default()
+    };
+    let net = scoped_continuation_net(hard)?;
+    let scoped = || SearchContext::new(next_selection_id(), "return").with_exit(net.key("exit"));
+
+    assert_eq!(
+        scoped_continuation_len(&net, scoped()),
+        0,
+        "a first relay that now shares the exit's Safe must yield no continuation"
+    );
+    assert_eq!(
+        scoped_continuation_len(&net, scoped().with_relaxed_affiliation()),
+        1,
+        "relaxed search keeps the continuation"
+    );
+
+    let disabled = AffiliationConfig { enabled: false, ..hard };
+    let net = scoped_continuation_net(disabled)?;
+    assert_eq!(
+        scoped_continuation_len(
+            &net,
+            SearchContext::new(next_selection_id(), "return").with_exit(net.key("exit"))
+        ),
+        1,
+        "disabled affiliation keeps the continuation"
+    );
+
+    // Unaffiliated first relay is unaffected.
+    let net = scoped_continuation_net(hard)?;
+    net.set_affiliation("relay", NodeAffiliation::default().with_safe(addr(8)));
+    assert_eq!(
+        scoped_continuation_len(
+            &net,
+            SearchContext::new(next_selection_id(), "return").with_exit(net.key("exit"))
+        ),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn scoped_exit_should_stay_out_of_relay_slots_when_affiliation_is_disabled() -> anyhow::Result<()> {
+    let cfg = AffiliationConfig {
+        enabled: false,
+        ..AffiliationConfig::default()
+    };
+    let net = Net::from_json_with_affiliation(
+        r#"{
+          "me": "me",
+          "ticket_face_value": 100,
+          "edges": [
+            { "from": "me", "to": "exit",  "connected": true, "latency_ms": 5,  "balance": 100000, "relayed_ms": 5 },
+            { "from": "me", "to": "relay", "connected": true, "latency_ms": 15, "balance": 100000, "relayed_ms": 20 },
+            { "from": "exit",  "to": "dest", "balance": 100000, "relayed_ms": 5 },
+            { "from": "relay", "to": "dest", "balance": 100000, "relayed_ms": 20 }
+          ]
+        }"#,
+        cfg,
+    )?;
+    let ctx = || SearchContext::new(next_selection_id(), "phase2").with_exit(net.key("exit"));
+    let vf = |n: usize| {
+        EdgeValueFn::forward_without_self_loopback(
+            std::num::NonZeroUsize::new(n).expect("non-zero"),
+            DEFAULT_EDGE_PENALTY,
+            DEFAULT_MIN_ACK_RATE,
+            Some(100u64.into()),
+        )
+    };
+    let names = |found: Vec<(Vec<hopr_api::OffchainPublicKey>, _, _)>| -> Vec<Vec<String>> {
+        found
+            .into_iter()
+            .map(|(p, ..)| p.iter().map(|k| net.name(k)).collect())
+            .collect()
+    };
+
+    let from = with_search_context(ctx(), || net.graph.simple_paths_from(&net.key("me"), 1, Some(1), vf(2)));
+    assert_eq!(names(from), vec![vec!["relay".to_string()]]);
+
+    let to = with_search_context(ctx(), || {
+        net.graph.simple_paths(&net.key("me"), &net.key("dest"), 2, None, vf(2))
+    });
+    assert_eq!(names(to), vec![vec!["relay".to_string()]]);
+    Ok(())
+}
