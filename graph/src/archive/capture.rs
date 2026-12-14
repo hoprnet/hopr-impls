@@ -3,50 +3,24 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use hopr_api::{OffchainPublicKey, graph::traits::EdgeObservableRead};
+use hopr_api::OffchainPublicKey;
 use petgraph::{
     graph::NodeIndex,
     visit::{EdgeRef, IntoEdgeReferences},
 };
-use serde::Serialize;
 
 use super::row::{ArchiveEdge, ArchiveNode};
 use crate::{ChannelGraph, Observations, petgraph::diagnostics::observe};
 
-/// Which edges an archive carries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Selection {
-    /// Every edge of the graph.
-    Full,
-    /// Every edge incident to this node, plus every edge updated at or after `since`.
-    ///
-    /// `since` is the `captured_at` of the previous archive. A `since` later than the clock reads now, as
-    /// after a clock step backward, yields a full archive.
-    Delta { since: Duration },
-}
-
-/// Whether an archive holds the whole graph or only the edges selected by a watermark.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ArchiveKind {
-    /// Every edge and node of the graph.
-    Full,
-    /// The edges incident to this node and the edges updated since a watermark, with their endpoints.
-    Delta,
-}
-
-/// A captured view of the graph, ready to encode. Nodes and edges are in a deterministic order.
+/// A captured view of the whole graph, ready to encode. Nodes and edges are in a deterministic order.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct GraphArchive {
-    pub kind: ArchiveKind,
     /// Wall clock at capture, as time since the Unix epoch.
     pub captured_at: Duration,
-    /// The watermark of a delta archive.
-    pub since: Option<Duration>,
     /// The node the graph belongs to.
     pub me: OffchainPublicKey,
-    /// Whether the graph holds `me`; without it no edge counts as local.
+    /// Whether the graph holds `me`.
     pub local_node_present: bool,
     /// Decimal token base units.
     pub ticket_face_value: Option<String>,
@@ -54,55 +28,35 @@ pub struct GraphArchive {
     pub edge_penalty: f64,
     /// The graph's acknowledgement floor, below which the data path rejects an edge.
     pub min_ack_rate: f64,
-    /// Totals of the whole graph, so a consumer of deltas can notice drift.
-    pub graph_node_count: usize,
-    pub graph_edge_count: usize,
-    /// The nodes the edges refer to, by `n`, in key order.
+    /// Every node the graph has, by `n`, in key order.
     pub nodes: Vec<ArchiveNode>,
-    /// The selected edges, in `(src, dst)` order.
+    /// Every edge of the graph, in `(src, dst)` order.
     pub edges: Vec<ArchiveEdge>,
 }
 
 impl ChannelGraph {
-    /// Captures the graph for an archive.
+    /// Captures the whole graph for an archive.
     ///
-    /// Reads the ticket face value, then takes the graph's read lock for one pass that copies only the
-    /// selected edges, and builds the rows after releasing it. This is the sequence of the sampled reporter,
-    /// and the two locks are never held together. The read is synchronous: run it off the async executor.
-    ///
-    /// A delta selects by update time. An edge that has never recorded a measurement has an update time of
-    /// zero, so only a local edge or a full archive carries it. A backward clock step smaller than the
-    /// interval between archives can also hide an update from the next delta until the next full archive.
-    pub fn archive(&self, selection: Selection) -> GraphArchive {
+    /// Reads the ticket face value, then takes the graph's read lock for one pass that copies every edge, and
+    /// builds the rows after releasing it. This is the sequence of the sampled reporter, and the two locks are
+    /// never held together. The read is synchronous: run it off the async executor. The lock is held for about
+    /// half a microsecond per edge, so a graph of 400,000 edges blocks writers for about 190 ms.
+    pub fn archive(&self) -> GraphArchive {
         let face = *self.ticket_face_value.read();
         let inner = self.inner.read();
         let captured_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-        let since = match selection {
-            Selection::Delta { since } if since <= captured_at => Some(since),
-            Selection::Delta { .. } | Selection::Full => None,
-        };
         let me = inner.indices.get_by_left(&self.me).copied();
 
         let picked: Vec<(NodeIndex, NodeIndex, Observations)> = inner
             .graph
             .edge_references()
-            .filter(|edge| {
-                since.is_none_or(|since| {
-                    Some(edge.source()) == me || Some(edge.target()) == me || edge.weight().last_update() >= since
-                })
-            })
             .map(|edge| (edge.source(), edge.target(), *edge.weight()))
             .collect();
-        let mut wanted: HashSet<NodeIndex> = picked.iter().flat_map(|(src, dst, _)| [*src, *dst]).collect();
-        wanted.extend(me);
-        if since.is_none() {
-            // The nodes the graph has, not its vertices: `remove_node` leaves an emptied vertex behind to
-            // hold its slot, and a key that is added again gets a new vertex.
-            wanted.extend(inner.indices.right_values().copied());
-        }
+        // The nodes the graph has, not its vertices: `remove_node` leaves an emptied vertex behind to hold its
+        // slot, and a key that is added again gets a new vertex.
+        let wanted: HashSet<NodeIndex> = inner.indices.right_values().copied().collect();
         let mut keys: Vec<(NodeIndex, OffchainPublicKey)> =
             wanted.into_iter().map(|index| (index, inner.graph[index])).collect();
-        let (graph_node_count, graph_edge_count) = (inner.indices.len(), inner.graph.edge_count());
         drop(inner);
 
         keys.sort_by(|(_, left), (_, right)| AsRef::<[u8]>::as_ref(left).cmp(AsRef::<[u8]>::as_ref(right)));
@@ -115,7 +69,7 @@ impl ChannelGraph {
                 key: key.to_string(),
             })
             .collect();
-        // Every endpoint of a picked edge is in `wanted`, so each lookup in `position` succeeds.
+        // An edge never joins a removed node: `remove_node` drops its edges, so each endpoint is in `position`.
         // Consumed, so each copied `Observations` is freed as its row is built instead of living beside every row.
         let mut edges: Vec<ArchiveEdge> = picked
             .into_iter()
@@ -129,16 +83,12 @@ impl ChannelGraph {
         edges.sort_by_key(|edge| (edge.src, edge.dst));
 
         GraphArchive {
-            kind: since.map_or(ArchiveKind::Full, |_| ArchiveKind::Delta),
             captured_at,
-            since,
             me: self.me,
             local_node_present: me.is_some(),
             ticket_face_value: face.map(|value| value.to_string()),
             edge_penalty: self.edge_penalty,
             min_ack_rate: self.min_ack_rate,
-            graph_node_count,
-            graph_edge_count,
             nodes,
             edges,
         }
