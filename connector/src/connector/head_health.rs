@@ -213,10 +213,7 @@ mod tests {
             None,
             "the new connection gets a fresh clock"
         );
-        assert_eq!(
-            health.stall_at(after_start + STALL),
-            Some(HeadStall::Stuck(100))
-        );
+        assert_eq!(health.stall_at(after_start + STALL), Some(HeadStall::Stuck(100)));
     }
 
     #[test]
