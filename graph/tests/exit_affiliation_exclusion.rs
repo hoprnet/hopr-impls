@@ -464,9 +464,7 @@ fn relaxed_phase2_prefix_search_should_still_exclude_scoped_exit_from_relay_slot
     let ctx = SearchContext::new(next_selection_id(), "phase2")
         .with_exit(net.key("exit"))
         .with_relaxed_affiliation();
-    let found = with_search_context(ctx, || {
-        net.graph.simple_paths_from(&net.key("me"), 1, Some(1), value_fn)
-    });
+    let found = with_search_context(ctx, || net.graph.simple_paths_from(&net.key("me"), 1, None, value_fn));
     let names: Vec<Vec<String>> = found
         .into_iter()
         .map(|(p, ..)| p.iter().map(|k| net.name(k)).collect())
