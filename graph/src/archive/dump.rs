@@ -13,7 +13,7 @@ use hopr_utils::runtime::prelude::spawn_blocking;
 use humantime_serde::re::humantime;
 use parking_lot::Mutex;
 
-use super::{GraphArchive, Selection};
+use super::GraphArchive;
 use crate::ChannelGraph;
 
 /// Environment variable naming the file a periodic archive is written to. Unset, empty or blank means no dump.
@@ -34,12 +34,11 @@ pub const MAX_FREQUENCY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Where and how often to write the archive, as read from the environment.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct DumpConfig {
+pub(crate) struct DumpConfig {
     /// The file to write. `None` disables the dump.
-    pub path: Option<PathBuf>,
+    pub(crate) path: Option<PathBuf>,
     /// The time between two dumps.
-    pub interval: Duration,
+    pub(crate) interval: Duration,
 }
 
 /// A value of the dump environment that cannot be used.
@@ -66,7 +65,7 @@ impl DumpConfig {
     /// Fails when a path is set and the frequency is set to a value that is not UTF-8, not a duration, or
     /// outside [`MIN_FREQUENCY`] to [`MAX_FREQUENCY`]. Without a path nothing is dumped, so the frequency is not
     /// checked. An unset, empty or blank variable is never an error.
-    pub fn from_env() -> Result<Self, DumpConfigError> {
+    pub(crate) fn from_env() -> Result<Self, DumpConfigError> {
         Self::from_vars(std::env::var_os(PATH_VAR), std::env::var_os(FREQUENCY_VAR))
     }
 
@@ -132,7 +131,7 @@ pub(crate) struct DumpStats {
 /// the temporary file. Writers in one process take turns, because they share the temporary name; separate
 /// processes must not write one path. A relative `path` is resolved against the working directory at each call.
 pub(crate) fn write_dump(graph: &ChannelGraph, path: &Path) -> std::io::Result<DumpStats> {
-    let archive = graph.archive(Selection::Full);
+    let archive = graph.archive();
     let _one_writer_at_a_time = WRITERS.lock();
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(".tmp");
@@ -477,8 +476,8 @@ mod tests {
 
         let decoded = lines(&path)?;
         assert_eq!(decoded[0]["record"], "header");
-        assert_eq!(decoded[0]["kind"], "full");
         assert_eq!(decoded[0]["edge_count"], 6);
+        assert_eq!(decoded.iter().filter(|line| line["record"] == "node").count(), 4);
         assert_eq!(decoded.iter().filter(|line| line["record"] == "edge").count(), 6);
         let leftovers: Vec<_> = fs::read_dir(&scratch.0)?.collect::<Result<_, _>>()?;
         assert_eq!(leftovers.len(), 1, "only the dump itself may remain");
