@@ -177,7 +177,7 @@ mod tests {
         });
         let obs = graph.edge(&me, &peer).context("the edge was just created")?;
 
-        let archive = graph.archive(Selection::Full);
+        let archive = graph.archive();
         let sampled = serde_json::to_value(graph.state(None)?)?;
 
         let row = archive
@@ -214,7 +214,7 @@ mod tests {
             obs.record(EdgeWeightType::Immediate(Ok(Duration::from_millis(15))));
             obs.record(EdgeWeightType::Balance(Some(Balance::from(5_000u64))));
         });
-        let archive = graph.archive(Selection::Full);
+        let archive = graph.archive();
         let row = archive.edges.first().context("the archive must hold the edge")?;
 
         let json = serde_json::to_value(&row.observation)?;
@@ -222,37 +222,6 @@ mod tests {
 
         assert_eq!(serde_json::to_value(&read_back)?, json);
         assert_eq!(read_back.balance.as_deref(), Some("5000"));
-        Ok(())
-    }
-
-    #[test]
-    fn archive_should_include_a_remote_edge_when_a_loopback_was_credited_to_it_after_the_watermark()
-    -> anyhow::Result<()> {
-        let (me, relay, exit) = (key(1)?, key(2)?, key(3)?);
-        let graph = ChannelGraph::new(me);
-        graph.add_node(relay);
-        graph.add_node(exit);
-        graph.upsert_edge(&relay, &exit, |obs| obs.record(EdgeWeightType::Connected(true)));
-        let since = graph
-            .edge(&relay, &exit)
-            .context("the edge was just created")?
-            .last_update()
-            + Duration::from_nanos(1);
-        for _ in 0..100_000 {
-            graph.upsert_edge(&relay, &exit, Observations::credit_loopback);
-            if graph.edge(&relay, &exit).context("the edge exists")?.last_update() >= since {
-                break;
-            }
-        }
-
-        let archive = graph.archive(Selection::Delta { since });
-
-        assert_eq!(archive.kind, ArchiveKind::Delta);
-        assert_eq!(
-            archive.edges.len(),
-            1,
-            "a credited loopback changes the edge, and only it"
-        );
         Ok(())
     }
 }

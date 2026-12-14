@@ -13,7 +13,7 @@ use hopr_api::{
 };
 use hopr_network_graph::{
     ChannelGraph,
-    archive::{GraphArchive, SCHEMA_VERSION, Selection},
+    archive::{GraphArchive, SCHEMA_VERSION},
 };
 use serde_json::Value;
 
@@ -62,14 +62,13 @@ fn untagged(line: &Value) -> Value {
 #[test]
 fn encoder_should_rebuild_the_adjacency_when_the_stream_is_decoded() -> anyhow::Result<()> {
     let net = ring()?;
-    let archive = net.graph.archive(Selection::Full);
+    let archive = net.graph.archive();
 
     let decoded = lines(&encode(&archive)?)?;
 
     let header = &decoded[0];
     assert_eq!(header["record"], "header");
     assert_eq!(header["schema_version"], SCHEMA_VERSION);
-    assert_eq!(header["kind"], "full");
     assert_eq!(header["me"], archive.me.to_string());
 
     let nodes = record(&decoded, "node");
@@ -89,7 +88,7 @@ fn encoder_should_rebuild_the_adjacency_when_the_stream_is_decoded() -> anyhow::
 fn encoder_should_rebuild_the_graphs_adjacency_when_node_indices_are_resolved_to_keys() -> anyhow::Result<()> {
     let net = ring()?;
 
-    let decoded = lines(&encode(&net.graph.archive(Selection::Full))?)?;
+    let decoded = lines(&encode(&net.graph.archive())?)?;
 
     let keys: std::collections::HashMap<u64, String> = record(&decoded, "node")
         .iter()
@@ -116,24 +115,24 @@ fn encoder_should_rebuild_the_graphs_adjacency_when_node_indices_are_resolved_to
 }
 
 #[test]
-fn encoder_should_write_the_counts_of_the_lines_that_follow_when_the_archive_is_a_delta() -> anyhow::Result<()> {
+fn encoder_should_write_the_counts_of_the_lines_that_follow_and_no_delta_fields() -> anyhow::Result<()> {
     let net = ring()?;
-    let archive = net.graph.archive(Selection::Delta {
-        since: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?,
-    });
 
-    let decoded = lines(&encode(&archive)?)?;
+    let decoded = lines(&encode(&net.graph.archive())?)?;
 
-    assert_eq!(decoded[0]["kind"], "delta");
-    assert_eq!(decoded[0]["node_count"], record(&decoded, "node").len());
-    assert_eq!(decoded[0]["edge_count"], record(&decoded, "edge").len());
-    assert_eq!(decoded[0]["graph_edge_count"], RING + 2);
+    let header = decoded[0].as_object().context("the header is an object")?;
+    assert_eq!(header["node_count"], record(&decoded, "node").len());
+    assert_eq!(header["edge_count"], record(&decoded, "edge").len());
+    assert_eq!(header["edge_count"], RING + 2);
+    for gone in ["kind", "since_ms", "graph_node_count", "graph_edge_count"] {
+        assert!(!header.contains_key(gone), "a full-only archive has no `{gone}`");
+    }
     Ok(())
 }
 
 #[test]
 fn encoder_should_write_equal_bytes_when_the_same_archive_is_encoded_twice() -> anyhow::Result<()> {
-    let archive = ring()?.graph.archive(Selection::Full);
+    let archive = ring()?.graph.archive();
 
     assert_eq!(encode(&archive)?, encode(&archive)?);
     Ok(())
@@ -143,8 +142,8 @@ fn encoder_should_write_equal_bytes_when_the_same_archive_is_encoded_twice() -> 
 fn encoder_should_write_equal_rows_when_an_unchanged_graph_is_captured_twice() -> anyhow::Result<()> {
     let net = ring()?;
 
-    let first = lines(&encode(&net.graph.archive(Selection::Full))?)?;
-    let second = lines(&encode(&net.graph.archive(Selection::Full))?)?;
+    let first = lines(&encode(&net.graph.archive())?)?;
+    let second = lines(&encode(&net.graph.archive())?)?;
 
     // Only the header carries the capture time.
     assert_eq!(first[1..], second[1..]);
@@ -154,7 +153,7 @@ fn encoder_should_write_equal_rows_when_an_unchanged_graph_is_captured_twice() -
 #[test]
 fn encoder_should_write_a_header_and_the_local_node_when_the_graph_has_no_edges() -> anyhow::Result<()> {
     let me = *OffchainKeypair::from_secret(&[7; 32])?.public();
-    let archive = ChannelGraph::new(me).archive(Selection::Full);
+    let archive = ChannelGraph::new(me).archive();
 
     let decoded = lines(&encode(&archive)?)?;
 
@@ -183,7 +182,7 @@ fn encoder_should_return_an_error_when_the_writer_fails() -> anyhow::Result<()> 
             Ok(())
         }
     }
-    let archive = ring()?.graph.archive(Selection::Full);
+    let archive = ring()?.graph.archive();
 
     for room in [0, 64, 4_096] {
         assert!(
@@ -196,7 +195,7 @@ fn encoder_should_return_an_error_when_the_writer_fails() -> anyhow::Result<()> 
 
 #[test]
 fn encoder_should_not_repeat_a_key_when_it_writes_an_edge() -> anyhow::Result<()> {
-    let archive = ring()?.graph.archive(Selection::Full);
+    let archive = ring()?.graph.archive();
 
     let decoded = lines(&encode(&archive)?)?;
 
@@ -212,7 +211,7 @@ fn encoder_should_not_repeat_a_key_when_it_writes_an_edge() -> anyhow::Result<()
 
 #[test]
 fn encoder_should_write_null_when_a_value_is_not_finite() -> anyhow::Result<()> {
-    let mut archive = ring()?.graph.archive(Selection::Full);
+    let mut archive = ring()?.graph.archive();
     let edge = archive.edges.first_mut().context("the ring has edges")?;
     edge.observation.ack_rate = Some(f64::NAN);
     edge.observation.score = Some(f64::NAN);
@@ -227,7 +226,7 @@ fn encoder_should_write_null_when_a_value_is_not_finite() -> anyhow::Result<()> 
 
 #[test]
 fn encoder_should_keep_every_timestamp_exact_when_it_is_read_as_json() -> anyhow::Result<()> {
-    let archive = ring()?.graph.archive(Selection::Full);
+    let archive = ring()?.graph.archive();
 
     let decoded = lines(&encode(&archive)?)?;
 
