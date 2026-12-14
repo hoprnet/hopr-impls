@@ -530,22 +530,30 @@ fn submit_outcome(
         Ok(Ok(_)) => "accepted",
         Ok(Err(error)) if error.is_refused_before_broadcast() => "refused_before_broadcast",
         Ok(Err(error)) if error.refusal_code().is_some() => "rpc_rejected",
+        // The explicit `Ok(...)` wrap around `submit_and_track_transaction` in the submit closure
+        // means a connection failure from that call lands here, in the inner `Err`, rather than in
+        // the outer one above. Without this check it would be indistinguishable from an actual
+        // submit-phase timeout or 5xx that did reach Blokli.
+        Ok(Err(error)) if error.is_transport_error() => "transport_error",
         Ok(Err(_)) => "unknown",
     }
 }
 
 /// What a submission that did not become a tracked transaction means for the write-health streak.
 ///
-/// Blokli's own RPC rejecting the broadcast (`rpc_rejected`) is an answer: the broadcast pipeline is
-/// alive. A refusal from Blokli's policy or read side (`refused_before_broadcast`) never reaches it,
-/// and that side keeps working even while confirmations are stalled, so it answers nothing. A failure
-/// to read the gas price or the nonce, or any other transport error, never reached Blokli either. A
-/// submission Blokli could not resolve to an accept or a recognized refusal (`unknown`: a submit-phase
-/// timeout or a 5xx) is unanswered, or a Blokli whose submit endpoint keeps failing would stay `Ready`
-/// forever.
+/// Only a tracked confirmation, revert, or failed validation clears the streak (see
+/// [`track_write_health`]): one submission getting an RPC answer says the broadcast pipeline is alive
+/// for that submission, not that the write path as a whole is healthy, and other writes can still be
+/// stuck in tracking at the same time. So `rpc_rejected` answers nothing here; it is still terminal
+/// (see [`submission_is_terminal`]), which releases the probe slot it held without clearing the count.
+/// A refusal from Blokli's policy or read side (`refused_before_broadcast`) never reaches the broadcast
+/// pipeline, and that side keeps working even while confirmations are stalled, so it answers nothing
+/// either. A failure to read the gas price or the nonce, or any other transport error, never reached
+/// Blokli either. A submission Blokli could not resolve to an accept or a recognized refusal
+/// (`unknown`: a submit-phase timeout or a 5xx) is unanswered, or a Blokli whose submit endpoint keeps
+/// failing would stay `Ready` forever.
 fn submission_write_health(outcome: &str) -> Option<bool> {
     match outcome {
-        "rpc_rejected" => Some(true),
         "unknown" => Some(false),
         _ => None,
     }
@@ -1116,7 +1124,35 @@ mod tests {
     }
 
     #[test]
-    fn an_rpc_rejection_is_an_answer_but_a_policy_refusal_is_neither() {
+    fn a_submit_call_that_never_reached_blokli_is_transport_error_not_unknown() {
+        // `submit_and_track_transaction` is wrapped in `Ok(...)` in the submit closure, so a raw
+        // connection failure from that specific call lands in the inner `Err`, not the outer one.
+        for kind in [ErrorKind::NoData, ErrorKind::ParseError] {
+            let outcome = submit_outcome(&failed(kind), false);
+            assert_eq!("transport_error", outcome, "{kind:?}");
+            assert_eq!(
+                None,
+                submission_write_health(outcome),
+                "never reached Blokli, so it answers nothing either way"
+            );
+        }
+
+        // An application-level Blokli error that isn't a recognized refusal did reach Blokli, so it
+        // stays `unknown` and counts as unanswered.
+        let unrecognized = submit_outcome(
+            &failed(ErrorKind::BlokliError {
+                kind: "internal error",
+                code: "SOME_NEW_CODE".into(),
+                message: "m".into(),
+            }),
+            false,
+        );
+        assert_eq!("unknown", unrecognized);
+        assert_eq!(Some(false), submission_write_health(unrecognized));
+    }
+
+    #[test]
+    fn only_tracking_clears_the_streak_a_submit_phase_rpc_rejection_only_releases_the_probe() {
         let refused_before_broadcast = failed(ErrorKind::HoprActionRejected {
             operation: "open_channel".into(),
             reason: "not_allowed".into(),
@@ -1128,10 +1164,15 @@ mod tests {
             submission_write_health(submit_outcome(&refused_before_broadcast, false)),
             "Blokli's policy and read side keep working even while confirmations are stalled"
         );
+        let rpc_rejected = submit_outcome(&rpc_refusal("NONCE_TOO_LOW"), false);
         assert_eq!(
-            Some(true),
-            submission_write_health(submit_outcome(&rpc_refusal("NONCE_TOO_LOW"), false)),
-            "the RPC broadcast pipeline answered"
+            None,
+            submission_write_health(rpc_rejected),
+            "one submission's RPC answer does not mean the write path as a whole is healthy"
+        );
+        assert!(
+            submission_is_terminal(rpc_rejected),
+            "still releases the probe slot it held, instead of waiting for a track result that never comes"
         );
         assert_eq!(
             None,

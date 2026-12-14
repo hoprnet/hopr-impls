@@ -346,27 +346,43 @@ where
     Ok((entries.into_iter().collect(), service_types))
 }
 
-/// Reads the indexed chain head within `deadline` and records it.
+/// How long a single head read may take, independent of [`HeadHealth::poll_interval`]: the two serve
+/// different purposes, and bounding the read by the tick cadence would cancel and misreport a read
+/// that is merely a little slower than the poll interval, even though it is well within the stall
+/// threshold.
+const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Reads the indexed chain head and records it, giving up after [`HEAD_READ_TIMEOUT`].
 ///
-/// A failed or late read records nothing: the head then counts as not advancing, which is what the
-/// stall check needs to see.
-async fn poll_chain_head<C>(client: std::sync::Arc<C>, head_health: std::sync::Arc<HeadHealth>, deadline: Duration)
+/// A failed, late, or unusable read does not move the known block or restart the clock, the same as a
+/// repeated block: the head then counts as not advancing, which is what the stall check needs to see,
+/// and it can still warn once about it.
+async fn poll_chain_head<C>(client: std::sync::Arc<C>, head_health: std::sync::Arc<HeadHealth>)
 where
     C: BlokliQueryClient + Send + Sync + 'static,
 {
     match client
         .query_chain_info()
-        .timeout(futures_time::time::Duration::from(deadline))
+        .timeout(futures_time::time::Duration::from(HEAD_READ_TIMEOUT))
         .await
     {
         Ok(Ok(info)) => match u64::try_from(info.block_number) {
             Ok(block) => head_health.record_head(block),
             // A negative block number is a bad read, not a real head at block 0: counting it would
             // either fake an advance or mask an actual stall behind a block that never happened.
-            Err(_) => tracing::debug!(block_number = info.block_number, "chain head reported a negative block"),
+            Err(_) => {
+                tracing::debug!(block_number = info.block_number, "chain head reported a negative block");
+                head_health.record_unreadable();
+            }
         },
-        Ok(Err(error)) => tracing::debug!(%error, "cannot read the chain head"),
-        Err(_) => tracing::debug!(?deadline, "reading the chain head timed out"),
+        Ok(Err(error)) => {
+            tracing::debug!(%error, "cannot read the chain head");
+            head_health.record_unreadable();
+        }
+        Err(_) => {
+            tracing::debug!(deadline = ?HEAD_READ_TIMEOUT, "reading the chain head timed out");
+            head_health.record_unreadable();
+        }
     }
 }
 
@@ -1112,6 +1128,9 @@ where
                 .map(|_| Ok::<_, SubscriptionError>(SubscribedEventType::HeadCheck));
             let health_checks = futures::stream::select(health_checks, head_ticks);
             let head_client = client.clone();
+            // Guards against piling up concurrent reads when one takes longer than `head_poll_interval`
+            // (bounded independently by `HEAD_READ_TIMEOUT`, see `poll_chain_head`).
+            let head_poll_in_flight = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             #[cfg(feature = "telemetry")]
             let health_checks = (
                 health_checks,
@@ -1189,13 +1208,27 @@ where
                     }
                     update_chain_health(&checked_health, &current, &mut previous_health);
                 }
-                // The head read must not hold up the subscription stream either, and it has its own deadline.
-                if matches!(event_type, Ok(SubscribedEventType::HeadCheck)) {
-                    hopr_utils::runtime::prelude::spawn(poll_chain_head(
-                        head_client.clone(),
-                        head_health.clone(),
-                        head_poll_interval,
-                    ));
+                // The head read must not hold up the subscription stream either, and it has its own
+                // deadline. Disabled, there is nothing worth reading for. In flight, this tick is
+                // skipped rather than piling another read on top of one still running.
+                if matches!(event_type, Ok(SubscribedEventType::HeadCheck))
+                    && head_health.is_enabled()
+                    && head_poll_in_flight
+                        .compare_exchange(
+                            false,
+                            true,
+                            AtomicOrdering::AcqRel,
+                            AtomicOrdering::Acquire,
+                        )
+                        .is_ok()
+                {
+                    let head_poll_in_flight = head_poll_in_flight.clone();
+                    let head_client = head_client.clone();
+                    let head_health = head_health.clone();
+                    hopr_utils::runtime::prelude::spawn(async move {
+                        poll_chain_head(head_client, head_health).await;
+                        head_poll_in_flight.store(false, AtomicOrdering::Release);
+                    });
                 }
                 // The gauge refresh reads the chain and must not hold up the subscription stream.
                 #[cfg(feature = "telemetry")]
@@ -1624,7 +1657,7 @@ pub(crate) mod tests {
         }));
         head_health.start();
 
-        poll_chain_head(std::sync::Arc::new(client), head_health.clone(), Duration::from_secs(1)).await;
+        poll_chain_head(std::sync::Arc::new(client), head_health.clone()).await;
         tokio::time::sleep(Duration::from_millis(1100)).await;
 
         assert_eq!(

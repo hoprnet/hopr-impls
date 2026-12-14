@@ -79,6 +79,11 @@ impl HeadHealth {
         capped.max(MIN_POLL_INTERVAL)
     }
 
+    /// Whether the stall check is enabled at all. When it is not, no head read is worth issuing.
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.cfg.stall_after.is_some()
+    }
+
     /// Starts the stall clock for a head that has not been read yet. A known head keeps its block and
     /// gets a new clock, so a reconnection does not report a stall that ended with the old connection.
     pub(crate) fn start(&self) {
@@ -115,6 +120,26 @@ impl HeadHealth {
             && self.is_stalled_at(*current, now)
         {
             tracing::warn!(block, since = ?current.since, "chain head is not advancing");
+            current.warned = true;
+        }
+    }
+
+    /// Records that this poll's read did not produce a head: a failed read, a timed out one, or one
+    /// that reported a value this connector cannot use (such as a negative block number).
+    ///
+    /// Does not touch the known block or restart the clock: an unreadable read is no progress, the
+    /// same as a repeated block, so it participates in the same stall check and warn-once logic.
+    pub(crate) fn record_unreadable(&self) {
+        self.record_unreadable_at(Instant::now());
+    }
+
+    fn record_unreadable_at(&self, now: Instant) {
+        let mut head = self.head.lock();
+        let Some(current) = head.as_mut() else {
+            return;
+        };
+        if !current.warned && self.is_stalled_at(*current, now) {
+            tracing::warn!(since = ?current.since, "chain head could not be read");
             current.warned = true;
         }
     }
@@ -229,44 +254,42 @@ mod tests {
         assert_eq!(health.stall_at(start + STALL), None);
     }
 
+    #[derive(Clone, Default)]
+    struct Logs(std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>);
+    impl tracing::Subscriber for Logs {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Fields(String);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                    use std::fmt::Write;
+                    write!(&mut self.0, "{}={value:?} ", field.name()).unwrap();
+                }
+            }
+            let mut fields = Fields(String::new());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push((*event.metadata().level(), fields.0));
+        }
+    }
+
     #[test]
     fn head_health_should_warn_once_when_the_head_stalls_and_again_on_a_fresh_stall() {
-        use std::sync::{Arc, Mutex};
-
-        use tracing::{Event, Level, Metadata, Subscriber, field::Visit, span};
-
-        #[derive(Clone, Default)]
-        struct Logs(Arc<Mutex<Vec<(Level, String)>>>);
-        impl Subscriber for Logs {
-            fn enabled(&self, _: &Metadata<'_>) -> bool {
-                true
-            }
-
-            fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
-                span::Id::from_u64(1)
-            }
-
-            fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
-
-            fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
-
-            fn enter(&self, _: &span::Id) {}
-
-            fn exit(&self, _: &span::Id) {}
-
-            fn event(&self, event: &Event<'_>) {
-                struct Fields(String);
-                impl Visit for Fields {
-                    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                        use std::fmt::Write;
-                        write!(&mut self.0, "{}={value:?} ", field.name()).unwrap();
-                    }
-                }
-                let mut fields = Fields(String::new());
-                event.record(&mut fields);
-                self.0.lock().unwrap().push((*event.metadata().level(), fields.0));
-            }
-        }
+        use tracing::Level;
 
         let logs = Logs::default();
         let health = health();
@@ -291,6 +314,40 @@ mod tests {
         assert!(entries[1].1.contains("block=101"));
         assert_eq!(entries[2].0, Level::WARN, "a fresh stall after the recovery");
         assert!(entries[2].1.contains("block=101"));
+    }
+
+    #[test]
+    fn head_health_should_warn_once_when_the_head_cannot_be_read_at_all() {
+        use tracing::Level;
+
+        let logs = Logs::default();
+        let health = health();
+        health.start();
+        let start = Instant::now();
+        tracing::subscriber::with_default(logs.clone(), || {
+            health.record_unreadable_at(start);
+            health.record_unreadable_at(start + STALL - Duration::from_secs(1));
+            health.record_unreadable_at(start + STALL);
+            health.record_unreadable_at(start + STALL + Duration::from_secs(1));
+        });
+
+        let entries = logs.0.lock().unwrap();
+        assert_eq!(
+            entries.len(),
+            1,
+            "a stall that never produces a single successful read must still warn, exactly once: {entries:?}"
+        );
+        assert_eq!(entries[0].0, Level::WARN);
+    }
+
+    #[test]
+    fn head_health_is_enabled_reflects_whether_stall_after_is_set() {
+        let disabled = HeadHealth::new(HeadStallConfig {
+            poll_interval: Duration::from_secs(10),
+            stall_after: None,
+        });
+        assert!(!disabled.is_enabled());
+        assert!(health().is_enabled());
     }
 
     #[test]

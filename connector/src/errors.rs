@@ -124,6 +124,30 @@ impl ConnectorError {
         matches!(self.client_error_kind(), Some(ErrorKind::Timeout))
     }
 
+    /// Whether this error means no coherent response came back from Blokli, so it says nothing
+    /// about whether Blokli itself is answering.
+    ///
+    /// A raw connection failure, a malformed URL, or a GraphQL transport fault never reached
+    /// Blokli's submit endpoint. A response that arrived but could not be parsed, carried no
+    /// data, or carried a GraphQL-level error is treated the same way: Blokli was reached by
+    /// something, but not by a call this client can resolve to an accept or a recognized
+    /// refusal, so it would be wrong to count it as a stuck write the same as an actual submit
+    /// timeout or 5xx.
+    pub(crate) fn is_transport_error(&self) -> bool {
+        matches!(
+            self.client_error_kind(),
+            Some(
+                ErrorKind::Reqwest(_)
+                    | ErrorKind::Cynic(_)
+                    | ErrorKind::UrlParse(_)
+                    | ErrorKind::Serialization(_)
+                    | ErrorKind::GraphQLError(_)
+                    | ErrorKind::ParseError
+                    | ErrorKind::NoData
+            )
+        )
+    }
+
     /// Returns how the transaction tracking of this write failed, if it did.
     ///
     /// A tracking timeout is reported as such and is not a chain failure: Blokli stopped
