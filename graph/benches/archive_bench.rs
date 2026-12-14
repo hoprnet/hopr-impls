@@ -7,7 +7,7 @@
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use hopr_api::{
@@ -18,7 +18,7 @@ use hopr_api::{
     },
     types::crypto::prelude::Keypair,
 };
-use hopr_network_graph::{ChannelGraph, Observations, archive::Selection};
+use hopr_network_graph::{ChannelGraph, Observations};
 
 const RUNS: usize = 30;
 
@@ -135,15 +135,11 @@ fn main() {
         } else {
             RUNS
         };
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
 
         let full = timed(runs, || {
-            std::hint::black_box(graph.archive(Selection::Full));
+            std::hint::black_box(graph.archive());
         });
-        let local_only = timed(runs, || {
-            std::hint::black_box(graph.archive(Selection::Delta { since: now }));
-        });
-        let archive = graph.archive(Selection::Full);
+        let archive = graph.archive();
         let encode = timed(runs, || {
             archive.write_ndjson(&mut std::io::sink()).expect("a sink never fails");
         });
@@ -156,7 +152,7 @@ fn main() {
         let idle = writer_waits(&graph, &keys, || thread::sleep(Duration::from_millis(300)));
         let during_full = writer_waits(&graph, &keys, || {
             for _ in 0..runs {
-                std::hint::black_box(graph.archive(Selection::Full));
+                std::hint::black_box(graph.archive());
             }
         });
 
@@ -169,7 +165,6 @@ fn main() {
                 "ndjson_bytes": bytes.len(),
                 "ndjson_bytes_per_edge": bytes.len() / archive.edges.len().max(1),
                 "capture_full": summary(full),
-                "capture_local_only": summary(local_only),
                 "encode_to_sink": summary(encode),
                 "writer_wait_idle": summary(idle),
                 "writer_wait_during_full_capture": summary(during_full),

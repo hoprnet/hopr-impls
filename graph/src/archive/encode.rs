@@ -3,7 +3,7 @@ use std::io::Write;
 use serde::Serialize;
 
 use super::{
-    capture::{ArchiveKind, GraphArchive},
+    capture::GraphArchive,
     row::{ArchiveEdge, ArchiveNode},
 };
 
@@ -22,16 +22,12 @@ enum Line<'a> {
 #[derive(Serialize)]
 struct Header<'a> {
     schema_version: u8,
-    kind: ArchiveKind,
     me: String,
     collected_at_ms: u64,
-    since_ms: Option<u64>,
     local_node_present: bool,
     ticket_face_value: &'a Option<String>,
     edge_penalty: f64,
     min_ack_rate: f64,
-    graph_node_count: usize,
-    graph_edge_count: usize,
     node_count: usize,
     edge_count: usize,
 }
@@ -59,16 +55,12 @@ impl GraphArchive {
     pub fn write_ndjson(&self, writer: &mut impl Write) -> std::io::Result<()> {
         let header = Header {
             schema_version: SCHEMA_VERSION,
-            kind: self.kind,
             me: self.me.to_string(),
             collected_at_ms: millis(self.captured_at),
-            since_ms: self.since.map(millis),
             local_node_present: self.local_node_present,
             ticket_face_value: &self.ticket_face_value,
             edge_penalty: self.edge_penalty,
             min_ack_rate: self.min_ack_rate,
-            graph_node_count: self.graph_node_count,
-            graph_edge_count: self.graph_edge_count,
             node_count: self.nodes.len(),
             edge_count: self.edges.len(),
         };
