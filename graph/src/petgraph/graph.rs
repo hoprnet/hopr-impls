@@ -1245,10 +1245,6 @@ mod tests {
                 ..LatencyScoringParams::default()
             },
             LatencyScoringParams {
-                no_latency_data_floor: -0.1,
-                ..LatencyScoringParams::default()
-            },
-            LatencyScoringParams {
                 intermediate_latency_window: 0,
                 ..LatencyScoringParams::default()
             },
@@ -1267,12 +1263,11 @@ mod tests {
             );
         }
 
-        // Custom parameters drive half-score, unmeasured score, no-latency floor, and window size.
+        // Custom parameters drive half-score, unmeasured score, and window size.
         let cfg = ChannelGraphConfig {
             latency: LatencyScoringParams {
                 half_score_ms: 50.0,
                 unmeasured_latency_score: 0.3,
-                no_latency_data_floor: 0.2,
                 intermediate_latency_window: 2,
             },
             ..ChannelGraphConfig::default()
@@ -1319,12 +1314,6 @@ mod tests {
             .edge(&b, &a)
             .and_then(|o| o.intermediate_qos().and_then(|q| q.average_latency()));
         assert_eq!(min_after_eviction, Some(std::time::Duration::from_millis(80)));
-
-        // 4. Failed immediate probe with no timing uses configured no_latency_data_floor (0.2)
-        // once a credited probe rate is positive; a failed probe alone has rate 0.0 -> score 0.0.
-        let mut link = crate::weight::TransportLinkMeasurement::default();
-        link.record(Ok(std::time::Duration::from_millis(100)));
-        assert!((link.score().unwrap() - 0.5).abs() < 1e-9);
 
         Ok(())
     }

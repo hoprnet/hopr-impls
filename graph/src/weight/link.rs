@@ -20,7 +20,7 @@ pub struct TransportLinkMeasurement {
     /// Recorded probe outcomes, successful or not. The EMA cannot express "no samples yet":
     /// an all-failed stream holds exactly `0.0`, the same as its initial value.
     samples: u64,
-    /// Latency curve and no-timing floor parameters inherited from [`ChannelGraphConfig`].
+    /// Latency curve parameters inherited from [`ChannelGraphConfig`].
     latency: LatencyScoringParams,
 }
 
@@ -88,7 +88,7 @@ impl EdgeLinkObservable for TransportLinkMeasurement {
         self.average_probe_rate().map(|rate| {
             rate * self
                 .average_latency()
-                .map_or(self.latency.no_latency_data_floor, |d| self.latency.latency_score(d))
+                .map_or(self.latency.unmeasured_latency_score, |d| self.latency.latency_score(d))
         })
     }
 }
@@ -105,9 +105,6 @@ pub const DEFAULT_LATENCY_HALF_SCORE_MS: f64 = 100.0;
 /// (`0.5`), so at equal delivery rate any measured link faster than 100 ms outranks an
 /// unmeasured-latency SURB-only link (the composed score remains `rate * latency_factor`).
 pub const DEFAULT_UNMEASURED_LATENCY_SCORE: f64 = 0.5;
-
-/// Default latency factor for a link whose probes produced no timing at all.
-pub const DEFAULT_NO_LATENCY_DATA_FLOOR: f64 = 0.05;
 
 /// Default window size for the intermediate latency minimum estimator.
 ///
@@ -137,8 +134,6 @@ pub struct LatencyScoringParams {
     /// Latency multiplier for an intermediate edge with delivery evidence (SURBs or un-timed
     /// loopback credits) and no latency measurement on either stream. In `[0, 1]`.
     pub unmeasured_latency_score: f64,
-    /// Latency factor for a link whose probes produced no timing at all. In `[0, 1]`.
-    pub no_latency_data_floor: f64,
     /// Number of recent loopback residual samples kept by the intermediate latency sliding-minimum
     /// estimator. In `1..=MAX_INTERMEDIATE_LATENCY_WINDOW`.
     pub intermediate_latency_window: usize,
@@ -149,7 +144,6 @@ impl Default for LatencyScoringParams {
         Self {
             half_score_ms: DEFAULT_LATENCY_HALF_SCORE_MS,
             unmeasured_latency_score: DEFAULT_UNMEASURED_LATENCY_SCORE,
-            no_latency_data_floor: DEFAULT_NO_LATENCY_DATA_FLOOR,
             intermediate_latency_window: DEFAULT_INTERMEDIATE_LATENCY_WINDOW,
         }
     }
@@ -170,12 +164,6 @@ impl LatencyScoringParams {
                 self.unmeasured_latency_score
             ));
         }
-        if !(0.0..=1.0).contains(&self.no_latency_data_floor) {
-            return Err(format!(
-                "no_latency_data_floor must be in [0, 1], got {}",
-                self.no_latency_data_floor
-            ));
-        }
         if !(1..=MAX_INTERMEDIATE_LATENCY_WINDOW).contains(&self.intermediate_latency_window) {
             return Err(format!(
                 "intermediate_latency_window must be in 1..={MAX_INTERMEDIATE_LATENCY_WINDOW}, got {}",
@@ -188,9 +176,8 @@ impl LatencyScoringParams {
     /// Maps a *measured* latency to its score multiplier in `(0, 1]`.
     ///
     /// Takes a `Duration` rather than an `Option` deliberately. What the absence of a latency costs
-    /// is the caller's decision: a link whose probes never answered earns `no_latency_data_floor`,
-    /// while a SURB-only intermediate edge falls back to immediate latency or
-    /// `unmeasured_latency_score`.
+    /// is the caller's decision: an edge with delivery evidence but no timing falls back to immediate
+    /// latency or `unmeasured_latency_score`.
     pub(super) fn latency_score(&self, latency: std::time::Duration) -> f64 {
         let ms = latency.as_secs_f64() * 1000.0;
         1.0 / (1.0 + ms.max(0.0) / self.half_score_ms)

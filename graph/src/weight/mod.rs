@@ -11,9 +11,8 @@ use hopr_api::graph::{
 use hopr_utils::statistics::WindowedRatio;
 use link::MinLatencyWindow;
 pub use link::{
-    DEFAULT_INTERMEDIATE_LATENCY_WINDOW, DEFAULT_LATENCY_HALF_SCORE_MS, DEFAULT_NO_LATENCY_DATA_FLOOR,
-    DEFAULT_UNMEASURED_LATENCY_SCORE, LatencyScoringParams, MAX_INTERMEDIATE_LATENCY_WINDOW,
-    PROBE_SUCCESS_AVERAGING_WINDOW, TransportLinkMeasurement,
+    DEFAULT_INTERMEDIATE_LATENCY_WINDOW, DEFAULT_LATENCY_HALF_SCORE_MS, DEFAULT_UNMEASURED_LATENCY_SCORE,
+    LatencyScoringParams, MAX_INTERMEDIATE_LATENCY_WINDOW, PROBE_SUCCESS_AVERAGING_WINDOW, TransportLinkMeasurement,
 };
 #[cfg(test)]
 use loopback::LOOPBACK_BUCKET_WIDTH;
@@ -118,9 +117,15 @@ impl Observations {
 
     /// The neighbour ping reads the verdict of the edge's loopback stream; see `relay_starved_at`.
     fn restamp_starved(&mut self) {
-        let now = std::time::Instant::now();
+        self.restamp_starved_at(std::time::Instant::now());
+    }
+
+    fn restamp_starved_at(&mut self, now: std::time::Instant) {
         if let Some(immediate) = self.immediate_probe.as_mut() {
-            immediate.relay_starved_until = self.intermediate_probe.and_then(|i| i.starvation_expiry_at(now));
+            immediate.relay_starved = self
+                .intermediate_probe
+                .map(|i| i.starved_spans_at(now))
+                .unwrap_or_default();
         }
     }
 
@@ -168,8 +173,9 @@ impl Observations {
                 messages_sent: _,
                 acks_received: _,
                 disconnects,
-                relay_starved_until: _,
+                relay_starved: _,
                 last_probe: _,
+                sent_uncapped: _,
             } = stream;
             (stream.probe_samples(), *disconnects)
         });
@@ -238,6 +244,7 @@ impl EdgeObservableWrite for Observations {
                 let acks = num_acks as f64;
                 let mut carried_sent = imm.messages_sent * ACK_DECAY;
                 let mut carried_acks = imm.acks_received * ACK_DECAY;
+                let carried_uncapped = imm.sent_uncapped * ACK_DECAY;
                 // Cap historical inertia to the geometric steady-state multiple of the current
                 // report so a high-volume burst cannot mask sustained low-volume silence.
                 let max_carried = packets * (ACK_DECAY / (1.0 - ACK_DECAY));
@@ -246,8 +253,18 @@ impl EdgeObservableWrite for Observations {
                     carried_sent = max_carried;
                     carried_acks *= scale;
                 }
+                // ACKs beyond this report's own packets are delayed ones, for sends the cap has already
+                // scaled down: they count at the share of the history that survived it, or a few late
+                // ACKs for a large burst would read as full acknowledgment of the capped remainder.
+                let retained = if carried_uncapped > 0.0 {
+                    (carried_sent / carried_uncapped).min(1.0)
+                } else {
+                    1.0
+                };
+                let own_acks = acks.min(packets);
                 imm.messages_sent = carried_sent + packets;
-                imm.acks_received = carried_acks + acks;
+                imm.acks_received = carried_acks + own_acks + (acks - own_acks) * retained;
+                imm.sent_uncapped = carried_uncapped + packets;
             }
         }
 
@@ -269,6 +286,32 @@ const ACK_DECAY: f64 = 0.9;
 /// value function apply its unobserved-edge penalty instead of acting on noise.
 const MIN_ACK_SAMPLE_VOLUME: f64 = 1.0;
 
+/// The stretches of time over which an edge's relay is starved, as known when the verdict was last read.
+///
+/// The verdict changes with no write whenever a bucket of its windows ages out, in either direction:
+/// a relay recovers when its old failures roll out and is starved again when its last return does. One
+/// expiry holds only the first of those, so the next one is kept too. Longer alternations are folded
+/// into the last span, which errs toward starved.
+#[derive(Debug, Copy, Clone, Default, PartialEq)]
+struct StarvedSpans([Option<(std::time::Instant, std::time::Instant)>; 2]);
+
+impl StarvedSpans {
+    fn contains(&self, now: std::time::Instant) -> bool {
+        self.0.iter().flatten().any(|&(from, until)| from <= now && now < until)
+    }
+
+    fn push(&mut self, from: std::time::Instant, until: std::time::Instant) {
+        match self.0.iter_mut().find(|span| span.is_none()) {
+            Some(slot) => *slot = Some((from, until)),
+            None => {
+                if let Some(last) = self.0.last_mut().and_then(Option::as_mut) {
+                    last.1 = until;
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Copy, Clone, Default, PartialEq)]
 pub struct TransportImmediates {
     link: TransportLinkMeasurement,
@@ -279,6 +322,9 @@ pub struct TransportImmediates {
     messages_sent: f64,
     /// Exponentially decayed count of acknowledgements received from this peer.
     acks_received: f64,
+    /// `messages_sent` as it would stand without the history cap, which says how much of the sends a
+    /// late acknowledgement refers to the cap has discounted.
+    sent_uncapped: f64,
     /// How often this edge was recorded as disconnected.
     ///
     /// The state alone cannot say this: a link that dropped and came back before anyone read it looks
@@ -286,13 +332,12 @@ pub struct TransportImmediates {
     /// counts these instead. Interim, like `probe_samples`: hopr-impls#120 removes it once the
     /// interface carries the count.
     disconnects: u64,
-    /// When the edge's intermediate stream last showed that the relay at its end delivers nothing.
+    /// When the edge's intermediate stream shows that the relay at its end delivers nothing.
     ///
     /// The neighbour answers pings whatever it does with relayed packets, so this stream's latency says
     /// nothing about a relay that is starved. The stream cannot see the other one, so the edge stamps
-    /// the verdict here on every record, and it lapses with the window it was read from: this is the
-    /// instant that window ends.
-    relay_starved_until: Option<std::time::Instant>,
+    /// the verdict here on every record, as the spans it holds while the windows it was read from age out.
+    relay_starved: StarvedSpans,
     /// Unix timestamp of the latest direct neighbor probe recorded on this immediate stream
     /// (`Duration::ZERO` until an immediate probe has been recorded). Tracked independently of
     /// `Observations::last_update` so loopback credits on `me -> peer` do not mask stale ping latencies.
@@ -308,7 +353,7 @@ impl TransportImmediates {
     }
 
     fn relay_starved_at(&self, now: std::time::Instant) -> bool {
-        self.relay_starved_until.is_some_and(|until| now < until)
+        self.relay_starved.contains(now)
     }
 
     fn relay_starved(&self) -> bool {
@@ -552,14 +597,13 @@ impl TransportIntermediates {
         self.delivers_at(now) == Some(false)
     }
 
-    /// Exact instant at which current starvation clears as older evidence rolls out, without
-    /// extending the window on unrelated edge updates. Returns `None` when not starved at `now`.
-    pub(crate) fn starvation_expiry_at(&self, now: std::time::Instant) -> Option<std::time::Instant> {
-        if !self.relay_starved_at(now) {
-            return None;
-        }
-        // The verdict only changes when a bucket of either window ages out, so the first of those
-        // instants at which the combined verdict clears is the deadline.
+    /// The stretches from `now` on over which the relay reads starved, without any further update.
+    ///
+    /// The verdict only changes when a bucket of either window ages out, so it is read at each of those
+    /// instants: the first at which a starved edge clears is its deadline, without extending the window
+    /// on unrelated edge updates, and a later one at which a recovered edge is starved again opens the
+    /// next span.
+    fn starved_spans_at(&self, now: std::time::Instant) -> StarvedSpans {
         let surb_width = self.surb.window() / SURB_BUCKETS as u32;
         let mut boundaries: Vec<_> = (1..=SURB_BUCKETS as u64)
             .filter_map(|k| {
@@ -574,11 +618,23 @@ impl TransportIntermediates {
             .chain((1..=LOOPBACK_BUCKETS as u64).filter_map(|k| self.loopback.slot_start_at(now, k)))
             .collect();
         boundaries.sort_unstable();
-        boundaries
-            .iter()
-            .copied()
-            .find(|&at| !self.relay_starved_at(at))
-            .or_else(|| boundaries.last().copied())
+
+        let mut spans = StarvedSpans::default();
+        let mut open = self.relay_starved_at(now).then_some(now);
+        for &at in &boundaries {
+            match (open, self.relay_starved_at(at)) {
+                (Some(from), false) => {
+                    spans.push(from, at);
+                    open = None;
+                }
+                (None, true) => open = Some(at),
+                _ => {}
+            }
+        }
+        if let Some(from) = open {
+            spans.push(from, boundaries.last().copied().unwrap_or(now));
+        }
+        spans
     }
 
     /// [`EdgeLinkObservable::average_probe_rate`] against a caller-supplied clock.
@@ -679,6 +735,11 @@ impl TransportIntermediates {
 
     /// [`Self::record_surb_round_trips`] against a caller-supplied clock.
     pub(crate) fn record_surb_round_trips_at(&mut self, expected: u64, observed: u64, now: std::time::Instant) {
+        // A collapse whose evidence all expired is over; only zero-delivery reports that kept the window
+        // populated continue it.
+        if self.surb.value(now).is_none() {
+            self.surb_collapse = SurbCollapseState::Clear;
+        }
         self.surb.record_expected(expected, now);
         self.surb.record_observed(observed, now);
 
@@ -2448,19 +2509,16 @@ mod loopback_window_tests {
         };
         intermediates.loopback.record_at(false, epoch);
 
-        let initial_expiry = intermediates
-            .starvation_expiry_at(epoch)
-            .expect("failed loopback starves the relay");
-        let later_expiry = intermediates
-            .starvation_expiry_at(epoch + Duration::from_secs(45))
-            .expect("still inside the 60s loopback window");
+        let expiry_at = |now| intermediates.starved_spans_at(now).0[0].map(|(_, until)| until);
+        let initial_expiry = expiry_at(epoch).expect("failed loopback starves the relay");
+        let later_expiry = expiry_at(epoch + Duration::from_secs(45)).expect("still inside the 60s loopback window");
 
         assert_eq!(
             initial_expiry, later_expiry,
             "re-evaluating starvation later must keep the bucket expiry instead of extending another full window"
         );
         assert_eq!(
-            intermediates.starvation_expiry_at(epoch + LOOPBACK_WINDOW),
+            expiry_at(epoch + LOOPBACK_WINDOW),
             None,
             "starvation must lapse once the failing bucket ages out"
         );
@@ -2679,7 +2737,7 @@ mod starvation_params_tests {
         inter.loopback.record_at(true, t55);
         assert!(inter.relay_starved_at(t55));
 
-        let expiry = inter.starvation_expiry_at(t55).expect("starved at t=55");
+        let expiry = inter.starved_spans_at(t55).0[0].expect("starved at t=55").1;
         let t60 = base + std::time::Duration::from_secs(60);
         assert_eq!(
             expiry, t60,
@@ -2688,7 +2746,7 @@ mod starvation_params_tests {
 
         // Stamp immediate stream with the computed expiry and verify score recovers at t=60.
         if let Some(imm) = obs.immediate_probe.as_mut() {
-            imm.relay_starved_until = Some(expiry);
+            imm.relay_starved = StarvedSpans([Some((base, expiry)), None]);
         }
         assert_eq!(obs.score_at(t55), Some(0.0));
         let score_t60 = obs.score_at(t60).expect("healthy score after failures expire");
@@ -2753,15 +2811,98 @@ mod starvation_params_tests {
     }
 
     #[test]
+    fn late_acks_should_be_weighted_like_the_history_cap_weighted_their_packets() {
+        let ack_rate = |obs: &Observations| obs.immediate_qos().and_then(|i| i.ack_rate());
+        let mut obs = Observations::default();
+
+        // A thousand packets, none acknowledged yet.
+        obs.record(EdgeWeightType::ImmediateProtocolConformance {
+            num_packets: 1000,
+            num_acks: 0,
+        });
+        // A quiet flush caps that history to a few packets' worth.
+        obs.record(EdgeWeightType::ImmediateProtocolConformance {
+            num_packets: 1,
+            num_acks: 0,
+        });
+        // Fifty of the thousand come back later, in a flush of their own.
+        obs.record(EdgeWeightType::ImmediateProtocolConformance {
+            num_packets: 0,
+            num_acks: 50,
+        });
+
+        let rate = ack_rate(&obs).expect("sampled");
+        assert!(
+            rate < 0.2,
+            "fifty ACKs for a thousand packets must not read as full acknowledgment, got {rate}"
+        );
+    }
+
+    #[test]
+    fn a_relay_should_read_starved_again_when_its_last_return_ages_out_without_a_write() {
+        let base = std::time::Instant::now();
+        let at = |secs| base + std::time::Duration::from_secs(secs);
+        let mut obs = Observations::with_loopback_params(StarvationParams::default(), LOOPBACK_WINDOW);
+        obs.record(EdgeWeightType::Immediate(Ok(std::time::Duration::from_millis(20))));
+        let inter = obs.intermediate_mut();
+        inter.loopback = LoopbackWindow::new(base);
+        // Ten failures, one return, then one more failure: starved on rate at t=30; once the ten
+        // failures roll out the lone return is a positive witness; once it rolls out, only a failure is left.
+        for _ in 0..10 {
+            inter.loopback.record_at(false, at(0));
+        }
+        inter.loopback.record_at(true, at(10));
+        inter.loopback.record_at(false, at(30));
+        obs.restamp_starved_at(at(30));
+
+        let imm = obs.immediate_qos().expect("immediate stream");
+        assert!(imm.relay_starved_at(at(30)), "starved on the return rate");
+        assert!(
+            !imm.relay_starved_at(at(60)),
+            "the failures rolled out, the return remains"
+        );
+        assert!(
+            imm.relay_starved_at(at(70)),
+            "the return rolled out and only a failure is left: starved again, with no write in between"
+        );
+        assert_eq!(imm.score_at(at(70)), Some(0.0));
+        assert!(!imm.relay_starved_at(at(90)), "the last failure rolled out");
+    }
+
+    #[test]
+    fn an_expired_surb_collapse_should_not_be_revived_by_a_zero_report_after_an_idle_period() {
+        let base = std::time::Instant::now();
+        let mut inter = aligned_at(base);
+        for sec in (0..=14).step_by(2) {
+            inter.record_surb_round_trips_at(20, 20, base + std::time::Duration::from_secs(sec));
+        }
+        for sec in [16, 18] {
+            inter.record_surb_round_trips_at(20, 0, base + std::time::Duration::from_secs(sec));
+        }
+        assert_eq!(inter.surb_collapse, SurbCollapseState::Unconfirmed);
+
+        // Idle until all of it aged out, then a first report that returned nothing.
+        let t60 = base + std::time::Duration::from_secs(60);
+        assert_eq!(inter.surb_delivery_rate_at(t60), None);
+        inter.record_surb_round_trips_at(20, 0, t60);
+        assert_eq!(
+            inter.surb_collapse,
+            SurbCollapseState::Clear,
+            "a collapse whose evidence expired is not an episode this report continues"
+        );
+    }
+
+    #[test]
     fn starvation_deadline_should_follow_the_surb_window_not_unrelated_updates() {
         let base = std::time::Instant::now();
         let mut inter = aligned_at(base);
         inter.record_surb_round_trips_at(10, 0, base);
 
         let t24 = base + std::time::Duration::from_secs(24);
-        assert_eq!(inter.starvation_expiry_at(base), Some(t24));
+        let expiry_at = |now| inter.starved_spans_at(now).0[0].map(|(_, until)| until);
+        assert_eq!(expiry_at(base), Some(t24));
         assert_eq!(
-            inter.starvation_expiry_at(base + std::time::Duration::from_secs(20)),
+            expiry_at(base + std::time::Duration::from_secs(20)),
             Some(t24),
             "re-reading later must not push the deadline past the SURB evidence"
         );
@@ -2777,7 +2918,7 @@ mod starvation_params_tests {
         inter.record_surb_round_trips_at(10, 0, t54);
         assert!(inter.relay_starved_at(t54));
 
-        let expiry = inter.starvation_expiry_at(t54).expect("starved");
+        let expiry = inter.starved_spans_at(t54).0[0].expect("starved").1;
         assert!(
             inter.relay_starved_at(base + std::time::Duration::from_secs(65)),
             "the failed SURBs still starve the edge after the loop aged out"
