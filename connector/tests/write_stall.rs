@@ -13,6 +13,7 @@ use std::time::Duration;
 use blokli_client::api::types::TransactionStatus;
 use hex_literal::hex;
 use hopr_api::{
+    ComponentState,
     chain::ChainWriteChannelOperations,
     node::ComponentStatusReporter,
     types::{
@@ -189,6 +190,7 @@ async fn connector_should_recover_when_a_write_gets_an_answer_after_the_hold() -
         "three timed out writes must degrade the chain, got {}",
         connector.component_status()
     );
+    assert_eq!(connector.component_state(), ComponentState::Degraded);
 
     drop(silence);
     tokio::time::sleep(HOLD + Duration::from_millis(100)).await;
@@ -197,6 +199,7 @@ async fn connector_should_recover_when_a_write_gets_an_answer_after_the_hold() -
         "the report must end after the hold, got {}",
         connector.component_status()
     );
+    assert_eq!(connector.component_state(), ComponentState::Running);
 
     let probe = peers.next().expect("a peer");
     assert!(

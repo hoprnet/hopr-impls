@@ -62,9 +62,10 @@ answers, so this gauge cannot detect one and does not measure head lag.
 ## Operational state
 
 `connector.component_state()` returns the shared `hopr_api::ComponentState`, even without enabling diagnostics. It reads the existing atomic
-chain lifecycle: required live subscriptions operating normally are `Running`; startup, incomplete synchronization and subscription retries
-are `Degraded`; a terminal subscription or connection failure is `Failed`. The existing `component_status()` retains the detailed status and
-reason. No second atomic state is maintained.
+chain lifecycle: required live subscriptions operating normally, with writes getting an answer and the chain head still advancing, are
+`Running`; startup, incomplete synchronization, subscription retries, a stopped chain head or a stalled write path are `Degraded`; a terminal
+subscription or connection failure is `Failed`. The existing `component_status()` retains the detailed status and reason. No second atomic
+state is maintained.
 
 Chain snapshots include the same `component_state`. Operational degradation and failure request analysis independently of snapshot
 completeness, funding and channel observations. A diagnostic timeout does not change the runtime state; an operationally `Running` connector

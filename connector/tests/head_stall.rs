@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use hex_literal::hex;
 use hopr_api::{
+    ComponentState,
     node::ComponentStatusReporter,
     types::{
         crypto::prelude::{ChainKeypair, Keypair, OffchainKeypair},
@@ -114,6 +115,7 @@ async fn connector_should_report_degraded_when_the_head_stops_advancing() -> any
         status.to_string().contains("head"),
         "the reason must name the head, got {status}"
     );
+    assert_eq!(connector.component_state(), ComponentState::Degraded);
     Ok(())
 }
 
@@ -127,6 +129,7 @@ async fn connector_should_recover_when_the_head_advances_again() -> anyhow::Resu
         "the stalled head must degrade the chain, got {}",
         connector.component_status()
     );
+    anyhow::ensure!(connector.component_state() == ComponentState::Degraded);
 
     let _mining = Mining::start(&chain.client);
     tokio::time::sleep(3 * POLL_INTERVAL).await;
@@ -136,6 +139,7 @@ async fn connector_should_recover_when_the_head_advances_again() -> anyhow::Resu
         "a head that advances again clears the report, got {}",
         connector.component_status()
     );
+    assert_eq!(connector.component_state(), ComponentState::Running);
     Ok(())
 }
 

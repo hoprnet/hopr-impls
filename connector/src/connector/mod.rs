@@ -359,7 +359,12 @@ where
         .timeout(futures_time::time::Duration::from(deadline))
         .await
     {
-        Ok(Ok(info)) => head_health.record_head(u64::try_from(info.block_number).unwrap_or_default()),
+        Ok(Ok(info)) => match u64::try_from(info.block_number) {
+            Ok(block) => head_health.record_head(block),
+            // A negative block number is a bad read, not a real head at block 0: counting it would
+            // either fake an advance or mask an actual stall behind a block that never happened.
+            Err(_) => tracing::debug!(block_number = info.block_number, "chain head reported a negative block"),
+        },
         Ok(Err(error)) => tracing::debug!(%error, "cannot read the chain head"),
         Err(_) => tracing::debug!(?deadline, "reading the chain head timed out"),
     }
@@ -1481,11 +1486,12 @@ where
 impl<C, B, P, R> HoprBlockchainConnector<C, B, P, R> {
     /// Current operational state of the connector's live chain workflow.
     ///
-    /// `Running` means the required subscriptions are operational and writes get an answer. `Degraded`
-    /// covers startup, incomplete synchronization, subscription retries, a chain head that stopped
-    /// advancing (see [`HeadStallConfig`]) or a stalled write path (see [`WriteStallConfig`]). `Failed` means a
-    /// required subscription ended or the connection workflow cannot run. Reconnection is required after terminal
-    /// failure. Metadata and cached reads may remain available in that state.
+    /// `Running` means the required subscriptions are operational, writes get an answer, and the chain
+    /// head keeps advancing. `Degraded` covers startup, incomplete synchronization, subscription
+    /// retries, a chain head that stopped advancing (see [`HeadStallConfig`]) or a stalled write path
+    /// (see [`WriteStallConfig`]). `Failed` means a required subscription ended or the connection
+    /// workflow cannot run. Reconnection is required after terminal failure. Metadata and cached reads
+    /// may remain available in that state.
     ///
     /// This reads the existing atomic lifecycle; diagnostic collection errors do not change it.
     /// [`component_status`](hopr_api::node::ComponentStatusReporter::component_status) retains the
@@ -1604,6 +1610,28 @@ pub(crate) mod tests {
         }
         assert_eq!(Duration::from_mins(2), cfg.nonce_gap_tolerance);
         assert!(cfg.nonce_gap_tolerance > blokli_unmined_timeout);
+    }
+
+    #[tokio::test]
+    async fn poll_chain_head_should_ignore_a_negative_block_number_instead_of_recording_block_zero() {
+        let client = BlokliTestStateBuilder::default().build_static_client();
+        client.hidden_state_update(|state| state.chain_info.block_number = -1);
+
+        // `stall_after` has a floor of 1 second (`head_health::MIN_STALL_AFTER`).
+        let head_health = std::sync::Arc::new(HeadHealth::new(HeadStallConfig {
+            poll_interval: Duration::from_millis(10),
+            stall_after: Some(Duration::from_secs(1)),
+        }));
+        head_health.start();
+
+        poll_chain_head(std::sync::Arc::new(client), head_health.clone(), Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+
+        assert_eq!(
+            head_health.stall(),
+            Some(HeadStall::Unreadable),
+            "a negative block number must count as a failed read, not block zero"
+        );
     }
 
     #[rstest]
