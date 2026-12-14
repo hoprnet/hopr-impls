@@ -14,17 +14,22 @@ use parking_lot::Mutex;
 pub struct HeadStallConfig {
     /// How often the indexed head is read from Blokli.
     ///
-    /// Default is 10 seconds, minimum is 100 milliseconds. It is capped at half of `stall_after`, so
-    /// that a head which advances is never reported as stalled between two reads.
+    /// Default is 10 seconds, minimum is 100 milliseconds. It is capped at half of `stall_after`
+    /// (when set), so that a head which advances is never reported as stalled between two reads.
     #[default(Duration::from_secs(10))]
     pub poll_interval: Duration,
     /// How long the head may stay at the same block before the chain is reported as degraded.
     ///
-    /// Default is 1 minute, minimum is 1 second: a shorter value, zero included, is raised to it, so
-    /// the report cannot be switched off by accident. Failed reads count as no progress, and the
-    /// clock starts when the connector connects, so a head that can never be read stalls too.
-    #[default(Duration::from_mins(1))]
-    pub stall_after: Duration,
+    /// Default is 5 minutes, matching Blokli's own indexer-stall alert, so this connector does not
+    /// report a chain degraded before Blokli's own monitoring would. Minimum is 1 second: a shorter
+    /// value, zero included, is raised to it, so an enabled report cannot be switched off by accident.
+    /// Failed reads count as no progress, and the clock starts when the connector connects, so a head
+    /// that can never be read stalls too.
+    ///
+    /// `None` disables the check: the connector never reports a head stall. Use this for a test
+    /// fixture whose simulated chain head does not advance on its own.
+    #[default(Some(Duration::from_mins(5)))]
+    pub stall_after: Option<Duration>,
 }
 
 /// The shortest poll interval; see [`HeadStallConfig::poll_interval`].
@@ -47,6 +52,8 @@ struct Head {
     block: Option<u64>,
     /// When the head last moved to `block`, or when monitoring started while it was unknown.
     since: Instant,
+    /// Whether the stall starting at `since` was already logged.
+    warned: bool,
 }
 
 /// Tracks whether the indexed chain head keeps advancing.
@@ -65,10 +72,11 @@ impl HeadHealth {
     }
 
     pub(crate) fn poll_interval(&self) -> Duration {
-        self.cfg
-            .poll_interval
-            .min(self.stall_after() / 2)
-            .max(MIN_POLL_INTERVAL)
+        let capped = match self.stall_after() {
+            Some(stall_after) => self.cfg.poll_interval.min(stall_after / 2),
+            None => self.cfg.poll_interval,
+        };
+        capped.max(MIN_POLL_INTERVAL)
     }
 
     /// Starts the stall clock for a head that has not been read yet. A known head keeps its block and
@@ -79,6 +87,7 @@ impl HeadHealth {
         *head = Some(Head {
             block: head.and_then(|known| known.block),
             since: now,
+            warned: false,
         });
     }
 
@@ -89,17 +98,24 @@ impl HeadHealth {
 
     fn record_head_at(&self, block: u64, now: Instant) {
         let mut head = self.head.lock();
-        match *head {
-            Some(Head { block: Some(known), .. }) if block <= known => {}
-            previous => {
-                if previous.is_some_and(|known| self.is_stalled_at(known, now)) {
-                    tracing::info!(block, "chain head is advancing again");
-                }
-                *head = Some(Head {
-                    block: Some(block),
-                    since: now,
-                });
+        let is_progress = !matches!(*head, Some(Head { block: Some(known), .. }) if block <= known);
+        if is_progress {
+            if head.is_some_and(|known| self.is_stalled_at(known, now)) {
+                tracing::info!(block, "chain head is advancing again");
             }
+            *head = Some(Head {
+                block: Some(block),
+                since: now,
+                warned: false,
+            });
+            return;
+        }
+        if let Some(current) = head.as_mut()
+            && !current.warned
+            && self.is_stalled_at(*current, now)
+        {
+            tracing::warn!(block, since = ?current.since, "chain head is not advancing");
+            current.warned = true;
         }
     }
 
@@ -116,11 +132,12 @@ impl HeadHealth {
     }
 
     fn is_stalled_at(&self, known: Head, now: Instant) -> bool {
-        now.saturating_duration_since(known.since) >= self.stall_after()
+        self.stall_after()
+            .is_some_and(|stall_after| now.saturating_duration_since(known.since) >= stall_after)
     }
 
-    fn stall_after(&self) -> Duration {
-        self.cfg.stall_after.max(MIN_STALL_AFTER)
+    fn stall_after(&self) -> Option<Duration> {
+        self.cfg.stall_after.map(|stall_after| stall_after.max(MIN_STALL_AFTER))
     }
 }
 
@@ -133,7 +150,7 @@ mod tests {
     fn health() -> HeadHealth {
         HeadHealth::new(HeadStallConfig {
             poll_interval: Duration::from_secs(10),
-            stall_after: STALL,
+            stall_after: Some(STALL),
         })
     }
 
@@ -175,7 +192,7 @@ mod tests {
     fn head_health_should_poll_at_least_twice_per_stall_time() {
         let health = HeadHealth::new(HeadStallConfig {
             poll_interval: Duration::from_secs(120),
-            stall_after: STALL,
+            stall_after: Some(STALL),
         });
 
         assert_eq!(health.poll_interval(), STALL / 2);
@@ -213,6 +230,70 @@ mod tests {
     }
 
     #[test]
+    fn head_health_should_warn_once_when_the_head_stalls_and_again_on_a_fresh_stall() {
+        use std::sync::{Arc, Mutex};
+
+        use tracing::{Event, Level, Metadata, Subscriber, field::Visit, span};
+
+        #[derive(Clone, Default)]
+        struct Logs(Arc<Mutex<Vec<(Level, String)>>>);
+        impl Subscriber for Logs {
+            fn enabled(&self, _: &Metadata<'_>) -> bool {
+                true
+            }
+
+            fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+                span::Id::from_u64(1)
+            }
+
+            fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+
+            fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+
+            fn enter(&self, _: &span::Id) {}
+
+            fn exit(&self, _: &span::Id) {}
+
+            fn event(&self, event: &Event<'_>) {
+                struct Fields(String);
+                impl Visit for Fields {
+                    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                        use std::fmt::Write;
+                        write!(&mut self.0, "{}={value:?} ", field.name()).unwrap();
+                    }
+                }
+                let mut fields = Fields(String::new());
+                event.record(&mut fields);
+                self.0.lock().unwrap().push((*event.metadata().level(), fields.0));
+            }
+        }
+
+        let logs = Logs::default();
+        let health = health();
+        let start = Instant::now();
+        tracing::subscriber::with_default(logs.clone(), || {
+            health.record_head_at(100, start);
+            health.record_head_at(100, start + STALL);
+            health.record_head_at(100, start + STALL + Duration::from_secs(1));
+            health.record_head_at(101, start + STALL * 2);
+            health.record_head_at(101, start + STALL * 3);
+        });
+
+        let entries = logs.0.lock().unwrap();
+        assert_eq!(
+            entries.len(),
+            3,
+            "a repeated poll of the same stall must not warn again: {entries:?}"
+        );
+        assert_eq!(entries[0].0, Level::WARN, "the first stall");
+        assert!(entries[0].1.contains("block=100"));
+        assert_eq!(entries[1].0, Level::INFO, "the recovery");
+        assert!(entries[1].1.contains("block=101"));
+        assert_eq!(entries[2].0, Level::WARN, "a fresh stall after the recovery");
+        assert!(entries[2].1.contains("block=101"));
+    }
+
+    #[test]
     fn head_health_should_ignore_a_head_that_goes_backwards() {
         let health = health();
         let start = Instant::now();
@@ -226,7 +307,7 @@ mod tests {
     fn head_health_should_raise_a_zero_stall_time_to_the_minimum() {
         let health = HeadHealth::new(HeadStallConfig {
             poll_interval: Duration::ZERO,
-            stall_after: Duration::ZERO,
+            stall_after: Some(Duration::ZERO),
         });
         let start = Instant::now();
         health.record_head_at(1, start);
@@ -234,5 +315,31 @@ mod tests {
         assert_eq!(health.stall_at(start), None, "zero must not report a stall at once");
         assert_eq!(health.stall_at(start + MIN_STALL_AFTER), Some(HeadStall::Stuck(1)));
         assert_eq!(health.poll_interval(), MIN_POLL_INTERVAL);
+    }
+
+    #[test]
+    fn head_health_should_never_stall_when_disabled() {
+        let health = HeadHealth::new(HeadStallConfig {
+            poll_interval: Duration::from_secs(10),
+            stall_after: None,
+        });
+        let start = Instant::now();
+        health.start();
+
+        assert_eq!(
+            health.stall_at(start + STALL * 100),
+            None,
+            "a fixture whose simulated head never advances must not be reported degraded"
+        );
+        assert_eq!(
+            health.poll_interval(),
+            Duration::from_secs(10),
+            "with no stall time to cap it against, the configured interval is used as is"
+        );
+    }
+
+    #[test]
+    fn default_stall_after_matches_blokli_own_indexer_stall_alert() {
+        assert_eq!(Some(Duration::from_mins(5)), HeadStallConfig::default().stall_after);
     }
 }

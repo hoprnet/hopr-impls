@@ -256,7 +256,7 @@ async fn connector_should_name_the_writes_while_the_head_advances_and_the_head_o
     let cfg = BlockchainConnectorConfig {
         head_stall: HeadStallConfig {
             poll_interval: Duration::from_millis(100),
-            stall_after: Duration::from_secs(1),
+            stall_after: Some(Duration::from_secs(1)),
         },
         ..Default::default()
     };

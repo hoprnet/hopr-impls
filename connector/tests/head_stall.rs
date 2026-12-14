@@ -61,7 +61,7 @@ async fn connected(
     let cfg = BlockchainConnectorConfig {
         head_stall: HeadStallConfig {
             poll_interval: POLL_INTERVAL,
-            stall_after: STALL_AFTER,
+            stall_after: Some(STALL_AFTER),
         },
         ..Default::default()
     };
@@ -150,6 +150,35 @@ async fn connector_should_stay_ready_while_the_head_keeps_advancing() -> anyhow:
     assert!(
         connector.component_status().is_ready(),
         "the head moves, so the chain is healthy, got {}",
+        connector.component_status()
+    );
+    Ok(())
+}
+
+/// A test fixture whose simulated chain never advances its own block number must not be degraded
+/// just because this check is on; disabling it must keep the connector ready regardless.
+#[tokio::test]
+async fn connector_should_stay_ready_with_a_stuck_head_when_head_stall_is_disabled() -> anyhow::Result<()> {
+    let chain = chain()?;
+    let contracts = hopr_api::types::chain::contract_addresses_for_network("piz-palu-staging")
+        .expect("network contracts")
+        .1;
+    let cfg = BlockchainConnectorConfig {
+        head_stall: HeadStallConfig {
+            poll_interval: POLL_INTERVAL,
+            stall_after: None,
+        },
+        ..Default::default()
+    };
+    let mut connector =
+        create_trustless_hopr_blokli_connector(&chain.me, cfg, chain.client.clone(), chain.module, contracts)?;
+    connector.connect().await?;
+
+    tokio::time::sleep(STALL_AFTER + 3 * POLL_INTERVAL).await;
+
+    assert!(
+        connector.component_status().is_ready(),
+        "a head stuck at one block must not be reported while the check is disabled, got {}",
         connector.component_status()
     );
     Ok(())
