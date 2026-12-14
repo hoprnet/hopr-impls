@@ -30,7 +30,11 @@ use hopr_chain_connector::{
 const PEERS: usize = 8;
 
 /// How long a simulated tracking call waits before it reads the transaction's status.
-const TRACKING_DELAY: Duration = Duration::from_millis(30);
+///
+/// Wide against [`Silence`]'s own flip interval (5 ms, a 60x margin), the same way the head-stall
+/// tests keep a 200-300 ms margin around their poll interval: a busy runner must not let a write
+/// confirm before `Silence` gets a chance to flip its status to timed out.
+const TRACKING_DELAY: Duration = Duration::from_millis(300);
 
 struct Chain {
     client: BlokliTestClient<FullStateEmulator>,
