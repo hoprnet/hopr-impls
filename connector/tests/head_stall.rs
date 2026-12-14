@@ -113,8 +113,8 @@ async fn connector_should_report_degraded_when_the_head_stops_advancing() -> any
     );
     assert!(
         status.to_string().contains("stuck at block"),
-        "the fixture's head answers but never advances, so the reason must say it is stuck, not merely \
-         unreadable (both mention \"head\"), got {status}"
+        "the fixture's head answers but never advances, so the reason must say it is stuck, not merely unreadable \
+         (both mention \"head\"), got {status}"
     );
     assert_eq!(connector.component_state(), ComponentState::Degraded);
     Ok(())
