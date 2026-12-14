@@ -275,7 +275,11 @@ mod tests {
             health.try_admit_at(last + HOLD),
             "a write that never reached a tracked result must not lock the gate shut forever"
         );
-        assert_eq!(1, health.streak.lock().unanswered, "the streak itself is untouched by a release");
+        assert_eq!(
+            1,
+            health.streak.lock().unanswered,
+            "the streak itself is untouched by a release"
+        );
     }
 
     #[test]
