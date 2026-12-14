@@ -1453,4 +1453,57 @@ mod tests {
             "C is signed with the nonce of the chain's pending count, not with the one B used"
         );
     }
+
+    #[tokio::test]
+    async fn a_write_admitted_before_a_stall_is_held_back_but_the_probe_still_goes_out() {
+        use crate::connector::write_health::WriteStallConfig;
+
+        let signer = ChainKeypair::random();
+        let client = std::sync::Arc::new(blokli_client::BlokliTestClient::new(
+            blokli_client::BlokliTestState::default(),
+            |_: &[u8], _: &mut blokli_client::BlokliTestState| Ok(()),
+        ));
+        let write_health = std::sync::Arc::new(WriteHealth::new(WriteStallConfig {
+            threshold: 1,
+            hold: Duration::from_secs(1), // the shortest the connector accepts
+        }));
+        let sequencer = TransactionSequencer::<_, NonceTx>::new(
+            signer,
+            client,
+            Duration::from_hours(1),
+            write_health.clone(),
+        );
+        let wait = Duration::from_secs(10);
+
+        // One unanswered write past the hold admits the probe.
+        write_health.record_unanswered(Admission::Clear);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let probe = write_health.try_admit().expect("admitted as the probe");
+        assert!(matches!(probe, Admission::Probing(_)));
+
+        // An unrelated write with no reservation of its own resolves unanswered right now, which
+        // would make `is_stalled()` true again without touching the probe's own reservation.
+        write_health.record_unanswered(Admission::Clear);
+        assert!(write_health.is_stalled());
+
+        // A write that was admitted while healthy, long before this stall, reaches the front of the
+        // queue only now: it holds no reservation, so it must not go out while the path is stalled.
+        let held_back = sequencer
+            .enqueue_transaction(NonceTx, wait, None, "test", Admission::Clear)
+            .await
+            .expect("enqueued")
+            .await;
+        assert!(
+            matches!(held_back, Err(ConnectorError::InvalidState(_))),
+            "a write with no reservation must be held back while the path is stalled, got {held_back:?}"
+        );
+
+        // The write holding the current probe reservation goes out regardless.
+        sequencer
+            .enqueue_transaction(NonceTx, wait, None, "test", probe)
+            .await
+            .expect("enqueued")
+            .await
+            .expect("the probe itself must still be allowed to go out");
+    }
 }
