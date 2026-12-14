@@ -109,8 +109,8 @@ pub struct EgressControl {
     coverage: Arc<CoverageCounters>,
     wake_neighbors: Arc<Notify>,
     wake_loopbacks: Arc<Notify>,
-    /// Incremented by [`Self::wake_probing`] so active loopback passes rebuild on the next pull
-    /// rather than continuing to consume a stale pre-anomaly candidate order.
+    /// Incremented by [`Self::wake_probing`] so active loopback passes rebuild on the next pull when an
+    /// edge they cross has turned anomalous, rather than continuing to consume a stale candidate order.
     wake_generation: Arc<AtomicU64>,
 }
 
@@ -148,7 +148,8 @@ impl EgressControl {
     }
 
     /// Tells idle probe streams (both neighbor and loopback) to re-examine the graph and
-    /// invalidates any cached loopback pass so fresh SURB anomalies take priority on the next pull.
+    /// invalidates the cached loopback pass when an edge of it turned anomalous, so fresh SURB anomalies
+    /// take priority on the next pull. A wake that turns none leaves the pass where its cursor is.
     ///
     /// The graph is read through `NetworkGraphView`, which has no change notification and gives
     /// the generator no clock, so an idle stream cannot notice on its own that a neighbour
