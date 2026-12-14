@@ -325,10 +325,15 @@ impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
             let min_value = value_fn.min_value();
             let value_fn = value_fn.into_value_fn();
 
-            let excluded = if self.affiliation.enabled && !relaxed {
+            let excluded = if self.affiliation.enabled {
                 let mut excl = match exit_idx {
                     Some(ex) => {
-                        let mut set = inner.affiliated_node_indices(ex, &[*start, end_idx], &self.affiliation);
+                        // Relaxation drops the Safe/subnet checks, never the exit's own exclusion.
+                        let mut set = if relaxed {
+                            HashSet::new()
+                        } else {
+                            inner.affiliated_node_indices(ex, &[*start, end_idx], &self.affiliation)
+                        };
                         if ex != *start && ex != end_idx {
                             set.insert(ex);
                         }
@@ -471,10 +476,15 @@ impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
             let min_value = value_fn.min_value();
             let value_fn = value_fn.into_value_fn();
 
-            let excluded = if self.affiliation.enabled && !relaxed {
+            let excluded = if self.affiliation.enabled {
                 let mut excl = match exit_idx {
                     Some(ex) => {
-                        let mut set = inner.affiliated_node_indices(ex, &[*start], &self.affiliation);
+                        // Relaxation drops the Safe/subnet checks, never the exit's own exclusion.
+                        let mut set = if relaxed {
+                            HashSet::new()
+                        } else {
+                            inner.affiliated_node_indices(ex, &[*start], &self.affiliation)
+                        };
                         if ex != *start {
                             set.insert(ex);
                         }

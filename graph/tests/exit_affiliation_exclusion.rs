@@ -439,3 +439,42 @@ fn affiliation_exclusion_can_be_disabled_via_config() -> anyhow::Result<()> {
     assert_eq!(net.forward("exit", 1).names(), vec![vec!["r_aff"]]);
     Ok(())
 }
+
+#[test]
+fn relaxed_phase2_prefix_search_should_still_exclude_scoped_exit_from_relay_slots() -> anyhow::Result<()> {
+    let net = Net::from_json(
+        r#"{
+          "me": "me",
+          "ticket_face_value": 100,
+          "edges": [
+            { "from": "me", "to": "exit",  "connected": true, "latency_ms": 5,  "balance": 100000, "relayed_ms": 5 },
+            { "from": "me", "to": "r_aff", "connected": true, "latency_ms": 15, "balance": 100000, "relayed_ms": 20 }
+          ]
+        }"#,
+    )?;
+    net.set_affiliation("exit", NodeAffiliation::default().with_safe(addr(7)));
+    net.set_affiliation("r_aff", NodeAffiliation::default().with_safe(addr(7)));
+
+    let value_fn = EdgeValueFn::forward_without_self_loopback(
+        std::num::NonZeroUsize::new(2).expect("non-zero"),
+        DEFAULT_EDGE_PENALTY,
+        DEFAULT_MIN_ACK_RATE,
+        Some(100u64.into()),
+    );
+    let ctx = SearchContext::new(next_selection_id(), "phase2")
+        .with_exit(net.key("exit"))
+        .with_relaxed_affiliation();
+    let found = with_search_context(ctx, || {
+        net.graph.simple_paths_from(&net.key("me"), 1, Some(1), value_fn)
+    });
+    let names: Vec<Vec<String>> = found
+        .into_iter()
+        .map(|(p, _, _)| p.iter().map(|k| net.name(k)).collect())
+        .collect();
+    assert_eq!(
+        names,
+        vec![vec!["r_aff".to_string()]],
+        "the scoped exit must not occupy a relay slot even when affiliation checks are relaxed"
+    );
+    Ok(())
+}
