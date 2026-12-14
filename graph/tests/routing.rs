@@ -422,6 +422,22 @@ fn bounded_simple_paths_should_return_same_set_in_non_deterministic_order_when_b
     Ok(())
 }
 
+/// Whether any two results order the paths they both hold differently.
+///
+/// Comparing whole results would pass for a traversal that sorts every result: different subsets
+/// make different vectors whatever the order. Restricted to the shared paths, a fixed sort order
+/// gives the same sequence every time, so only a traversal that varies the order can differ.
+fn orders_differ_on_shared_paths(results: &[Vec<Vec<String>>]) -> bool {
+    let shared = |from: &[Vec<String>], other: &[Vec<String>]| -> Vec<Vec<String>> {
+        from.iter().filter(|path| other.contains(path)).cloned().collect()
+    };
+    results.iter().enumerate().any(|(i, left)| {
+        results[i + 1..]
+            .iter()
+            .any(|right| shared(left, right) != shared(right, left))
+    })
+}
+
 #[test]
 fn bounded_simple_paths_should_yield_different_subsets_and_orders_on_high_variability_graph() -> anyhow::Result<()> {
     // 16 first hops x 16 second hops = 256 distinct 2-hop paths (> take_count of 100).
@@ -442,9 +458,9 @@ fn bounded_simple_paths_should_yield_different_subsets_and_orders_on_high_variab
     let exit = net.key("exit");
 
     let mut p2p_sets: HashSet<BTreeSet<Vec<String>>> = HashSet::new();
-    let mut p2p_orders: HashSet<Vec<Vec<String>>> = HashSet::new();
+    let mut p2p_orders: Vec<Vec<Vec<String>>> = Vec::new();
     let mut any_dst_sets: HashSet<BTreeSet<Vec<String>>> = HashSet::new();
-    let mut any_dst_orders: HashSet<Vec<Vec<String>>> = HashSet::new();
+    let mut any_dst_orders: Vec<Vec<Vec<String>>> = Vec::new();
 
     for _ in 0..8 {
         let p2p: Vec<Vec<String>> = net
@@ -457,7 +473,7 @@ fn bounded_simple_paths_should_yield_different_subsets_and_orders_on_high_variab
         let p2p_set: BTreeSet<_> = p2p.iter().cloned().collect();
         assert_eq!(p2p_set.len(), 100, "simple_paths must return 100 distinct paths");
         p2p_sets.insert(p2p_set);
-        p2p_orders.insert(p2p);
+        p2p_orders.push(p2p);
 
         let any_dst: Vec<Vec<String>> = net
             .graph
@@ -473,7 +489,7 @@ fn bounded_simple_paths_should_yield_different_subsets_and_orders_on_high_variab
             "simple_paths_from must return 100 distinct paths"
         );
         any_dst_sets.insert(any_dst_set);
-        any_dst_orders.insert(any_dst);
+        any_dst_orders.push(any_dst);
     }
 
     assert!(
@@ -481,7 +497,7 @@ fn bounded_simple_paths_should_yield_different_subsets_and_orders_on_high_variab
         "high-variability simple_paths(take_count=100) must sample different path subsets across calls"
     );
     assert!(
-        p2p_orders.len() > 1,
+        orders_differ_on_shared_paths(&p2p_orders),
         "high-variability simple_paths(take_count=100) must vary path order across calls"
     );
     assert!(
@@ -489,7 +505,7 @@ fn bounded_simple_paths_should_yield_different_subsets_and_orders_on_high_variab
         "high-variability simple_paths_from(take_count=100) must sample different path subsets across calls"
     );
     assert!(
-        any_dst_orders.len() > 1,
+        orders_differ_on_shared_paths(&any_dst_orders),
         "high-variability simple_paths_from(take_count=100) must vary path order across calls"
     );
     Ok(())
@@ -516,7 +532,7 @@ fn bounded_simple_paths_should_randomize_deeper_hops_even_with_single_entry_neig
     let exit = net.key("exit");
 
     let mut seen_sets: HashSet<BTreeSet<Vec<String>>> = HashSet::new();
-    let mut seen_orders: HashSet<Vec<Vec<String>>> = HashSet::new();
+    let mut seen_orders: Vec<Vec<Vec<String>>> = Vec::new();
 
     for _ in 0..8 {
         let paths: Vec<Vec<String>> = net
@@ -529,7 +545,7 @@ fn bounded_simple_paths_should_randomize_deeper_hops_even_with_single_entry_neig
         let set: BTreeSet<_> = paths.iter().cloned().collect();
         assert_eq!(set.len(), 100);
         seen_sets.insert(set);
-        seen_orders.insert(paths);
+        seen_orders.push(paths);
     }
 
     assert!(
@@ -537,7 +553,7 @@ fn bounded_simple_paths_should_randomize_deeper_hops_even_with_single_entry_neig
         "depth-1+ neighbor randomization must produce different 100-path subsets even with a single first hop"
     );
     assert!(
-        seen_orders.len() > 1,
+        orders_differ_on_shared_paths(&seen_orders),
         "depth-1+ neighbor randomization must produce non-deterministic orders"
     );
     Ok(())
@@ -589,7 +605,7 @@ fn bounded_loopback_search_should_yield_different_subsets_and_non_deterministic_
     // High-variability clique: 15 relays -> 15 * 14 = 210 distinct 2-hop loops (> 100).
     let large = build_clique(15)?;
     let mut large_sets: HashSet<BTreeSet<Vec<String>>> = HashSet::new();
-    let mut large_orders: HashSet<Vec<Vec<String>>> = HashSet::new();
+    let mut large_orders: Vec<Vec<Vec<String>>> = Vec::new();
     for _ in 0..8 {
         let loops: Vec<Vec<String>> = large
             .graph
@@ -601,14 +617,14 @@ fn bounded_loopback_search_should_yield_different_subsets_and_non_deterministic_
         let set: BTreeSet<_> = loops.iter().cloned().collect();
         assert_eq!(set.len(), 100);
         large_sets.insert(set);
-        large_orders.insert(loops);
+        large_orders.push(loops);
     }
     assert!(
         large_sets.len() > 1,
         "high-variability simple_loopback_to_self(take_count=100) must yield different subsets across calls"
     );
     assert!(
-        large_orders.len() > 1,
+        orders_differ_on_shared_paths(&large_orders),
         "high-variability simple_loopback_to_self(take_count=100) must vary loop order across calls"
     );
     Ok(())
