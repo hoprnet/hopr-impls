@@ -22,6 +22,8 @@
 #[cfg(feature = "petgraph")]
 pub mod petgraph;
 
+#[cfg(all(feature = "serde", feature = "petgraph"))]
+pub mod archive;
 pub mod correlation;
 #[cfg(feature = "petgraph")]
 mod diagnostics;

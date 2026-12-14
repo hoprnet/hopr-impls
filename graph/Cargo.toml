@@ -82,6 +82,11 @@ name    = "traverse_bench"
 
 [[bench]]
 harness           = false
+name              = "archive_bench"
+required-features = ["serde"]
+
+[[bench]]
+harness           = false
 name              = "dump_contention"
 required-features = ["serde"]
 
