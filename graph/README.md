@@ -94,8 +94,10 @@ The host owns everything outside the stream. It should:
 3. Write each dump to a temporary file in the target directory and rename it, create it with mode 0600 (it maps peer keys to this node's
    channels), and wrap the writer in a buffer or compressor.
 4. Bound retention by file count and total bytes, and log a write failure without propagating it to the node.
-5. Dump a delta at the sampled reporter's cadence and a full dump every 30 minutes. A host that wants one plain file at one interval can use
-   the runner below instead.
+5. Dump a delta at the sampled reporter's cadence and a full dump every 30 minutes, if the host needs more than one file per interval. A
+   full dump is about 440 bytes per edge, and a capture holds the read lock for about 0.5 µs per edge. The runner below does not do this: it
+   writes only full dumps, one file at one interval, so at a large graph choose a longer `HOPR_IMPLS_GRAPH_DUMP_FREQUENCY` (175 MB per dump
+   at 400,000 edges).
 
 ### Periodic dump from the environment
 

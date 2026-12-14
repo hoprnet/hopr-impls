@@ -116,12 +116,13 @@ impl ChannelGraph {
             })
             .collect();
         // Every endpoint of a picked edge is in `wanted`, so each lookup in `position` succeeds.
+        // Consumed, so each copied `Observations` is freed as its row is built instead of living beside every row.
         let mut edges: Vec<ArchiveEdge> = picked
-            .iter()
+            .into_iter()
             .map(|(src, dst, obs)| ArchiveEdge {
-                src: position[src],
-                dst: position[dst],
-                observation: observe(obs),
+                src: position[&src],
+                dst: position[&dst],
+                observation: observe(&obs),
                 extras: obs.archive_extras(),
             })
             .collect();
