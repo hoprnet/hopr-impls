@@ -1128,8 +1128,9 @@ mod tests {
         // `submit_and_track_transaction` is wrapped in `Ok(...)` in the submit closure, so a raw
         // connection failure from that specific call lands in the inner `Err`, not the outer one.
         for kind in [ErrorKind::NoData, ErrorKind::ParseError] {
+            let description = format!("{kind:?}");
             let outcome = submit_outcome(&failed(kind), false);
-            assert_eq!("transport_error", outcome, "{kind:?}");
+            assert_eq!("transport_error", outcome, "{description}");
             assert_eq!(
                 None,
                 submission_write_health(outcome),
