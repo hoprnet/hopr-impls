@@ -107,6 +107,7 @@ fn is_global_ipv6(ip: Ipv6Addr) -> bool {
     let segs = ip.segments();
     let is_nat64_local_use = segs[..3] == [0x0064, 0xff9b, 0x0001]; // 64:ff9b:1::/48 (RFC 8215)
     let is_discard = segs[..4] == [0x0100, 0, 0, 0]; // 100::/64 (RFC 6666)
+    let is_dummy_prefix = segs[..4] == [0x0100, 0, 0, 1]; // 100:0:0:1::/64 (RFC 9780)
     // 2001::/23 (RFC 2928) is not global except for the registry's globally reachable sub-allocations.
     let is_ietf_protocol = segs[0] == 0x2001
         && segs[1] < 0x0200
@@ -128,6 +129,7 @@ fn is_global_ipv6(ip: Ipv6Addr) -> bool {
         || ip.is_unicast_link_local()
         || is_nat64_local_use
         || is_discard
+        || is_dummy_prefix
         || is_ietf_protocol
         || is_documentation
         || is_srv6_sid
@@ -456,6 +458,11 @@ mod tests {
                 "64:ff9b:1::2".parse().unwrap(),
             ),
             ("3fff::1".parse::<Ipv6Addr>().unwrap(), "3fff::2".parse().unwrap()),
+            // IPv6 Dummy Prefix (RFC 9780).
+            (
+                "100:0:0:1::1".parse::<Ipv6Addr>().unwrap(),
+                "100:0:0:1::2".parse().unwrap(),
+            ),
         ] {
             let a = NodeAffiliation::default().with_ipv6_addrs([ip1]);
             let b = NodeAffiliation::default().with_ipv6_addrs([ip2]);
