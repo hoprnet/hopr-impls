@@ -399,6 +399,9 @@ impl NodeAffiliationStore for ChannelGraph {
     }
 
     fn set_node_affiliation(&self, node: &OffchainPublicKey, affiliation: NodeAffiliation) {
+        if affiliation.is_empty() {
+            return self.clear_node_affiliation(node);
+        }
         let mut inner = self.inner.write();
         let idx = if let Some(&idx) = inner.indices.get_by_left(node) {
             idx
@@ -408,11 +411,7 @@ impl NodeAffiliationStore for ChannelGraph {
             inner.claim_slot(node, idx);
             idx
         };
-        if affiliation.is_empty() {
-            inner.affiliations.remove(&idx);
-        } else {
-            inner.affiliations.insert(idx, affiliation);
-        }
+        inner.affiliations.insert(idx, affiliation);
     }
 
     fn clear_node_affiliation(&self, node: &OffchainPublicKey) {
@@ -729,6 +728,30 @@ mod tests {
         let graph = ChannelGraph::new(me);
         assert!(graph.contains_node(&me));
         assert_eq!(graph.node_count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_affiliation_should_not_register_unknown_node_but_keep_existing_one() -> anyhow::Result<()> {
+        let me = pubkey_from(&SECRET_0);
+        let known = pubkey_from(&SECRET_1);
+        let unknown = pubkey_from(&SECRET_2);
+        let graph = ChannelGraph::new(me);
+        graph.add_node(known);
+        let safe = hopr_api::Address::from([3u8; 20]);
+        graph.set_node_affiliation(&known, NodeAffiliation::default().with_safe(safe));
+
+        graph.set_node_affiliation(&unknown, NodeAffiliation::default());
+        assert!(!graph.contains_node(&unknown));
+        assert_eq!(None, graph.path_slot(&unknown));
+        assert_eq!(graph.node_count(), 2);
+
+        graph.set_node_affiliation(&known, NodeAffiliation::default());
+        assert!(graph.contains_node(&known));
+        assert_eq!(None, graph.node_affiliation(&known));
+
+        graph.set_node_affiliation(&unknown, NodeAffiliation::default().with_safe(safe));
+        assert!(graph.contains_node(&unknown), "nonempty updates still auto-register");
         Ok(())
     }
 
