@@ -331,6 +331,9 @@ struct LoopbackPass {
     focus: Option<HashSet<OffchainPublicKey>>,
     /// [`EgressControl::wake_probing`] generation observed when `paths` was built.
     wake_generation: u64,
+    /// Every edge the routes of `paths` cross, and whether it showed a SURB anomaly when last looked at.
+    /// An edge that turns anomalous is the only reason to validate the routes behind the cursor.
+    edge_anomalies: HashMap<(OffchainPublicKey, OffchainPublicKey), bool>,
 }
 
 impl LoopbackPass {
@@ -505,6 +508,12 @@ where
     }
 }
 
+// Full route validations run by `LoopbackProber::carried_anomaly_is_valid` on this thread.
+#[cfg(test)]
+thread_local! {
+    static FUNDING_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Positive floor weight for a loop unvalued by routing (e.g. crossing a starved relay) so it
 /// still receives recovery probes instead of being dropped at weight zero.
 const UNVALUED_RECOVERY_WEIGHT: f64 = 0.05;
@@ -593,8 +602,8 @@ where
         + Sync
         + 'static,
 {
-    /// Returns `true` when any edge of a `ProbeRouting::Looping` route currently shows a SURB anomaly.
-    fn route_has_surb_anomaly(&self, route: &ProbeRouting) -> bool {
+    /// The directed edges of a `ProbeRouting::Looping` route, closing edge included.
+    fn route_edges(&self, route: &ProbeRouting) -> Vec<(OffchainPublicKey, OffchainPublicKey)> {
         let ProbeRouting::Looping((
             DestinationRouting::Forward {
                 forward_options: RoutingOptions::IntermediatePath(path),
@@ -603,7 +612,7 @@ where
             _,
         )) = route
         else {
-            return false;
+            return Vec::new();
         };
         let intermediates: Vec<OffchainPublicKey> = path
             .as_ref()
@@ -613,8 +622,31 @@ where
                 _ => None,
             })
             .collect();
-        loopback_edge_pairs(self.me, &intermediates)
-            .any(|(src, dst)| self.graph.edge(&src, &dst).as_ref().is_some_and(edge_has_surb_anomaly))
+        loopback_edge_pairs(self.me, &intermediates).collect()
+    }
+
+    /// Returns `true` when any edge of a `ProbeRouting::Looping` route currently shows a SURB anomaly.
+    fn route_has_surb_anomaly(&self, route: &ProbeRouting) -> bool {
+        self.route_edges(route)
+            .iter()
+            .any(|(src, dst)| self.graph.edge(src, dst).as_ref().is_some_and(edge_has_surb_anomaly))
+    }
+
+    /// The edges of the current pass that turned anomalous since they were last looked at.
+    fn refresh_edge_anomalies(&mut self) -> HashSet<(OffchainPublicKey, OffchainPublicKey)> {
+        let mut turned = HashSet::new();
+        for (edge, anomalous) in &mut self.pass.edge_anomalies {
+            let now = self
+                .graph
+                .edge(&edge.0, &edge.1)
+                .as_ref()
+                .is_some_and(edge_has_surb_anomaly);
+            if now && !*anomalous {
+                turned.insert(*edge);
+            }
+            *anomalous = now;
+        }
+        turned
     }
 
     /// Validates a carried `ProbeRouting::Looping` route against the current graph topology,
@@ -622,6 +654,8 @@ where
     /// `simple_loopback_to_self`), returning `true` only when it is still routable and at least
     /// one edge shows a SURB anomaly.
     fn carried_anomaly_is_valid(&self, route: &ProbeRouting) -> bool {
+        #[cfg(test)]
+        FUNDING_VALIDATIONS.with(|count| count.set(count.get() + 1));
         let ProbeRouting::Looping((
             DestinationRouting::Forward {
                 forward_options: RoutingOptions::IntermediatePath(path),
@@ -695,11 +729,21 @@ where
             .get(self.pass.cursor)
             .is_some_and(|(head, _)| !self.route_has_surb_anomaly(head))
         {
-            self.pass.paths[self.pass.cursor + 1..]
-                .iter()
-                .filter(|(route, _)| self.carried_anomaly_is_valid(route))
-                .cloned()
-                .collect()
+            // Only routes crossing an edge that turned anomalous need the full validation; a stable pass
+            // just advances its cursor.
+            let turned = self.refresh_edge_anomalies();
+            if turned.is_empty() {
+                Vec::new()
+            } else {
+                self.pass.paths[self.pass.cursor + 1..]
+                    .iter()
+                    .filter(|(route, _)| {
+                        self.route_edges(route).iter().any(|edge| turned.contains(edge))
+                            && self.carried_anomaly_is_valid(route)
+                    })
+                    .cloned()
+                    .collect()
+            }
         } else {
             Vec::new()
         };
@@ -798,6 +842,20 @@ where
 
         self.pass
             .install(paths, evidence, control.focus.as_deref().cloned(), wake_generation);
+        self.pass.edge_anomalies = self
+            .pass
+            .paths
+            .iter()
+            .flat_map(|(route, _)| self.route_edges(route))
+            .map(|edge| {
+                let anomalous = self
+                    .graph
+                    .edge(&edge.0, &edge.1)
+                    .as_ref()
+                    .is_some_and(edge_has_surb_anomaly);
+                (edge, anomalous)
+            })
+            .collect();
     }
 
     /// Weighs a candidate, skipping it only when every edge carries healthy SURB evidence and
@@ -2343,6 +2401,67 @@ mod tests {
         assert!(
             next_covers_collapsed,
             "wake_probing must invalidate the cached pass so the collapsed loop is probed next"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stable_loopback_pass_should_not_revalidate_its_remaining_routes_per_probe() -> anyhow::Result<()> {
+        let me = random_key();
+        let graph = Arc::new(ChannelGraph::new(me));
+
+        // Four disjoint measured 2-hop loops without SURB evidence: every route stays in the pass.
+        let loops: Vec<_> = (0..4).map(|_| (random_key(), random_key())).collect();
+        for (x, y) in &loops {
+            for (src, dst) in [(me, *x), (*x, *y), (*y, me)] {
+                mark_edge_ready(&graph, &src, &dst);
+                graph.upsert_edge(&src, &dst, |obs| {
+                    obs.record(hopr_api::graph::traits::EdgeWeightType::Intermediate(Ok(
+                        Duration::from_millis(25),
+                    )));
+                });
+            }
+        }
+
+        let control = EgressControl::default();
+        let mut prober = LoopbackProber {
+            me,
+            cfg: fast_cfg(),
+            graph: graph.clone(),
+            pass: LoopbackPass::default(),
+            coverage: control.coverage_counters(),
+            wake_generation: control.wake_generation_handle(),
+            recently_probed: HashSet::new(),
+        };
+        let state = control.subscribe().borrow().clone();
+        let validations = || FUNDING_VALIDATIONS.with(std::cell::Cell::get);
+
+        prober.next(&state).context("first loopback")?;
+        prober.next(&state).context("second loopback")?;
+        assert_eq!(
+            validations(),
+            0,
+            "a pass whose routes acquired no anomaly must advance without validating the routes behind the head"
+        );
+
+        // A route behind the head collapses: only now is it validated, and it jumps the queue.
+        let tail = prober.pass.paths[prober.pass.cursor + 1].0.clone();
+        let tail_path = loopback_path(&tail).context("tail is a loopback")?;
+        graph.upsert_edge(&tail_path[0], &tail_path[1], |obs| {
+            obs.record(hopr_api::graph::traits::EdgeWeightType::SurbRoundTrips {
+                expected: 50,
+                observed: 0,
+            });
+        });
+        let next = prober.next(&state).context("anomalous loopback")?;
+        assert_eq!(
+            loopback_path(&next),
+            Some(tail_path),
+            "the collapsed route must be probed next"
+        );
+        assert!(
+            validations() > 0,
+            "the route that acquired an anomaly must be validated"
         );
         Ok(())
     }
