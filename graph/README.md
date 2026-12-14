@@ -46,8 +46,9 @@ Construct via `ChannelGraph::with_config(me, ChannelGraphConfig { ... })` (valid
   non-global IPs; enforces Tor-style pairwise relay distinctness across multi-hop paths; falls back unconstrained with a warning when strict
   exclusion exhausts all paths, or hard-excludes when `fallback_when_exhausted` is `false`). Attach node metadata via
   `NodeAffiliationStore`; split-search callers pass the exit via `correlation::SearchContext::with_exit`. A scoped search never falls back
-  on its own: when strict exclusion exhausts it returns no paths, even with `fallback_when_exhausted`, and the caller must retry the whole
-  query with `SearchContext::with_relaxed_affiliation`. Loopback probing is unaffected.
+  on its own: when strict exclusion exhausts it returns no paths, even with `fallback_when_exhausted`. A caller retries the whole query with
+  `SearchContext::with_relaxed_affiliation` only when `fallback_when_exhausted` is enabled; otherwise it keeps the empty result, because
+  relaxation bypasses the affiliation checks regardless of that flag. Loopback probing is unaffected.
 
 `PROBE_SUCCESS_AVERAGING_WINDOW` (`5`) is the probe success-rate EMA window; callers stopping neighbor probing should wait at least this
 many outcomes.
