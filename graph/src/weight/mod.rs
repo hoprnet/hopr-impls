@@ -735,6 +735,10 @@ impl TransportIntermediates {
 
     /// [`Self::record_surb_round_trips`] against a caller-supplied clock.
     pub(crate) fn record_surb_round_trips_at(&mut self, expected: u64, observed: u64, now: std::time::Instant) {
+        // An empty report carries no round trips, so it is neither a recovery nor a continuation.
+        if expected == 0 && observed == 0 {
+            return;
+        }
         // A collapse whose evidence all expired is over; only zero-delivery reports that kept the window
         // populated continue it.
         if self.surb.value(now).is_none() {
@@ -846,6 +850,9 @@ impl TransportIntermediates {
         // gate, so a relay is displaced by better-scoring peers rather than excluded outright.
         Some(match self.surb_trend_at(now) {
             Some(trend) if trend < SURB_TREND_FLOOR => against_peak * trend,
+            // The recent slices went quiet after a collapse nothing has confirmed: the full window still
+            // holds the healthy history from before it, which must not lift the edge back to full score.
+            None if self.surb_collapse == SurbCollapseState::Unconfirmed => 0.0,
             _ => against_peak,
         })
     }
@@ -868,6 +875,16 @@ impl TransportIntermediates {
         if self.surb_collapse == SurbCollapseState::Unconfirmed {
             self.surb_collapse = SurbCollapseState::ConfirmedByLoopback;
         }
+    }
+
+    /// The latency this edge holds, whether or not its relay is starved.
+    ///
+    /// [`EdgeLinkObservable::average_latency`] withholds it while starved so routing does not read a
+    /// starved relay's ping as its latency; attribution must still see that a measurement exists and
+    /// whether it was isolated, or a starved edge is relabelled and overwritten as if unmeasured.
+    #[cfg_attr(not(feature = "petgraph"), allow(dead_code))]
+    pub(crate) fn stored_latency(&self) -> Option<std::time::Duration> {
+        self.latency_window.min()
     }
 
     /// Whether the current intermediate latency came solely from splitting a multi-hop loopback
@@ -2889,6 +2906,48 @@ mod starvation_params_tests {
             inter.surb_collapse,
             SurbCollapseState::Clear,
             "a collapse whose evidence expired is not an episode this report continues"
+        );
+    }
+
+    fn collapsed_at_t18(base: std::time::Instant) -> TransportIntermediates {
+        let mut inter = aligned_at(base);
+        for sec in (0..=14).step_by(2) {
+            inter.record_surb_round_trips_at(20, 20, base + std::time::Duration::from_secs(sec));
+        }
+        for sec in [16, 18] {
+            inter.record_surb_round_trips_at(20, 0, base + std::time::Duration::from_secs(sec));
+        }
+        assert_eq!(inter.surb_collapse, SurbCollapseState::Unconfirmed);
+        inter
+    }
+
+    #[test]
+    fn an_unconfirmed_collapse_should_keep_discounting_delivery_while_no_new_report_arrives() {
+        let base = std::time::Instant::now();
+        let inter = collapsed_at_t18(base);
+
+        let t22 = base + std::time::Duration::from_secs(22);
+        assert_eq!(inter.surb_trend_at(t22), None, "the recent slices are empty by now");
+        let rate = inter
+            .surb_delivery_rate_at(t22)
+            .expect("full-window evidence is still live");
+        assert!(
+            rate < SURB_HEALTHY_FLOOR,
+            "silence must not lift the pre-collapse history back to full score, got {rate}"
+        );
+        assert!(!inter.has_healthy_surb_evidence_at(t22));
+    }
+
+    #[test]
+    fn an_empty_surb_report_should_not_clear_an_unconfirmed_collapse() {
+        let base = std::time::Instant::now();
+        let mut inter = collapsed_at_t18(base);
+
+        inter.record_surb_round_trips_at(0, 0, base + std::time::Duration::from_secs(22));
+        assert_eq!(
+            inter.surb_collapse,
+            SurbCollapseState::Unconfirmed,
+            "a report that carries no round trips is no evidence of recovery"
         );
     }
 

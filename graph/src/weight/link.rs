@@ -20,7 +20,7 @@ pub struct TransportLinkMeasurement {
     /// Recorded probe outcomes, successful or not. The EMA cannot express "no samples yet":
     /// an all-failed stream holds exactly `0.0`, the same as its initial value.
     samples: u64,
-    /// Latency curve parameters inherited from [`ChannelGraphConfig`].
+    /// Latency curve parameters inherited from the graph's `ChannelGraphConfig`.
     latency: LatencyScoringParams,
 }
 
@@ -119,8 +119,7 @@ pub const MAX_INTERMEDIATE_LATENCY_WINDOW: usize = 32;
 
 /// Parameters controlling how edge latencies are smoothed and mapped to score multipliers.
 ///
-/// Built from [`ChannelGraphConfig::latency`](crate::ChannelGraphConfig::latency) and handed to
-/// every edge the graph creates.
+/// Built from the graph's `ChannelGraphConfig::latency` and handed to every edge the graph creates.
 #[derive(Debug, Copy, Clone, PartialEq)]
 #[cfg_attr(
     feature = "serde",
@@ -180,7 +179,8 @@ impl LatencyScoringParams {
     /// latency or `unmeasured_latency_score`.
     pub(super) fn latency_score(&self, latency: std::time::Duration) -> f64 {
         let ms = latency.as_secs_f64() * 1000.0;
-        1.0 / (1.0 + ms.max(0.0) / self.half_score_ms)
+        // `half / (half + ms)`: the `1 / (1 + ms / half)` form overflows to 0 for a tiny `half_score_ms`.
+        self.half_score_ms / (self.half_score_ms + ms.max(0.0))
     }
 }
 
@@ -227,5 +227,24 @@ impl MinLatencyWindow {
         min_ms
             .is_finite()
             .then(|| std::time::Duration::from_secs_f64(min_ms.max(0.0) / 1000.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latency_score_should_not_overflow_for_the_smallest_valid_half_score() {
+        let params = LatencyScoringParams {
+            half_score_ms: f64::MIN_POSITIVE,
+            ..LatencyScoringParams::default()
+        };
+        assert!(params.validate().is_ok());
+        let score = params.latency_score(std::time::Duration::from_millis(10));
+        assert!(
+            score > 0.0,
+            "a representable score must not collapse to zero, got {score}"
+        );
     }
 }

@@ -335,7 +335,7 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                             .graph
                             .edge_weight(edges[i])
                             .and_then(|w| w.intermediate_qos())
-                            .is_none_or(|q| q.average_latency().is_none() || q.is_latency_jointly_inferred())
+                            .is_none_or(|q| q.stored_latency().is_none() || q.is_latency_jointly_inferred())
                     })
                     .collect();
                 let target_indices: smallvec::SmallVec<[usize; 2]> = if !eligible_interior.is_empty() {
@@ -380,7 +380,7 @@ impl hopr_api::graph::NetworkGraphUpdate for ChannelGraph {
                     if let Some(weight) = inner.graph.edge_weight(edge) {
                         let lat = weight
                             .intermediate_qos()
-                            .and_then(|q| q.average_latency())
+                            .and_then(|q| q.stored_latency())
                             .or_else(|| weight.immediate_qos().and_then(|q| q.average_latency()));
                         if let Some(lat) = lat {
                             known_latency += lat;
@@ -1302,6 +1302,58 @@ mod tests {
         // First edge is credited too: the loop returned over it
         let obs_me_a = graph.edge(&me, &a).context("edge me→a should exist")?;
         assert!(obs_me_a.intermediate_qos().is_some());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn loopback_should_keep_a_starved_edges_measured_latency_out_of_the_joint_split() -> anyhow::Result<()> {
+        use hopr_api::graph::traits::{EdgeObservableWrite, EdgeWeightType};
+
+        let me = pubkey_from(&SECRET_0);
+        let a = pubkey_from(&SECRET_1);
+        let b = pubkey_from(&SECRET_2);
+        let c = pubkey_from(&SECRET_3);
+
+        let graph = ChannelGraph::new(me);
+        graph.add_node(a);
+        graph.add_node(b);
+        graph.add_node(c);
+        graph.add_edge(&me, &a)?;
+        graph.add_edge(&a, &b)?;
+        graph.add_edge(&b, &c)?;
+        graph.add_edge(&c, &me)?;
+
+        // a→b holds an isolated 50 ms measurement, then loses its loops until the relay reads starved,
+        // which hides the latency from `average_latency()` but does not erase it.
+        graph.upsert_edge(&a, &b, |obs| {
+            obs.record(EdgeWeightType::Intermediate(Ok(std::time::Duration::from_millis(50))));
+            for _ in 0..40 {
+                obs.record(EdgeWeightType::Intermediate(Err(())));
+            }
+        });
+        let starved = graph.edge(&a, &b).context("a→b should exist")?;
+        let starved = starved.intermediate_qos().context("a→b should have a stream")?;
+        assert!(
+            starved.relay_starved_at(std::time::Instant::now()),
+            "precondition: a→b is starved"
+        );
+
+        send_loopback(&graph, &[me, a, b, c, me], 300);
+
+        let obs = graph.edge(&a, &b).context("a→b should exist")?;
+        let ab = obs.intermediate_qos().context("a→b should have a stream")?;
+        assert!(
+            !ab.is_latency_jointly_inferred(),
+            "a measured latency must not be relabelled as a joint guess because the relay is starved"
+        );
+        let obs = graph.edge(&b, &c).context("b→c should exist")?;
+        let bc = obs.intermediate_qos().context("b→c should have a stream")?;
+        assert_in_delta!(
+            bc.average_latency().context("latency should be set")?.as_millis(),
+            250,
+            25
+        ); // 300 ms total - 50 ms stored on a→b
 
         Ok(())
     }
