@@ -223,6 +223,69 @@ async fn connector_should_recover_when_a_write_gets_an_answer_after_the_hold() -
     Ok(())
 }
 
+/// Once the hold ends, two writes racing for the probe must not both go out: exactly one is
+/// admitted, the other is held back and stays retryable.
+#[tokio::test]
+async fn connector_should_admit_only_one_of_two_writes_racing_for_the_probe() -> anyhow::Result<()> {
+    const HOLD: Duration = Duration::from_secs(1);
+
+    let chain = chain()?;
+    let contracts = hopr_api::types::chain::contract_addresses_for_network("piz-palu-staging")
+        .expect("network contracts")
+        .1;
+    let cfg = BlockchainConnectorConfig {
+        write_stall: WriteStallConfig {
+            threshold: 1,
+            hold: HOLD,
+        },
+        ..Default::default()
+    };
+    let mut connector =
+        create_trustless_hopr_blokli_connector(&chain.me, cfg, chain.client.clone(), chain.module, contracts)?;
+    connector.connect().await?;
+    let mut peers = chain.peers.iter();
+
+    let silence = Silence::start(&chain.client);
+    open_and_wait(&connector, peers.next().expect("a peer")).await;
+    drop(silence);
+    anyhow::ensure!(
+        connector.component_status().is_degraded(),
+        "one timed out write must degrade the chain at this threshold, got {}",
+        connector.component_status()
+    );
+    tokio::time::sleep(HOLD + Duration::from_millis(100)).await;
+    anyhow::ensure!(
+        connector.component_status().is_ready(),
+        "the report must end after the hold, got {}",
+        connector.component_status()
+    );
+
+    let (probe_a, probe_b) = (peers.next().expect("a peer"), peers.next().expect("a peer"));
+    let (a, b) = tokio::join!(
+        connector.open_channel(probe_a, 10.into()),
+        connector.open_channel(probe_b, 10.into())
+    );
+
+    let outcomes = [a, b];
+    assert_eq!(
+        1,
+        outcomes.iter().filter(|r| r.is_ok()).count(),
+        "exactly one of the two must be admitted as the probe"
+    );
+    assert_eq!(
+        1,
+        outcomes.iter().filter(|r| r.is_err()).count(),
+        "the other must be held back while that probe is outstanding"
+    );
+    for receipt in outcomes.into_iter().flatten() {
+        assert!(
+            receipt.await.is_ok(),
+            "the admitted probe must confirm, since the chain answers again"
+        );
+    }
+    Ok(())
+}
+
 /// Fewer timeouts than the threshold are noise, not a stall.
 #[tokio::test]
 async fn connector_should_stay_ready_below_the_stall_threshold() -> anyhow::Result<()> {
