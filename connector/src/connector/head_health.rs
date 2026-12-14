@@ -204,13 +204,19 @@ mod tests {
         health.record_head_at(100, start);
 
         health.start();
+        // Strictly later than `start()`'s own clock, regardless of clock resolution: the restarted
+        // clock's boundary is at or before `after_start`, so `after_start + STALL` is at or after it.
+        let after_start = Instant::now();
 
         assert_eq!(
-            health.stall_at(start + STALL),
+            health.stall_at(after_start + STALL - Duration::from_millis(1)),
             None,
             "the new connection gets a fresh clock"
         );
-        assert_eq!(health.stall_at(Instant::now() + STALL), Some(HeadStall::Stuck(100)));
+        assert_eq!(
+            health.stall_at(after_start + STALL),
+            Some(HeadStall::Stuck(100))
+        );
     }
 
     #[test]

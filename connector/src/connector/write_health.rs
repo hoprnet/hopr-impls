@@ -29,8 +29,9 @@ use parking_lot::Mutex;
 /// out as well. Any write that gets an answer ends the stall at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, smart_default::SmartDefault)]
 pub struct WriteStallConfig {
-    /// Writes in a row whose tracking timed out, or failed on the transport, before the write path
-    /// counts as stalled.
+    /// Writes in a row with no conclusive answer, whether their tracking timed out, failed on the
+    /// transport, or their submit-phase outcome was neither an accept nor a recognized refusal,
+    /// before the write path counts as stalled.
     ///
     /// Default is 3, minimum is 1.
     #[default(3)]
@@ -95,8 +96,11 @@ impl WriteHealth {
         }
     }
 
-    /// A write was confirmed, reverted, failed validation, or its broadcast rejected by Blokli's RPC:
-    /// the chain answered, so the path works, whichever write holds the current reservation if any.
+    /// A write was confirmed, reverted, or failed validation: a tracked, conclusive outcome, so the
+    /// chain answered and the path works, whichever write holds the current reservation if any. Not
+    /// a submit-phase RPC rejection: that is a recognized refusal from the broadcast pipeline, not
+    /// proof the write path as a whole is healthy, so it does not clear the streak (see
+    /// [`record_unanswered`](Self::record_unanswered)).
     pub(crate) fn record_answered(&self) {
         let before = std::mem::take(&mut *self.streak.lock()).unanswered;
         if before >= self.threshold() {

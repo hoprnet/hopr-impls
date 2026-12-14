@@ -124,28 +124,24 @@ impl ConnectorError {
         matches!(self.client_error_kind(), Some(ErrorKind::Timeout))
     }
 
-    /// Whether this error means no coherent response came back from Blokli, so it says nothing
-    /// about whether Blokli itself is answering.
+    /// Whether this error means no response of any kind came back, so it says nothing about
+    /// whether Blokli itself is answering.
     ///
-    /// A raw connection failure, a malformed URL, or a GraphQL transport fault never reached
-    /// Blokli's submit endpoint. A response that arrived but could not be parsed, carried no
-    /// data, or carried a GraphQL-level error is treated the same way: Blokli was reached by
-    /// something, but not by a call this client can resolve to an accept or a recognized
-    /// refusal, so it would be wrong to count it as a stuck write the same as an actual submit
-    /// timeout or 5xx.
+    /// A malformed URL never leaves the client. A connection failure (refused, reset, DNS, or a
+    /// connect-phase timeout) never reaches a server to answer, with or without a Blokli instance
+    /// behind it. blokli-client never calls `error_for_status`, so these are the only reqwest
+    /// failures this client can produce with no HTTP response at all; every other failure mode,
+    /// including one that arrives disguised as a body read, a decode failure, an empty response,
+    /// or a GraphQL-level error, means *something* answered, even if a load balancer or proxy in
+    /// front of Blokli did and Blokli itself never saw the request. A repeatedly unhealthy edge in
+    /// front of Blokli is exactly the kind of stuck write path this streak exists to catch, so
+    /// those stay counted as unanswered rather than going neutral.
     pub(crate) fn is_transport_error(&self) -> bool {
-        matches!(
-            self.client_error_kind(),
-            Some(
-                ErrorKind::Reqwest(_)
-                    | ErrorKind::Cynic(_)
-                    | ErrorKind::UrlParse(_)
-                    | ErrorKind::Serialization(_)
-                    | ErrorKind::GraphQLError(_)
-                    | ErrorKind::ParseError
-                    | ErrorKind::NoData
-            )
-        )
+        match self.client_error_kind() {
+            Some(ErrorKind::UrlParse(_)) => true,
+            Some(ErrorKind::Reqwest(error)) => error.is_connect(),
+            _ => false,
+        }
     }
 
     /// Returns how the transaction tracking of this write failed, if it did.
@@ -270,12 +266,63 @@ pub(crate) mod test_support {
 mod tests {
     use std::time::Duration;
 
-    use blokli_client::api::types::UnminedReason;
+    use blokli_client::api::{BlokliTransactionClient, types::UnminedReason};
 
     use super::{
         test_support::{client_error, timed_out_error},
         *,
     };
+
+    #[test]
+    fn a_malformed_url_never_leaves_the_client() {
+        let parse_error = "not a url"
+            .parse::<blokli_client::exports::Url>()
+            .expect_err("not a valid url");
+
+        assert!(client_error(ErrorKind::UrlParse(parse_error)).is_transport_error());
+    }
+
+    #[test]
+    fn a_response_however_unusable_is_not_a_transport_error() {
+        for kind in [
+            ErrorKind::NoData,
+            ErrorKind::ParseError,
+            ErrorKind::TrackingError(TrackingErrorKind::Timeout),
+        ] {
+            let description = format!("{kind:?}");
+            assert!(
+                !client_error(kind).is_transport_error(),
+                "{description} means something answered, however unusable"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_genuine_connection_failure_is_a_transport_error() {
+        // Nothing listens here: the port is bound and immediately released, so the OS will not hand
+        // it to anything else in time, and connecting to it is refused.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("can bind a local port")
+            .local_addr()
+            .expect("bound address")
+            .port();
+        let base_url = format!("http://127.0.0.1:{port}")
+            .parse::<blokli_client::exports::Url>()
+            .expect("valid url");
+        let client = blokli_client::BlokliClient::new(base_url, blokli_client::BlokliClientConfig::default());
+
+        let error = ConnectorError::from(
+            client
+                .submit_and_track_transaction(&[0x02])
+                .await
+                .expect_err("nothing is listening on this port"),
+        );
+
+        assert!(
+            error.is_transport_error(),
+            "a refused connection never reached anything, got {error:?}"
+        );
+    }
 
     #[test]
     fn hopr_action_rejection_is_permanent_and_not_broadcast() {

@@ -268,14 +268,13 @@ where
                             }
 
                             let outcome = submit_outcome(&submission, deduplicated);
-                            match submission_write_health(outcome) {
-                                Some(true) => write_health.record_answered(),
-                                Some(false) => write_health.record_unanswered(admission),
+                            if submission_counts_as_unanswered(outcome) {
+                                write_health.record_unanswered(admission);
+                            } else if submission_is_terminal(outcome) {
                                 // An accepted or deduplicated submission goes on to tracking, which
                                 // resolves a probe slot later; every other outcome is terminal here, so
                                 // a probe held for it must be released now.
-                                None if submission_is_terminal(outcome) => write_health.release_probe(admission),
-                                None => {}
+                                write_health.release_probe(admission);
                             }
                             // Only a submission that reached Blokli has a submit duration worth reporting.
                             let submitted_in = matches!(submission, Ok(Ok(_)))
@@ -557,24 +556,22 @@ fn submit_outcome(
     }
 }
 
-/// What a submission that did not become a tracked transaction means for the write-health streak.
+/// Whether a submission `outcome` that did not become a tracked transaction counts toward the
+/// write-health streak.
 ///
 /// Only a tracked confirmation, revert, or failed validation clears the streak (see
-/// [`track_write_health`]): one submission getting an RPC answer says the broadcast pipeline is alive
-/// for that submission, not that the write path as a whole is healthy, and other writes can still be
-/// stuck in tracking at the same time. So `rpc_rejected` answers nothing here; it is still terminal
-/// (see [`submission_is_terminal`]), which releases the probe slot it held without clearing the count.
-/// A refusal from Blokli's policy or read side (`refused_before_broadcast`) never reaches the broadcast
-/// pipeline, and that side keeps working even while confirmations are stalled, so it answers nothing
-/// either. A failure to read the gas price or the nonce, or any other transport error, never reached
-/// Blokli either. A submission Blokli could not resolve to an accept or a recognized refusal
-/// (`unknown`: a submit-phase timeout or a 5xx) is unanswered, or a Blokli whose submit endpoint keeps
-/// failing would stay `Ready` forever.
-fn submission_write_health(outcome: &str) -> Option<bool> {
-    match outcome {
-        "unknown" => Some(false),
-        _ => None,
-    }
+/// [`track_write_health`]), so nothing here ever answers it; the question is only whether it is
+/// neither (never reached Blokli's broadcast pipeline, or a recognized refusal from it or from
+/// Blokli's policy or read side before broadcast) or unanswered. One submission getting an RPC
+/// answer (`rpc_rejected`) says the broadcast pipeline is alive for that submission, not that the
+/// write path as a whole is healthy, and other writes can still be stuck in tracking at the same
+/// time, so it counts as neither; it is still terminal (see [`submission_is_terminal`]), which
+/// releases the probe slot it held without clearing the count. Only a submission Blokli could not
+/// resolve to an accept or a recognized refusal (`unknown`: a submit-phase timeout or a 5xx that did
+/// reach Blokli) counts as unanswered, or a Blokli whose submit endpoint keeps failing would stay
+/// `Ready` forever.
+fn submission_counts_as_unanswered(outcome: &str) -> bool {
+    outcome == "unknown"
 }
 
 /// Whether a submission `outcome` never becomes a tracked transaction, so a write-health probe held
@@ -1154,22 +1151,27 @@ mod tests {
     }
 
     #[test]
-    fn a_submit_call_that_never_reached_blokli_is_transport_error_not_unknown() {
-        // `submit_and_track_transaction` is wrapped in `Ok(...)` in the submit closure, so a raw
-        // connection failure from that specific call lands in the inner `Err`, not the outer one.
+    fn a_malformed_url_is_transport_error_but_an_unusable_response_is_unknown() {
+        // `submit_and_track_transaction` is wrapped in `Ok(...)` in the submit closure, so a failure
+        // from that specific call lands in the inner `Err`, not the outer one.
+        let url_error = "not a url"
+            .parse::<blokli_client::exports::Url>()
+            .expect_err("not a valid url");
+        let outcome = submit_outcome(&failed(ErrorKind::UrlParse(url_error)), false);
+        assert_eq!("transport_error", outcome, "never left the client");
+        assert!(!submission_counts_as_unanswered(outcome));
+
+        // A decoded-but-unusable or empty response means something answered, however unusable, so
+        // these stay `unknown` and count as unanswered rather than going neutral.
         for kind in [ErrorKind::NoData, ErrorKind::ParseError] {
             let description = format!("{kind:?}");
             let outcome = submit_outcome(&failed(kind), false);
-            assert_eq!("transport_error", outcome, "{description}");
-            assert_eq!(
-                None,
-                submission_write_health(outcome),
-                "never reached Blokli, so it answers nothing either way"
-            );
+            assert_eq!("unknown", outcome, "{description}");
+            assert!(submission_counts_as_unanswered(outcome), "{description}");
         }
 
-        // An application-level Blokli error that isn't a recognized refusal did reach Blokli, so it
-        // stays `unknown` and counts as unanswered.
+        // An application-level Blokli error that isn't a recognized refusal did reach Blokli too, so
+        // it also stays `unknown` and counts as unanswered.
         let unrecognized = submit_outcome(
             &failed(ErrorKind::BlokliError {
                 kind: "internal error",
@@ -1179,7 +1181,7 @@ mod tests {
             false,
         );
         assert_eq!("unknown", unrecognized);
-        assert_eq!(Some(false), submission_write_health(unrecognized));
+        assert!(submission_counts_as_unanswered(unrecognized));
     }
 
     #[test]
@@ -1190,34 +1192,29 @@ mod tests {
             message: "refused".into(),
         });
 
-        assert_eq!(
-            None,
-            submission_write_health(submit_outcome(&refused_before_broadcast, false)),
+        assert!(
+            !submission_counts_as_unanswered(submit_outcome(&refused_before_broadcast, false)),
             "Blokli's policy and read side keep working even while confirmations are stalled"
         );
         let rpc_rejected = submit_outcome(&rpc_refusal("NONCE_TOO_LOW"), false);
-        assert_eq!(
-            None,
-            submission_write_health(rpc_rejected),
+        assert!(
+            !submission_counts_as_unanswered(rpc_rejected),
             "one submission's RPC answer does not mean the write path as a whole is healthy"
         );
         assert!(
             submission_is_terminal(rpc_rejected),
             "still releases the probe slot it held, instead of waiting for a track result that never comes"
         );
-        assert_eq!(
-            None,
-            submission_write_health(submit_outcome(&Err(ConnectorError::ServerNotHealthy), false)),
+        assert!(
+            !submission_counts_as_unanswered(submit_outcome(&Err(ConnectorError::ServerNotHealthy), false)),
             "a gas or nonce read that failed never reached Blokli"
         );
-        assert_eq!(
-            None,
-            submission_write_health(submit_outcome(&Ok(Ok("tx-1".into())), false)),
+        assert!(
+            !submission_counts_as_unanswered(submit_outcome(&Ok(Ok("tx-1".into())), false)),
             "accepted, not yet confirmed"
         );
-        assert_eq!(
-            Some(false),
-            submission_write_health(submit_outcome(&failed(ErrorKind::Timeout), false)),
+        assert!(
+            submission_counts_as_unanswered(submit_outcome(&failed(ErrorKind::Timeout), false)),
             "a submit-phase timeout or 5xx resolved to neither an accept nor a recognized refusal"
         );
     }
