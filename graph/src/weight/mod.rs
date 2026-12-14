@@ -289,26 +289,56 @@ const MIN_ACK_SAMPLE_VOLUME: f64 = 1.0;
 /// The stretches of time over which an edge's relay is starved, as known when the verdict was last read.
 ///
 /// The verdict changes with no write whenever a bucket of its windows ages out, in either direction:
-/// a relay recovers when its old failures roll out and is starved again when its last return does. One
-/// expiry holds only the first of those, so the next one is kept too. Longer alternations are folded
-/// into the last span, which errs toward starved.
+/// a relay recovers when its old failures roll out and is starved again when its last return does. Only
+/// those boundaries can flip it, and the two windows have `SURB_BUCKETS + LOOPBACK_BUCKETS` of them, so
+/// at most `MAX_STARVED_SPANS` starved spans fit between a read and the last boundary. Each is kept as
+/// millisecond offsets from the read time to keep the edge small; a recovery gap is never merged away.
 #[derive(Debug, Copy, Clone, Default, PartialEq)]
-struct StarvedSpans([Option<(std::time::Instant, std::time::Instant)>; 2]);
+struct StarvedSpans {
+    /// The instant of the read, which the offsets count from.
+    base: Option<std::time::Instant>,
+    spans: [(u32, u32); MAX_STARVED_SPANS],
+    len: u8,
+}
+
+const MAX_STARVED_SPANS: usize = (SURB_BUCKETS + LOOPBACK_BUCKETS).div_ceil(2);
+
+fn offset_ms(from: std::time::Instant, to: std::time::Instant) -> u32 {
+    u32::try_from(to.saturating_duration_since(from).as_millis()).unwrap_or(u32::MAX)
+}
 
 impl StarvedSpans {
     fn contains(&self, now: std::time::Instant) -> bool {
-        self.0.iter().flatten().any(|&(from, until)| from <= now && now < until)
+        let Some(base) = self.base.filter(|base| *base <= now) else {
+            return false;
+        };
+        let at = offset_ms(base, now);
+        self.spans[..usize::from(self.len)]
+            .iter()
+            .any(|&(from, until)| from <= at && at < until)
     }
 
-    fn push(&mut self, from: std::time::Instant, until: std::time::Instant) {
-        match self.0.iter_mut().find(|span| span.is_none()) {
-            Some(slot) => *slot = Some((from, until)),
-            None => {
-                if let Some(last) = self.0.last_mut().and_then(Option::as_mut) {
-                    last.1 = until;
-                }
+    /// Adds the span `[from, until)`, read at `base`. Spans arrive in time order.
+    fn push(&mut self, base: std::time::Instant, from: std::time::Instant, until: std::time::Instant) {
+        self.base.get_or_insert(base);
+        let span = (offset_ms(base, from), offset_ms(base, until));
+        match self.spans.get_mut(usize::from(self.len)) {
+            Some(slot) => {
+                *slot = span;
+                self.len += 1;
             }
+            // Unreachable by the bound above; folding into the last span errs toward starved.
+            None => self.spans[MAX_STARVED_SPANS - 1].1 = span.1,
         }
+    }
+
+    /// The `index`th span as instants.
+    #[cfg(test)]
+    fn span(&self, index: usize) -> Option<(std::time::Instant, std::time::Instant)> {
+        let base = self.base?;
+        let (from, until) = *self.spans[..usize::from(self.len)].get(index)?;
+        let at = |ms| base + std::time::Duration::from_millis(u64::from(ms));
+        Some((at(from), at(until)))
     }
 }
 
@@ -624,7 +654,7 @@ impl TransportIntermediates {
         for &at in &boundaries {
             match (open, self.relay_starved_at(at)) {
                 (Some(from), false) => {
-                    spans.push(from, at);
+                    spans.push(now, from, at);
                     open = None;
                 }
                 (None, true) => open = Some(at),
@@ -632,7 +662,7 @@ impl TransportIntermediates {
             }
         }
         if let Some(from) = open {
-            spans.push(from, boundaries.last().copied().unwrap_or(now));
+            spans.push(now, from, boundaries.last().copied().unwrap_or(now));
         }
         spans
     }
@@ -2526,7 +2556,7 @@ mod loopback_window_tests {
         };
         intermediates.loopback.record_at(false, epoch);
 
-        let expiry_at = |now| intermediates.starved_spans_at(now).0[0].map(|(_, until)| until);
+        let expiry_at = |now| intermediates.starved_spans_at(now).span(0).map(|(_, until)| until);
         let initial_expiry = expiry_at(epoch).expect("failed loopback starves the relay");
         let later_expiry = expiry_at(epoch + Duration::from_secs(45)).expect("still inside the 60s loopback window");
 
@@ -2754,7 +2784,7 @@ mod starvation_params_tests {
         inter.loopback.record_at(true, t55);
         assert!(inter.relay_starved_at(t55));
 
-        let expiry = inter.starved_spans_at(t55).0[0].expect("starved at t=55").1;
+        let expiry = inter.starved_spans_at(t55).span(0).expect("starved at t=55").1;
         let t60 = base + std::time::Duration::from_secs(60);
         assert_eq!(
             expiry, t60,
@@ -2763,7 +2793,9 @@ mod starvation_params_tests {
 
         // Stamp immediate stream with the computed expiry and verify score recovers at t=60.
         if let Some(imm) = obs.immediate_probe.as_mut() {
-            imm.relay_starved = StarvedSpans([Some((base, expiry)), None]);
+            let mut spans = StarvedSpans::default();
+            spans.push(base, base, expiry);
+            imm.relay_starved = spans;
         }
         assert_eq!(obs.score_at(t55), Some(0.0));
         let score_t60 = obs.score_at(t60).expect("healthy score after failures expire");
@@ -2952,13 +2984,69 @@ mod starvation_params_tests {
     }
 
     #[test]
+    fn the_recovery_gap_between_three_starved_spans_should_expose_the_immediate_latency() {
+        let base = std::time::Instant::now();
+        let at = |secs| base + std::time::Duration::from_secs(secs);
+        let mut obs = Observations::with_loopback_params(StarvationParams::default(), LOOPBACK_WINDOW);
+        obs.record(EdgeWeightType::Immediate(Ok(std::time::Duration::from_millis(20))));
+        let inter = obs.intermediate_mut();
+        inter.loopback = LoopbackWindow::new(base);
+        // One return, ten failures, one return, ten failures, one return and two failures, one bucket each.
+        for (slot, returned, count) in [
+            (0, true, 1),
+            (1, false, 10),
+            (2, true, 1),
+            (3, false, 10),
+            (4, true, 1),
+            (5, false, 2),
+        ] {
+            for _ in 0..count {
+                inter.loopback.record_at(returned, at(slot * 5));
+            }
+        }
+        assert!(!inter.relay_starved_at(at(25)), "3 of 25 loops returned");
+        // Starved over [60,65), [70,75) and [80,85); healthy between them.
+        for (secs, starved) in [
+            (62, true),
+            (67, false),
+            (72, true),
+            (77, false),
+            (82, true),
+            (87, false),
+        ] {
+            assert_eq!(inter.relay_starved_at(at(secs)), starved, "live verdict at t={secs}");
+        }
+
+        obs.restamp_starved_at(at(25));
+        let imm = obs.immediate_probe.expect("immediate stream");
+        for (secs, starved) in [
+            (62, true),
+            (67, false),
+            (72, true),
+            (77, false),
+            (82, true),
+            (87, false),
+        ] {
+            assert_eq!(
+                imm.relay_starved_at(at(secs)),
+                starved,
+                "the cached verdict must follow the live one at t={secs}"
+            );
+        }
+        assert!(
+            obs.score_at(at(77)).is_some_and(|score| score > 0.5),
+            "the 20 ms ping must score during the recovery gap"
+        );
+    }
+
+    #[test]
     fn starvation_deadline_should_follow_the_surb_window_not_unrelated_updates() {
         let base = std::time::Instant::now();
         let mut inter = aligned_at(base);
         inter.record_surb_round_trips_at(10, 0, base);
 
         let t24 = base + std::time::Duration::from_secs(24);
-        let expiry_at = |now| inter.starved_spans_at(now).0[0].map(|(_, until)| until);
+        let expiry_at = |now| inter.starved_spans_at(now).span(0).map(|(_, until)| until);
         assert_eq!(expiry_at(base), Some(t24));
         assert_eq!(
             expiry_at(base + std::time::Duration::from_secs(20)),
@@ -2977,7 +3065,7 @@ mod starvation_params_tests {
         inter.record_surb_round_trips_at(10, 0, t54);
         assert!(inter.relay_starved_at(t54));
 
-        let expiry = inter.starved_spans_at(t54).0[0].expect("starved").1;
+        let expiry = inter.starved_spans_at(t54).span(0).expect("starved").1;
         assert!(
             inter.relay_starved_at(base + std::time::Duration::from_secs(65)),
             "the failed SURBs still starve the edge after the loop aged out"
