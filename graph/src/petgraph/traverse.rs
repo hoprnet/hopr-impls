@@ -99,8 +99,8 @@ where
     let selection_id = search.selection_id;
     let search_id = search.search_id;
     let phase = search.phase;
+    let evaluation = Cell::new(search.evaluations);
     let diagnostics = RefCell::new(search);
-    let evaluation = Cell::new(0u64);
     let edge_order = match starved {
         StarvedEdges::Walk => EdgeOrder::Uniform,
         StarvedEdges::Exclude => EdgeOrder::Weighted(move |w: &crate::Observations| {
@@ -254,11 +254,13 @@ where
         Some((nodes, path_id, final_cost))
     });
 
-    if let Some(take_count) = take_count {
+    let paths = if let Some(take_count) = take_count {
         paths.take(take_count).collect::<Vec<_>>()
     } else {
         paths.collect::<Vec<_>>()
-    }
+    };
+    diagnostics.borrow_mut().evaluations = evaluation.get();
+    paths
 }
 
 impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
@@ -786,6 +788,7 @@ impl ChannelGraph {
             rejected_prefix_nodes: None,
             rejected_reason: None,
             rejected_evaluation_id: None,
+            evaluations: 0,
             rejected_examples_omitted: 0,
             rejected_prefix_truncated: false,
             rejected_edge: None,
@@ -2454,6 +2457,65 @@ mod tests {
         let sample = snapshot.samples.first().context("missing search diagnostic sample")?;
         assert!(sample.excluded_skipped > 0);
         assert_eq!(sample.rejected_reason, Some("node_excluded"));
+        Ok(())
+    }
+
+    #[test]
+    fn fallback_retry_should_continue_edge_evaluation_ids_from_the_strict_pass() -> anyhow::Result<()> {
+        struct Counting(Arc<std::sync::atomic::AtomicU64>);
+        impl hopr_api::graph::traits::ValueFn for Counting {
+            type Value = u64;
+            type Weight = crate::Observations;
+
+            fn initial_value(&self) -> u64 {
+                1
+            }
+
+            fn min_value(&self) -> Option<u64> {
+                Some(1)
+            }
+
+            fn into_value_fn(self) -> Arc<dyn Fn(u64, &crate::Observations, usize) -> u64 + Send + Sync> {
+                Arc::new(move |c, _, _| {
+                    self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    c
+                })
+            }
+        }
+
+        let me = pubkey_from(&SECRET_0);
+        let relay = pubkey_from(&SECRET_1);
+        let exit = pubkey_from(&SECRET_2);
+        let other = pubkey_from(&SECRET_3);
+        let graph = ChannelGraph::new(me);
+        for node in [relay, exit, other] {
+            graph.add_node(node);
+        }
+        // The strict pass evaluates me -> other (a dead end), then excludes the affiliated relay.
+        mark_edge_connected(&graph, &me, &other);
+        mark_edge_connected(&graph, &me, &relay);
+        mark_edge_connected(&graph, &relay, &exit);
+        let safe = hopr_api::Address::from([9u8; 20]);
+        for node in [&exit, &relay] {
+            crate::NodeAffiliationStore::set_node_affiliation(
+                &graph,
+                node,
+                crate::NodeAffiliation::default().with_safe(safe),
+            );
+        }
+
+        let calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let paths = graph.simple_paths(&me, &exit, 2, None, Counting(calls.clone()));
+        assert_eq!(paths.len(), 1, "fallback must find the affiliated relay");
+
+        let snapshot = graph.searches.snapshot();
+        let sample = snapshot.samples.first().context("missing search diagnostic sample")?;
+        let total = calls.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(total >= 3, "both passes must evaluate edges, got {total}");
+        assert_eq!(
+            sample.evaluations, total,
+            "evaluation ids must keep counting across the retry so each id names one evaluation"
+        );
         Ok(())
     }
 
