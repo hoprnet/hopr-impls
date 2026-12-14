@@ -1421,14 +1421,14 @@ mod tests {
 
         // A takes nonce 0
         let _a = sequencer
-            .enqueue_transaction(NonceTx, wait, None, "test")
+            .enqueue_transaction(NonceTx, wait, None, "test", Admission::Clear)
             .await
             .unwrap();
         submitted_count(1).await;
 
         // B takes nonce 1 and stays in flight
         let _b = sequencer
-            .enqueue_transaction(NonceTx, wait, None, "test")
+            .enqueue_transaction(NonceTx, wait, None, "test", Admission::Clear)
             .await
             .unwrap();
         tokio::task::spawn_blocking(move || entered_rx.recv_timeout(wait))
@@ -1441,7 +1441,7 @@ mod tests {
 
         // C waits behind B, and B then succeeds
         let _c = sequencer
-            .enqueue_transaction(NonceTx, wait, None, "test")
+            .enqueue_transaction(NonceTx, wait, None, "test", Admission::Clear)
             .await
             .unwrap();
         release_tx.send(()).unwrap();
