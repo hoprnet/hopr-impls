@@ -76,10 +76,11 @@ impl AffiliationConfig {
 /// Mirrors Rust's unstable `Ipv4Addr::is_global` so local clusters, Docker networks, CGNAT, and
 /// RFC documentation ranges do not collapse distinct relays into one subnet.
 fn is_global_ipv4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
+    let [a, b, c, d] = ip.octets();
     let is_this_network = a == 0; // 0.0.0.0/8 (RFC 1122)
     let is_cgnat = a == 100 && (64..=127).contains(&b); // 100.64.0.0/10 (RFC 6598)
-    let is_ietf_protocol = a == 192 && b == 0 && c == 0; // 192.0.0.0/24 (RFC 6890)
+    // 192.0.0.0/24 (RFC 6890), except the globally reachable PCP (.9) and TURN (.10) anycast addresses.
+    let is_ietf_protocol = a == 192 && b == 0 && c == 0 && !matches!(d, 9 | 10);
     let is_benchmarking = a == 198 && (18..=19).contains(&b); // 198.18.0.0/15 (RFC 2544)
     let is_reserved = a >= 240; // 240.0.0.0/4
 
@@ -427,6 +428,7 @@ mod tests {
             (Ipv4Addr::new(169, 254, 1, 1), Ipv4Addr::new(169, 254, 2, 2)),
             (Ipv4Addr::new(100, 64, 1, 1), Ipv4Addr::new(100, 64, 2, 2)),
             (Ipv4Addr::new(198, 51, 100, 1), Ipv4Addr::new(198, 51, 100, 2)),
+            (Ipv4Addr::new(192, 0, 0, 8), Ipv4Addr::new(192, 0, 0, 1)),
         ] {
             let a = NodeAffiliation::default().with_ipv4_addrs([ip1]);
             let b = NodeAffiliation::default().with_ipv4_addrs([ip2]);
@@ -441,6 +443,15 @@ mod tests {
                 "non-global pair ({ip1}, {ip2}) must match when ignore_non_global_ips = false"
             );
         }
+
+        // 192.0.0.9 (PCP anycast) and 192.0.0.10 (TURN anycast) are globally reachable exceptions inside 192.0.0.0/24.
+        let pcp = NodeAffiliation::default().with_ipv4_addrs([Ipv4Addr::new(192, 0, 0, 9)]);
+        let turn = NodeAffiliation::default().with_ipv4_addrs([Ipv4Addr::new(192, 0, 0, 10)]);
+        assert_eq!(
+            pcp.match_reason(&turn, &default_cfg),
+            Some(AffiliationMatch::SameIpv4Prefix),
+            "the globally reachable 192.0.0.9 and 192.0.0.10 must still match by default"
+        );
 
         for (ip1, ip2) in [
             (
