@@ -296,10 +296,7 @@ mod tests {
             "still held back during the hold"
         );
         assert!(
-            matches!(
-                health.try_admit_at(last + HOLD),
-                Some(Admission::Probing(_))
-            ),
+            matches!(health.try_admit_at(last + HOLD), Some(Admission::Probing(_))),
             "the first write past the hold is the probe"
         );
         assert_eq!(
@@ -389,10 +386,7 @@ mod tests {
 
         assert!(health.is_stalled(), "the probe's own timeout restarts the hold");
         let new_last = health.streak.lock().last.expect("recorded");
-        assert_eq!(
-            None,
-            health.try_admit_at(new_last + HOLD - Duration::from_secs(1))
-        );
+        assert_eq!(None, health.try_admit_at(new_last + HOLD - Duration::from_secs(1)));
         assert!(
             health.try_admit_at(new_last + HOLD).is_some(),
             "a fresh probe is admitted after the new hold"

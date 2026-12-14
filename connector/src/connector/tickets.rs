@@ -644,7 +644,9 @@ mod tests {
 
         // One unanswered write past the hold admits a probe; a second write must be held back while
         // that probe is still unresolved.
-        connector.write_health.record_unanswered(crate::connector::write_health::Admission::Clear);
+        connector
+            .write_health
+            .record_unanswered(crate::connector::write_health::Admission::Clear);
         tokio::time::sleep(HOLD + Duration::from_millis(100)).await;
         assert!(
             matches!(

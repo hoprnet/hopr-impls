@@ -179,8 +179,8 @@ where
                                 // the probe reservation is exactly the write allowed to, regardless.
                                 if write_health.is_stalled() && matches!(admission, Admission::Clear) {
                                     return Err(ConnectorError::InvalidState(
-                                        "the write path is probing after a stall; wait for the outstanding write \
-                                         to resolve",
+                                        "the write path is probing after a stall; wait for the outstanding write to \
+                                         resolve",
                                     ));
                                 }
                                 let (chain_id, gas_estimation) = read_gas_estimation(client.as_ref()).await?;
@@ -1467,12 +1467,8 @@ mod tests {
             threshold: 1,
             hold: Duration::from_secs(1), // the shortest the connector accepts
         }));
-        let sequencer = TransactionSequencer::<_, NonceTx>::new(
-            signer,
-            client,
-            Duration::from_hours(1),
-            write_health.clone(),
-        );
+        let sequencer =
+            TransactionSequencer::<_, NonceTx>::new(signer, client, Duration::from_hours(1), write_health.clone());
         let wait = Duration::from_secs(10);
 
         // One unanswered write past the hold admits the probe.
