@@ -216,6 +216,14 @@ impl EdgeObservableWrite for Observations {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
 
+        // The spans come from the intermediate stream's evidence alone: only a write to it, or an immediate
+        // stream that has no stamp yet, can change what is stamped.
+        let restamp = self.immediate_probe.is_none()
+            || matches!(
+                measurement,
+                EdgeWeightType::Intermediate(_) | EdgeWeightType::SurbRoundTrips { .. }
+            );
+
         match measurement {
             EdgeWeightType::Immediate(result) => self.immediate_mut().record(result),
             EdgeWeightType::Intermediate(result) => self.intermediate_mut().record(result),
@@ -234,7 +242,9 @@ impl EdgeObservableWrite for Observations {
                 if num_packets == 0 && num_acks == 0 {
                     // An empty flush carries no conformance evidence; decaying on it would erode a
                     // failing ack rate back to unobserved.
-                    self.restamp_starved();
+                    if restamp {
+                        self.restamp_starved();
+                    }
                     return;
                 }
                 let imm = self.immediate_mut();
@@ -263,12 +273,16 @@ impl EdgeObservableWrite for Observations {
                 };
                 let own_acks = acks.min(packets);
                 imm.messages_sent = carried_sent + packets;
-                imm.acks_received = carried_acks + own_acks + (acks - own_acks) * retained;
+                // Never more acknowledgements than sends still outstanding: a surplus would stay on the books
+                // and absorb the losses of a later batch.
+                imm.acks_received = (carried_acks + own_acks + (acks - own_acks) * retained).min(imm.messages_sent);
                 imm.sent_uncapped = carried_uncapped + packets;
             }
         }
 
-        self.restamp_starved();
+        if restamp {
+            self.restamp_starved();
+        }
     }
 }
 
@@ -2813,6 +2827,46 @@ mod starvation_params_tests {
             surb_epoch: base,
             ..TransportIntermediates::default()
         }
+    }
+
+    #[test]
+    fn writes_that_cannot_change_the_starvation_spans_should_not_recompute_them() {
+        let mut obs = Observations::default();
+        obs.record(EdgeWeightType::Immediate(Ok(std::time::Duration::from_millis(20))));
+        obs.record(EdgeWeightType::Balance(Some(hopr_api::graph::traits::Balance::from(
+            1u64,
+        ))));
+        let marker = std::time::Instant::now();
+        let mut stamped = StarvedSpans::default();
+        stamped.push(marker, marker, marker + std::time::Duration::from_secs(1));
+        obs.immediate_probe.as_mut().expect("immediate stream").relay_starved = stamped;
+
+        obs.record(EdgeWeightType::ImmediateProtocolConformance {
+            num_packets: 10,
+            num_acks: 10,
+        });
+        obs.record(EdgeWeightType::Balance(None));
+        obs.record(EdgeWeightType::Immediate(Ok(std::time::Duration::from_millis(30))));
+        obs.record(EdgeWeightType::Connected(true));
+
+        assert_eq!(
+            obs.immediate_probe.expect("immediate stream").relay_starved,
+            stamped,
+            "an ACK, balance or ping write has no bearing on the spans and must not recompute them"
+        );
+    }
+
+    #[test]
+    fn delayed_acks_beyond_the_outstanding_sends_should_not_mask_the_next_batch() {
+        let mut obs = Observations::default();
+        for (num_packets, num_acks) in [(100, 0), (0, 50), (0, 50), (10, 0)] {
+            obs.record(EdgeWeightType::ImmediateProtocolConformance { num_packets, num_acks });
+        }
+        let rate = obs
+            .immediate_qos()
+            .and_then(|imm| imm.ack_rate())
+            .expect("enough volume for a rate");
+        assert!(rate < 0.95, "the unacknowledged batch must lower the rate, got {rate}");
     }
 
     #[test]
