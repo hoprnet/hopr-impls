@@ -97,12 +97,28 @@ fn is_global_ipv4(ip: Ipv4Addr) -> bool {
         || is_reserved)
 }
 
-/// Returns `true` for globally routable unicast IPv6 addresses.
+/// Returns `true` for globally reachable unicast IPv6 addresses.
+///
+/// Mirrors Rust's unstable `Ipv6Addr::is_global`: every allocation the IANA IPv6 special-purpose
+/// registry marks as not globally reachable (including the local-use NAT64 prefix `64:ff9b:1::/48`
+/// and documentation ranges) is reusable across independent networks, so it must not match.
+/// <https://www.iana.org/assignments/iana-ipv6-special-registry/>
 fn is_global_ipv6(ip: Ipv6Addr) -> bool {
     let segs = ip.segments();
-    let is_documentation = segs[0] == 0x2001 && segs[1] == 0x0db8; // 2001:db8::/32 (RFC 3849)
-    let is_benchmarking = segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0; // 2001:2::/48 (RFC 5180)
-    let is_discard = segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0; // 100::/64 (RFC 6666)
+    let is_nat64_local_use = segs[..3] == [0x0064, 0xff9b, 0x0001]; // 64:ff9b:1::/48 (RFC 8215)
+    let is_discard = segs[..4] == [0x0100, 0, 0, 0]; // 100::/64 (RFC 6666)
+    // 2001::/23 (RFC 2928) is not global except for the registry's globally reachable sub-allocations.
+    let is_ietf_protocol = segs[0] == 0x2001
+        && segs[1] < 0x0200
+        && !(ip == Ipv6Addr::new(0x2001, 1, 0, 0, 0, 0, 0, 1) // PCP anycast
+            || ip == Ipv6Addr::new(0x2001, 1, 0, 0, 0, 0, 0, 2) // TURN anycast
+            || ip == Ipv6Addr::new(0x2001, 1, 0, 0, 0, 0, 0, 3) // DNS-SD SRP anycast
+            || segs[1] == 0x0003 // AMT 2001:3::/32
+            || (segs[1] == 0x0004 && segs[2] == 0x0112) // AS112-v6 2001:4:112::/48
+            || (0x0020..=0x003f).contains(&segs[1])); // ORCHIDv2 and drone remote ID 2001:20::/27
+    let is_documentation = (segs[0] == 0x2001 && segs[1] == 0x0db8) // 2001:db8::/32 (RFC 3849)
+        || (segs[0] == 0x3fff && segs[1] < 0x1000); // 3fff::/20 (RFC 9637)
+    let is_srv6_sid = segs[0] == 0x5f00; // 5f00::/16 (RFC 9602)
     let is_ipv4_mapped = ip.to_ipv4_mapped().is_some();
 
     !(ip.is_loopback()
@@ -110,9 +126,11 @@ fn is_global_ipv6(ip: Ipv6Addr) -> bool {
         || ip.is_multicast()
         || ip.is_unique_local()
         || ip.is_unicast_link_local()
-        || is_documentation
-        || is_benchmarking
+        || is_nat64_local_use
         || is_discard
+        || is_ietf_protocol
+        || is_documentation
+        || is_srv6_sid
         || is_ipv4_mapped)
 }
 
@@ -432,6 +450,12 @@ mod tests {
                 "2001:db8::1".parse::<Ipv6Addr>().unwrap(),
                 "2001:db8::2".parse().unwrap(),
             ),
+            // IANA special-purpose registry, not globally reachable: reusable across networks.
+            (
+                "64:ff9b:1::1".parse::<Ipv6Addr>().unwrap(),
+                "64:ff9b:1::2".parse().unwrap(),
+            ),
+            ("3fff::1".parse::<Ipv6Addr>().unwrap(), "3fff::2".parse().unwrap()),
         ] {
             let a = NodeAffiliation::default().with_ipv6_addrs([ip1]);
             let b = NodeAffiliation::default().with_ipv6_addrs([ip2]);
