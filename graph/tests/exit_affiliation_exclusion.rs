@@ -469,7 +469,7 @@ fn relaxed_phase2_prefix_search_should_still_exclude_scoped_exit_from_relay_slot
     });
     let names: Vec<Vec<String>> = found
         .into_iter()
-        .map(|(p, _, _)| p.iter().map(|k| net.name(k)).collect())
+        .map(|(p, ..)| p.iter().map(|k| net.name(k)).collect())
         .collect();
     assert_eq!(
         names,
