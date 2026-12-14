@@ -28,13 +28,13 @@ rust-version = "1.98"
 
 [workspace.dependencies]
 # In-repo crates (path + version so they are publishable)
-hopr-chain-connector = { path = "connector", version = "0.37.1" }
-hopr-network-graph   = { path = "graph", version = "0.13.1", default-features = false }
+hopr-chain-connector = { path = "connector", version = "0.38.0" }
+hopr-network-graph   = { path = "graph", version = "0.14.0", default-features = false }
 
 # External HOPR crates
 blokli-client = "0.38.2"
-hopr-api      = { git = "https://github.com/hoprnet/hopr-api", rev = "80c77599cfb49c7929e69e6bf004237bf0d067b9" }
-hopr-utils    = { package = "hopr-utilities", git = "https://github.com/hoprnet/hopr-utilities", rev = "21c5cc4363243ab9ea32dd44e39bb82a8438ac8b", default-features = false }
+hopr-api      = { version = "7.0.0" }
+hopr-utils    = { package = "hopr-utilities", version = "0.23.0", default-features = false }
 
 # Third-party dependencies (versions mirror hoprnet's workspace to preserve compatibility)
 ahash = "0.8.12"

@@ -3768,7 +3768,8 @@ dependencies = [
 [[package]]
 name = "hopr-api"
 version = "7.0.0"
-source = "git+https://github.com/hoprnet/hopr-api?rev=80c77599cfb49c7929e69e6bf004237bf0d067b9#80c77599cfb49c7929e69e6bf004237bf0d067b9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8974e40209ac56db6b73ccf7deb82e8d30175e5f1b0e7ab3c47cf9bacbfa5e02"
 dependencies = [
  "async-trait",
  "atomic_enum",
@@ -3806,7 +3807,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-chain-connector"
-version = "0.37.1"
+version = "0.38.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3842,7 +3843,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-ct-full-network"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "cfg-if",
@@ -3879,7 +3880,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-network-graph"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "assertables",
@@ -3932,7 +3933,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-ticket-manager"
-version = "0.11.3"
+version = "0.12.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3960,7 +3961,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-transport-p2p"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "async-broadcast",
@@ -4043,7 +4044,8 @@ dependencies = [
 [[package]]
 name = "hopr-types"
 version = "7.0.0"
-source = "git+https://github.com/hoprnet/hopr-types?rev=df2a11854c8c7643ec54c28baf5ea4e3ec50256a#df2a11854c8c7643ec54c28baf5ea4e3ec50256a"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1af7391c930f7f0ec6255d0824f77f158cc2e26e7da315189dc4290a2d63eeb"
 dependencies = [
  "aes",
  "anyhow",
@@ -4106,7 +4108,8 @@ dependencies = [
 [[package]]
 name = "hopr-utilities"
 version = "0.23.0"
-source = "git+https://github.com/hoprnet/hopr-utilities?rev=21c5cc4363243ab9ea32dd44e39bb82a8438ac8b#21c5cc4363243ab9ea32dd44e39bb82a8438ac8b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a8276c5885ec6930e94e15e39f276e216f5907357aebf91b4f38590b1a9fff2"
 dependencies = [
  "anyhow",
  "arrayvec",
