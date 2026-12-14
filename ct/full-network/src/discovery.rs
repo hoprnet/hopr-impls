@@ -556,8 +556,6 @@ struct LoopbackCandidate {
     path_id: PathId,
     has_anomaly: bool,
     has_unmeasured_latency: bool,
-    /// Whether each edge of the route showed a SURB anomaly at the moment the route was classified.
-    edge_anomalies: Vec<((OffchainPublicKey, OffchainPublicKey), bool)>,
 }
 
 /// Focus and exploration buckets for a single priority tier (unmeasured or measured).
@@ -860,8 +858,9 @@ where
         for hops in LOOPBACK_HOP_COUNTS {
             if let Some(exits) = control.focus.as_deref() {
                 for (path, path_id, relevance) in self.graph.focused_loopback(hops, Some(LOOPBACK_SAMPLE), exits) {
-                    if let Some(candidate) = self.weigh_candidate(path, path_id, &control.weights, &mut evidence) {
-                        note_classified(&mut classified, &candidate.edge_anomalies);
+                    if let Some(candidate) =
+                        self.weigh_candidate(path, path_id, &control.weights, &mut evidence, &mut classified)
+                    {
                         if candidate.has_anomaly {
                             if anomaly_ids.insert(candidate.path_id) {
                                 anomalies.push(candidate.route);
@@ -876,8 +875,9 @@ where
             }
 
             for (path, path_id) in self.graph.simple_loopback_to_self(hops, Some(LOOPBACK_SAMPLE)) {
-                if let Some(candidate) = self.weigh_candidate(path, path_id, &control.weights, &mut evidence) {
-                    note_classified(&mut classified, &candidate.edge_anomalies);
+                if let Some(candidate) =
+                    self.weigh_candidate(path, path_id, &control.weights, &mut evidence, &mut classified)
+                {
                     if candidate.has_anomaly {
                         if anomaly_ids.insert(candidate.path_id) {
                             anomalies.push(candidate.route);
@@ -933,6 +933,7 @@ where
                 (edge, anomalous)
             })
             .collect();
+        self.pass.edge_anomalies.extend(classified);
     }
 
     /// Weighs a candidate, skipping it only when every edge carries healthy SURB evidence and
@@ -943,6 +944,7 @@ where
         path_id: PathId,
         weights: &PathWeights,
         evidence: &mut HashSet<(OffchainPublicKey, OffchainPublicKey)>,
+        classified: &mut HashMap<(OffchainPublicKey, OffchainPublicKey), bool>,
     ) -> Option<LoopbackCandidate> {
         let intermediates = strip_loopback_endpoints(path, &self.me);
         let edges: Vec<_> = loopback_edge_pairs(self.me, &intermediates).collect();
@@ -976,6 +978,8 @@ where
 
         // Only healthy SURB evidence counts toward traffic coverage.
         evidence.extend(evidenced.iter().copied());
+        // Skipped loops are recorded too: an edge of one that starts failing must still turn a wake into a rebuild.
+        note_classified(classified, &edge_anomalies);
 
         let unmeasured = edges.len().saturating_sub(evidenced.len());
         if !has_anomaly && unmeasured == 0 {
@@ -995,7 +999,6 @@ where
             path_id,
             has_anomaly,
             has_unmeasured_latency,
-            edge_anomalies,
         })
     }
 }
@@ -2874,6 +2877,37 @@ mod tests {
     }
 
     #[test]
+    fn a_wake_should_rebuild_when_a_loop_left_out_of_the_pass_stops_delivering() -> anyhow::Result<()> {
+        let (me, pairs, graph) = loop_pairs(4)?;
+        // The first loop is fully covered by healthy SURB traffic, so the pass leaves it out.
+        let covered = pairs[0];
+        record_surb_evidence(&graph, &me, &covered.0);
+        record_surb_evidence(&graph, &covered.0, &covered.1);
+        record_surb_evidence(&graph, &covered.1, &me);
+        let control = EgressControl::default();
+        let mut prober = loopback_prober(me, graph.clone(), &control);
+        let state = control.subscribe().borrow().clone();
+
+        let first = prober.next(&state).context("first loopback")?;
+        assert_ne!(
+            loopback_path(&first),
+            Some(vec![covered.0, covered.1]),
+            "the covered loop is skipped"
+        );
+
+        collapse(&graph, &covered.0, &covered.1);
+        control.wake_probing();
+
+        let next = prober.next(&state).context("urgent loopback")?;
+        assert_eq!(
+            loopback_path(&next),
+            Some(vec![covered.0, covered.1]),
+            "the covered loop that stopped delivering must be probed next"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_rebuilt_urgent_tier_should_stay_bounded_by_the_sample() -> anyhow::Result<()> {
         let (me, pairs, graph) = loop_pairs(LOOPBACK_SAMPLE * 3 / 2)?;
         for (head, last) in &pairs {
@@ -2944,15 +2978,16 @@ mod tests {
             .into_iter()
             .next()
             .context("one loop")?;
+        let mut classified = HashMap::new();
         let candidate = prober
-            .weigh_candidate(path, id, &state.weights, &mut HashSet::new())
+            .weigh_candidate(path, id, &state.weights, &mut HashSet::new(), &mut classified)
             .context("an unmeasured loop is kept")?;
 
         // The edge collapses after the route was classified as ordinary.
         collapse(&graph, &pairs[0].0, &pairs[0].1);
 
         assert!(
-            candidate.edge_anomalies.iter().all(|(_, anomalous)| !anomalous),
+            classified.values().all(|anomalous| !anomalous),
             "the snapshot is what the route was judged on, so the later collapse still reads as a change"
         );
         assert!(prober.route_has_surb_anomaly(&candidate.route.0));
