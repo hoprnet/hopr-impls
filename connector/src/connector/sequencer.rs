@@ -250,10 +250,10 @@ where
                             }
 
                             let outcome = submit_outcome(&submission, deduplicated);
-                            // A refusal is Blokli's answer: it never reaches the tracking stage, so it is recorded
-                            // here.
-                            if submission_was_answered(outcome) {
-                                write_health.record_answered();
+                            match submission_write_health(outcome) {
+                                Some(true) => write_health.record_answered(),
+                                Some(false) => write_health.record_unanswered(),
+                                None => {}
                             }
                             // Only a submission that reached Blokli has a submit duration worth reporting.
                             let submitted_in = matches!(submission, Ok(Ok(_)))
@@ -530,12 +530,21 @@ fn submit_outcome(
     }
 }
 
-/// Whether a submission that did not become a tracked transaction was nevertheless answered by Blokli.
+/// What a submission that did not become a tracked transaction means for the write-health streak.
 ///
-/// A refusal, before or after the broadcast attempt, is a reply from Blokli. A failure to read the gas
-/// price or the nonce, or any other transport error, never reached it and says nothing about it.
-fn submission_was_answered(outcome: &str) -> bool {
-    matches!(outcome, "refused_before_broadcast" | "rpc_rejected")
+/// Blokli's own RPC rejecting the broadcast (`rpc_rejected`) is an answer: the broadcast pipeline is
+/// alive. A refusal from Blokli's policy or read side (`refused_before_broadcast`) never reaches it,
+/// and that side keeps working even while confirmations are stalled, so it answers nothing. A failure
+/// to read the gas price or the nonce, or any other transport error, never reached Blokli either. A
+/// submission Blokli could not resolve to an accept or a recognized refusal (`unknown`: a submit-phase
+/// timeout or a 5xx) is unanswered, or a Blokli whose submit endpoint keeps failing would stay `Ready`
+/// forever.
+fn submission_write_health(outcome: &str) -> Option<bool> {
+    match outcome {
+        "rpc_rejected" => Some(true),
+        "unknown" => Some(false),
+        _ => None,
+    }
 }
 
 /// Outcome of a chain write whose tracking failed.
@@ -557,6 +566,17 @@ fn track_failure_outcome(
         None if error.is_client_timeout() && waited >= deadline => "tracking_timeout",
         None => "transport_error",
     }
+}
+
+/// Whether a failed tracking `outcome` (from [`track_failure_outcome`]) is Blokli's conclusive
+/// answer about the write, so the write-health streak should clear.
+///
+/// A revert or a failed validation is conclusive. A submission that reached Blokli but failed to
+/// land (`submission_failed`) can still get mined, so it is unanswered the same as a timeout or a
+/// transport fault; matched explicitly, with every other outcome unanswered by default, so an
+/// outcome this match does not yet know about cannot silently clear the count.
+fn track_write_health(outcome: &str) -> bool {
+    matches!(outcome, "reverted" | "validation_failed")
 }
 
 /// Outcome of a chain write that confirmed.
@@ -666,10 +686,10 @@ where
                     }
                     let outcome = track_failure_outcome(error, waited, timeout_until_finalized);
                     record_tx_outcome(operation, PHASE_TRACK, outcome);
-                    // Only a write without a result says anything about the path; a revert is an answer.
-                    match outcome {
-                        "tracking_timeout" | "transport_error" => self.write_health.record_unanswered(),
-                        _ => self.write_health.record_answered(),
+                    if track_write_health(outcome) {
+                        self.write_health.record_answered();
+                    } else {
+                        self.write_health.record_unanswered();
                     }
                 } else {
                     self.write_health.record_answered();
@@ -1080,33 +1100,52 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_from_blokli_is_an_answer_but_a_failure_before_it_is_not() {
+    fn an_rpc_rejection_is_an_answer_but_a_policy_refusal_is_neither() {
         let refused_before_broadcast = failed(ErrorKind::HoprActionRejected {
             operation: "open_channel".into(),
             reason: "not_allowed".into(),
             message: "refused".into(),
         });
 
-        assert!(submission_was_answered(submit_outcome(
-            &refused_before_broadcast,
-            false
-        )));
-        assert!(submission_was_answered(submit_outcome(
-            &rpc_refusal("NONCE_TOO_LOW"),
-            false
-        )));
-        assert!(
-            !submission_was_answered(submit_outcome(&Err(ConnectorError::ServerNotHealthy), false)),
+        assert_eq!(
+            None,
+            submission_write_health(submit_outcome(&refused_before_broadcast, false)),
+            "Blokli's policy and read side keep working even while confirmations are stalled"
+        );
+        assert_eq!(
+            Some(true),
+            submission_write_health(submit_outcome(&rpc_refusal("NONCE_TOO_LOW"), false)),
+            "the RPC broadcast pipeline answered"
+        );
+        assert_eq!(
+            None,
+            submission_write_health(submit_outcome(&Err(ConnectorError::ServerNotHealthy), false)),
             "a gas or nonce read that failed never reached Blokli"
         );
-        assert!(
-            !submission_was_answered(submit_outcome(&Ok(Ok("tx-1".into())), false)),
+        assert_eq!(
+            None,
+            submission_write_health(submit_outcome(&Ok(Ok("tx-1".into())), false)),
             "accepted, not yet confirmed"
         );
-        assert!(!submission_was_answered(submit_outcome(
-            &failed(ErrorKind::Timeout),
-            false
-        )));
+        assert_eq!(
+            Some(false),
+            submission_write_health(submit_outcome(&failed(ErrorKind::Timeout), false)),
+            "a submit-phase timeout or 5xx resolved to neither an accept nor a recognized refusal"
+        );
+    }
+
+    #[test]
+    fn only_a_revert_or_a_failed_validation_clears_the_write_health_streak() {
+        for (kind, answered) in [
+            (TrackingErrorKind::Reverted, true),
+            (TrackingErrorKind::ValidationFailed, true),
+            (TrackingErrorKind::SubmissionFailed, false),
+            (TrackingErrorKind::Timeout, false),
+        ] {
+            let error = ConnectorError::ClientError(ErrorKind::TrackingError(kind).into());
+            let outcome = track_failure_outcome(&error, deadline(), deadline());
+            assert_eq!(answered, track_write_health(outcome), "{kind:?}");
+        }
     }
 
     fn deadline() -> std::time::Duration {
