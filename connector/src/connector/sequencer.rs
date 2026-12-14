@@ -18,7 +18,7 @@ use hopr_api::{
 use tracing::Instrument;
 
 use crate::{
-    connector::write_health::WriteHealth,
+    connector::write_health::{Admission, WriteHealth},
     errors::{self, ConnectorError},
     metrics::{
         PHASE_SUBMIT, PHASE_TRACK, QueueDepth, elapsed_seconds, record_caller_abandoned, record_nonce,
@@ -27,12 +27,14 @@ use crate::{
     utils::model_to_chain_info,
 };
 
-/// A queued chain write: the request, an optional signer, its operation label and the result notifier.
+/// A queued chain write: the request, an optional signer, its operation label, the result notifier,
+/// and the write-health admission it was granted when enqueued.
 type TxRequest<T> = (
     T,
     Option<ChainKeypair>,
     &'static str,
     futures::channel::oneshot::Sender<errors::Result<blokli_client::api::TxId>>,
+    Admission,
 );
 
 /// Takes care of sequencing transactions, nonce management, and submitting the transactions to the blockchain in-order.
@@ -150,7 +152,13 @@ where
         hopr_utils::runtime::prelude::spawn(
             receiver
                 .for_each(
-                    move |(tx, tx_signer, operation, notifier): (R, Option<ChainKeypair>, &'static str, _)| {
+                    move |(tx, tx_signer, operation, notifier, admission): (
+                        R,
+                        Option<ChainKeypair>,
+                        &'static str,
+                        _,
+                        Admission,
+                    )| {
                         dequeued.dequeued();
                         let submit_started = Instant::now();
                         let client = client_clone.clone();
@@ -165,6 +173,16 @@ where
                             let mut selected_nonce = None;
                             // Outer `Err`: the transaction never reached Blokli, inner: Blokli's outcome
                             let submission = async {
+                                // Admission was checked once when this write was enqueued, which can be long
+                                // before it reaches the front of this queue. A write with no reservation of
+                                // its own must not go out while the path is currently stalled; one that holds
+                                // the probe reservation is exactly the write allowed to, regardless.
+                                if write_health.is_stalled() && matches!(admission, Admission::Clear) {
+                                    return Err(ConnectorError::InvalidState(
+                                        "the write path is probing after a stall; wait for the outstanding write \
+                                         to resolve",
+                                    ));
+                                }
                                 let (chain_id, gas_estimation) = read_gas_estimation(client.as_ref()).await?;
 
                                 let pending = client
@@ -252,11 +270,11 @@ where
                             let outcome = submit_outcome(&submission, deduplicated);
                             match submission_write_health(outcome) {
                                 Some(true) => write_health.record_answered(),
-                                Some(false) => write_health.record_unanswered(),
+                                Some(false) => write_health.record_unanswered(admission),
                                 // An accepted or deduplicated submission goes on to tracking, which
                                 // resolves a probe slot later; every other outcome is terminal here, so
                                 // a probe held for it must be released now.
-                                None if submission_is_terminal(outcome) => write_health.release_probe(),
+                                None if submission_is_terminal(outcome) => write_health.release_probe(admission),
                                 None => {}
                             }
                             // Only a submission that reached Blokli has a submit duration worth reporting.
@@ -640,13 +658,17 @@ where
     /// Adds the transaction to the [`TransactionSequencer`] queue.
     ///
     /// The `timeout_until_finalized` is a total time until the TX is submitted and either confirmed or rejected.
-    /// The `operation` is the metric label of the write, such as `open_channel`.
+    /// The `operation` is the metric label of the write, such as `open_channel`. The `admission` is the
+    /// caller's own write-health [`Admission`] from `try_admit`, carried along so whichever phase
+    /// settles this write's outcome can resolve or release the exact reservation it holds, not a
+    /// different write's.
     pub async fn enqueue_transaction(
         &self,
         transaction: R,
         timeout_until_finalized: std::time::Duration,
         custom_signer: Option<ChainKeypair>,
         operation: &'static str,
+        admission: Admission,
     ) -> errors::Result<impl Future<Output = errors::Result<blokli_client::api::types::Transaction>>> {
         let (notifier_tx, notifier_rx) = futures::channel::oneshot::channel();
         let signer_addr = custom_signer
@@ -655,15 +677,23 @@ where
         let current_nonce = self.current_nonce.clone();
 
         self.queue_depth.enqueued();
+        // Released if this call is cancelled before the request reaches the queue: nothing else would
+        // ever resolve or release the reservation this write holds in that case. Disarmed once the
+        // request is queued, handing responsibility for it to the worker and, past submission, to the
+        // guard below.
+        let pre_queue_guard = {
+            let write_health = self.write_health.clone();
+            AbandonGuard::new(move || write_health.release_probe(admission))
+        };
         self.sender
             .clone()
-            .send((transaction, custom_signer, operation, notifier_tx))
+            .send((transaction, custom_signer, operation, notifier_tx, admission))
             .await
             .map_err(|_| {
                 self.queue_depth.dequeued();
-                self.write_health.release_probe();
                 ConnectorError::InvalidState("transaction queue dropped")
             })?;
+        pre_queue_guard.complete();
 
         // Created before the future exists, so dropping it unpolled still counts the abandonment.
         // The write is alive on chain in that case: counting a failure would misreport it, but a
@@ -671,7 +701,7 @@ where
         let write_health = self.write_health.clone();
         let abandoned = AbandonGuard::new(move || {
             record_caller_abandoned(operation);
-            write_health.release_probe();
+            write_health.release_probe(admission);
         });
         Ok(async move {
             let result = async {
@@ -713,7 +743,7 @@ where
                     if track_write_health(outcome) {
                         self.write_health.record_answered();
                     } else {
-                        self.write_health.record_unanswered();
+                        self.write_health.record_unanswered(admission);
                     }
                 } else {
                     self.write_health.record_answered();

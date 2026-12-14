@@ -644,9 +644,15 @@ mod tests {
 
         // One unanswered write past the hold admits a probe; a second write must be held back while
         // that probe is still unresolved.
-        connector.write_health.record_unanswered();
+        connector.write_health.record_unanswered(crate::connector::write_health::Admission::Clear);
         tokio::time::sleep(HOLD + Duration::from_millis(100)).await;
-        assert!(connector.write_health.try_admit(), "the probe itself must be admitted");
+        assert!(
+            matches!(
+                connector.write_health.try_admit(),
+                Some(crate::connector::write_health::Admission::Probing(_))
+            ),
+            "the probe itself must be admitted"
+        );
 
         match connector.redeem_ticket(redeemable_ticket()?).await {
             Err(TicketRedeemError::ProcessingError(_, error)) => {

@@ -10,9 +10,14 @@
 //!
 //! `ComponentStatus` has no way to report "probing", so once the hold ends, [`WriteHealth::try_admit`]
 //! itself admits only one write at a time until that probe resolves, instead of handing every caller
-//! their full write budget back at once.
+//! their full write budget back at once. The admitted write gets an [`Admission`] back, carrying a
+//! [`ProbeToken`] when it is the probe: only that write's own resolution can release or clear its
+//! reservation, so an unrelated write finishing late cannot free a slot it never held.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
 
 use parking_lot::Mutex;
 
@@ -41,14 +46,34 @@ pub struct WriteStallConfig {
 /// The shortest hold; see [`WriteStallConfig::hold`].
 const MIN_HOLD: Duration = Duration::from_secs(1);
 
+/// Identifies the single write admitted as the recovery probe, so it is the only one that can release
+/// or clear its own reservation.
+///
+/// A write that releases or resolves late, after its own reservation has already been cleared or
+/// handed to a later write, must not be able to touch that later one: every check against the current
+/// reservation goes through an exact match on this token, not just "is something outstanding".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProbeToken(u64);
+
+/// What [`WriteHealth::try_admit`] granted a write that was allowed to go out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Admission {
+    /// Below the gate: this write holds no reservation, and resolving it has no effect on the gate.
+    Clear,
+    /// Admitted as the one outstanding probe. The holder must eventually resolve it, through
+    /// [`WriteHealth::record_answered`], [`WriteHealth::record_unanswered`], or
+    /// [`WriteHealth::release_probe`].
+    Probing(ProbeToken),
+}
+
 #[derive(Debug, Default)]
 struct Streak {
     /// Writes in a row that got no answer.
     unanswered: u32,
     /// When the last of them ended.
     last: Option<Instant>,
-    /// Whether the one write admitted after the hold is still waiting for an answer.
-    probing: bool,
+    /// The reservation currently outstanding, if any.
+    probe: Option<ProbeToken>,
 }
 
 /// Tracks whether the writes of the connector still get an answer.
@@ -56,6 +81,9 @@ struct Streak {
 pub(crate) struct WriteHealth {
     cfg: WriteStallConfig,
     streak: Mutex<Streak>,
+    /// Bumped on every reservation granted. Kept outside `streak` so a [`record_answered`](Self::record_answered)
+    /// reset cannot make a later reservation reuse a token a stale, long-delayed release might still carry.
+    next_probe: AtomicU64,
 }
 
 impl WriteHealth {
@@ -63,11 +91,12 @@ impl WriteHealth {
         Self {
             cfg,
             streak: Mutex::default(),
+            next_probe: AtomicU64::new(0),
         }
     }
 
     /// A write was confirmed, reverted, failed validation, or its broadcast rejected by Blokli's RPC:
-    /// the chain answered, so the path works.
+    /// the chain answered, so the path works, whichever write holds the current reservation if any.
     pub(crate) fn record_answered(&self) {
         let before = std::mem::take(&mut *self.streak.lock()).unanswered;
         if before >= self.threshold() {
@@ -76,11 +105,19 @@ impl WriteHealth {
     }
 
     /// A write's tracking ended without a result.
-    pub(crate) fn record_unanswered(&self) {
+    ///
+    /// `admission` is this write's own [`Admission`] from [`try_admit`](Self::try_admit): if it is
+    /// still the current reservation, releases it so a fresh probe is granted after a new hold;
+    /// otherwise this write never held the gate, so only the counter is affected.
+    pub(crate) fn record_unanswered(&self, admission: Admission) {
         let mut streak = self.streak.lock();
         streak.unanswered = streak.unanswered.saturating_add(1);
         streak.last = Some(Instant::now());
-        streak.probing = false;
+        if let Admission::Probing(token) = admission
+            && streak.probe == Some(token)
+        {
+            streak.probe = None;
+        }
         if streak.unanswered >= self.threshold() {
             tracing::warn!(
                 unanswered = streak.unanswered,
@@ -103,41 +140,50 @@ impl WriteHealth {
         }
     }
 
-    /// Releases the one write admitted by [`try_admit`](Self::try_admit) without recording an answer
-    /// either way.
+    /// Releases `admission`'s reservation, if it still holds one and it is still the current one,
+    /// without recording an answer either way.
     ///
     /// Call this once it is known the write will never reach a tracked result: it never became a
     /// tracked transaction, or the caller stopped waiting on it. Otherwise the probe slot would stay
-    /// held forever and lock out every later write.
-    pub(crate) fn release_probe(&self) {
-        self.streak.lock().probing = false;
+    /// held forever and lock out every later write. A no-op for [`Admission::Clear`], and for a
+    /// [`Admission::Probing`] token that is no longer the current reservation.
+    pub(crate) fn release_probe(&self, admission: Admission) {
+        if let Admission::Probing(token) = admission {
+            let mut streak = self.streak.lock();
+            if streak.probe == Some(token) {
+                streak.probe = None;
+            }
+        }
     }
 
-    /// Whether a write may go out now.
+    /// Whether a write may go out now, and the reservation it was granted if admission required one.
     ///
-    /// Below the threshold every write goes. While the path is reported stalled, every write is held
-    /// back. Once the hold ends, this admits exactly one write as the probe: a caller's full write
-    /// budget does not return until that probe resolves, one way or another, through
-    /// [`record_answered`](Self::record_answered), [`record_unanswered`](Self::record_unanswered), or
-    /// [`release_probe`](Self::release_probe).
-    pub(crate) fn try_admit(&self) -> bool {
+    /// Below the threshold every write goes, holding no reservation ([`Admission::Clear`]). While the
+    /// path is reported stalled, every write is held back (`None`). Once the hold ends, this admits
+    /// exactly one write as the probe: a caller's full write budget does not return until that probe
+    /// resolves, one way or another, through [`record_answered`](Self::record_answered),
+    /// [`record_unanswered`](Self::record_unanswered), or [`release_probe`](Self::release_probe).
+    pub(crate) fn try_admit(&self) -> Option<Admission> {
         self.try_admit_at(Instant::now())
     }
 
-    fn try_admit_at(&self, now: Instant) -> bool {
+    fn try_admit_at(&self, now: Instant) -> Option<Admission> {
         let mut streak = self.streak.lock();
         if streak.unanswered < self.threshold() {
-            return true;
+            return Some(Admission::Clear);
         }
-        let Some(last) = streak.last else { return true };
+        let Some(last) = streak.last else {
+            return Some(Admission::Clear);
+        };
         if now.saturating_duration_since(last) < self.hold() {
-            return false;
+            return None;
         }
-        if streak.probing {
-            return false;
+        if streak.probe.is_some() {
+            return None;
         }
-        streak.probing = true;
-        true
+        let token = ProbeToken(self.next_probe.fetch_add(1, Ordering::Relaxed));
+        streak.probe = Some(token);
+        Some(Admission::Probing(token))
     }
 
     fn threshold(&self) -> u32 {
@@ -163,32 +209,32 @@ mod tests {
     fn write_health_should_stall_once_the_threshold_of_unanswered_writes_is_reached() {
         let health = health(3);
 
-        health.record_unanswered();
-        health.record_unanswered();
+        health.record_unanswered(Admission::Clear);
+        health.record_unanswered(Admission::Clear);
         assert!(!health.is_stalled(), "two writes are below the threshold");
 
-        health.record_unanswered();
+        health.record_unanswered(Admission::Clear);
         assert!(health.is_stalled(), "the third unanswered write reaches it");
     }
 
     #[test]
     fn write_health_should_recover_when_a_write_gets_an_answer() {
         let health = health(2);
-        health.record_unanswered();
-        health.record_unanswered();
+        health.record_unanswered(Admission::Clear);
+        health.record_unanswered(Admission::Clear);
         assert!(health.is_stalled());
 
         health.record_answered();
 
         assert!(!health.is_stalled());
-        health.record_unanswered();
+        health.record_unanswered(Admission::Clear);
         assert!(!health.is_stalled(), "the count starts again after an answer");
     }
 
     #[test]
     fn write_health_should_stop_reporting_a_stall_after_the_hold() {
         let health = health(1);
-        health.record_unanswered();
+        health.record_unanswered(Admission::Clear);
         let last = health.streak.lock().last.expect("recorded");
 
         assert!(health.is_stalled_at(last + HOLD - Duration::from_secs(1)));
@@ -202,7 +248,7 @@ mod tests {
     fn write_health_should_keep_the_hold_flat_however_many_writes_time_out() {
         let health = health(1);
         for _ in 0..10 {
-            health.record_unanswered();
+            health.record_unanswered(Admission::Clear);
         }
         let last = health.streak.lock().last.expect("recorded");
 
@@ -216,7 +262,7 @@ mod tests {
     #[test]
     fn write_health_should_treat_a_zero_threshold_as_one() {
         let health = health(0);
-        health.record_unanswered();
+        health.record_unanswered(Admission::Clear);
 
         assert!(health.is_stalled());
     }
@@ -227,7 +273,7 @@ mod tests {
             threshold: 1,
             hold: Duration::ZERO,
         });
-        health.record_unanswered();
+        health.record_unanswered(Admission::Clear);
 
         assert!(health.is_stalled(), "a zero hold must not switch the report off");
         assert_eq!(health.hold(), MIN_HOLD);
@@ -241,19 +287,24 @@ mod tests {
     #[test]
     fn write_health_should_gate_concurrent_writes_to_one_probe_after_the_hold() {
         let health = health(1);
-        health.record_unanswered();
+        health.record_unanswered(Admission::Clear);
         let last = health.streak.lock().last.expect("recorded");
 
-        assert!(
-            !health.try_admit_at(last + HOLD - Duration::from_secs(1)),
+        assert_eq!(
+            None,
+            health.try_admit_at(last + HOLD - Duration::from_secs(1)),
             "still held back during the hold"
         );
         assert!(
-            health.try_admit_at(last + HOLD),
+            matches!(
+                health.try_admit_at(last + HOLD),
+                Some(Admission::Probing(_))
+            ),
             "the first write past the hold is the probe"
         );
-        assert!(
-            !health.try_admit_at(last + HOLD),
+        assert_eq!(
+            None,
+            health.try_admit_at(last + HOLD),
             "a second write must wait for the probe to resolve"
         );
     }
@@ -261,18 +312,19 @@ mod tests {
     #[test]
     fn write_health_should_readmit_once_a_released_probe_was_never_resolved() {
         let health = health(1);
-        health.record_unanswered();
+        health.record_unanswered(Admission::Clear);
         let last = health.streak.lock().last.expect("recorded");
-        assert!(health.try_admit_at(last + HOLD));
-        assert!(
-            !health.try_admit_at(last + HOLD),
+        let probe = health.try_admit_at(last + HOLD).expect("admitted as the probe");
+        assert_eq!(
+            None,
+            health.try_admit_at(last + HOLD),
             "a second write must wait while the probe is outstanding"
         );
 
-        health.release_probe();
+        health.release_probe(probe);
 
         assert!(
-            health.try_admit_at(last + HOLD),
+            health.try_admit_at(last + HOLD).is_some(),
             "a write that never reached a tracked result must not lock the gate shut forever"
         );
         assert_eq!(
@@ -283,17 +335,45 @@ mod tests {
     }
 
     #[test]
+    fn write_health_should_not_let_an_unrelated_write_release_someone_elses_probe() {
+        let health = health(1);
+        health.record_unanswered(Admission::Clear);
+        let last = health.streak.lock().last.expect("recorded");
+        let stale_probe = health.try_admit_at(last + HOLD).expect("admitted as the probe");
+
+        // The stale probe resolves, which would normally free the slot for a fresh one.
+        health.record_unanswered(stale_probe);
+        let fresh_probe = health
+            .try_admit_at(last + HOLD + HOLD)
+            .expect("a fresh probe granted after the stale one resolved");
+
+        // A late release carrying the stale token must not touch the fresh reservation.
+        health.release_probe(stale_probe);
+
+        assert_eq!(
+            None,
+            health.try_admit_at(last + HOLD + HOLD),
+            "the fresh probe is still outstanding; the stale token cannot release it"
+        );
+        health.release_probe(fresh_probe);
+        assert!(health.try_admit_at(last + HOLD + HOLD).is_some());
+    }
+
+    #[test]
     fn write_health_should_reopen_fully_once_the_probe_is_answered() {
         let health = health(1);
-        health.record_unanswered();
+        health.record_unanswered(Admission::Clear);
         let last = health.streak.lock().last.expect("recorded");
-        assert!(health.try_admit_at(last + HOLD));
+        assert!(health.try_admit_at(last + HOLD).is_some());
 
         health.record_answered();
 
-        assert!(health.try_admit_at(last + HOLD), "recovered: no restriction left");
         assert!(
-            health.try_admit_at(last + HOLD),
+            health.try_admit_at(last + HOLD).is_some(),
+            "recovered: no restriction left"
+        );
+        assert!(
+            health.try_admit_at(last + HOLD).is_some(),
             "still no restriction for a second write"
         );
     }
@@ -301,17 +381,20 @@ mod tests {
     #[test]
     fn write_health_should_restall_and_regate_when_the_probe_times_out() {
         let health = health(1);
-        health.record_unanswered();
+        health.record_unanswered(Admission::Clear);
         let last = health.streak.lock().last.expect("recorded");
-        assert!(health.try_admit_at(last + HOLD));
+        let probe = health.try_admit_at(last + HOLD).expect("admitted as the probe");
 
-        health.record_unanswered();
+        health.record_unanswered(probe);
 
         assert!(health.is_stalled(), "the probe's own timeout restarts the hold");
         let new_last = health.streak.lock().last.expect("recorded");
-        assert!(!health.try_admit_at(new_last + HOLD - Duration::from_secs(1)));
+        assert_eq!(
+            None,
+            health.try_admit_at(new_last + HOLD - Duration::from_secs(1))
+        );
         assert!(
-            health.try_admit_at(new_last + HOLD),
+            health.try_admit_at(new_last + HOLD).is_some(),
             "a fresh probe is admitted after the new hold"
         );
     }
@@ -319,8 +402,12 @@ mod tests {
     #[test]
     fn write_health_should_never_gate_a_healthy_path() {
         let health = health(3);
-        assert!(health.try_admit());
-        health.record_unanswered();
-        assert!(health.try_admit(), "below threshold, no restriction yet");
+        assert_eq!(Some(Admission::Clear), health.try_admit());
+        health.record_unanswered(Admission::Clear);
+        assert_eq!(
+            Some(Admission::Clear),
+            health.try_admit(),
+            "below threshold, no restriction yet"
+        );
     }
 }

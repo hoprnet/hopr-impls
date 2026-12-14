@@ -1482,16 +1482,16 @@ where
         );
         // `ComponentStatus` has no way to say "probing" without a breaking change, so a stalled write
         // path is gated here: once reported healthy again, only one write goes out until it resolves.
-        // Checked right before handing the write to the sequencer, which releases it if admission here
-        // turns out not to be followed by a tracked result.
-        if !self.write_health.try_admit() {
+        // Checked right before handing the write to the sequencer, which releases or re-checks this
+        // admission at every later point where it could otherwise be lost or go stale.
+        let Some(admission) = self.write_health.try_admit() else {
             return Err(ConnectorError::InvalidState(
                 "the write path is probing after a stall; wait for the outstanding write to resolve",
             ));
-        }
+        };
         Ok(self
             .sequencer
-            .enqueue_transaction(tx_req, tx_timeout, custom_signer, operation)
+            .enqueue_transaction(tx_req, tx_timeout, custom_signer, operation, admission)
             .await?
             .and_then(move |tx| {
                 // A confirmed transaction can still have reverted inside its Safe execution, so the
