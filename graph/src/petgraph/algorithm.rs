@@ -12,8 +12,44 @@ use petgraph::{
     Direction::Outgoing,
     visit::{EdgeRef, IntoEdgeReferences, IntoEdgesDirected, NodeCount},
 };
-use rand::seq::SliceRandom;
+use rand::{RngExt, seq::SliceRandom};
 use smallvec::SmallVec;
+
+/// How outgoing edges at each DFS node are ordered before exploration.
+pub(crate) enum EdgeOrder<W> {
+    /// Uniform random permutation (used by probing to cover the topology without bias).
+    Uniform,
+    /// Weighted random permutation without replacement (Efraimidis-Spirakis via ascending
+    /// exponential keys `-ln(U) / weight`), surfacing low-latency/high-score paths first under
+    /// bounded `take_count` while preserving randomness.
+    Weighted(W),
+}
+
+fn order_edges<E, W>(edges: &mut SmallVec<[E; 16]>, order: &EdgeOrder<W>, rng: &mut impl rand::Rng)
+where
+    E: EdgeRef,
+    W: Fn(&E::Weight) -> f64,
+{
+    match order {
+        EdgeOrder::Uniform => edges.shuffle(rng),
+        EdgeOrder::Weighted(weight_fn) => {
+            if edges.len() <= 1 {
+                return;
+            }
+            let mut keyed: SmallVec<[(f64, E); 16]> = edges
+                .drain(..)
+                .map(|edge| {
+                    let w = weight_fn(edge.weight());
+                    let w = if w.is_finite() && w > 0.0 { w } else { 1e-6 };
+                    let u = rng.random::<f64>().max(f64::MIN_POSITIVE);
+                    (-u.ln() / w, edge)
+                })
+                .collect();
+            keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
+            edges.extend(keyed.into_iter().map(|(_, edge)| edge));
+        }
+    }
+}
 
 /// Calculate all simple paths from a source node to any of several target nodes.
 ///
@@ -159,12 +195,14 @@ where
         from,
         to,
         excluded_nodes,
+        None,
         min_intermediate_nodes,
         max_intermediate_nodes,
         initial_cost,
         min_cost,
         move |c, w, i, _, _| cost_fn(c, w, i),
         edge_allowed,
+        EdgeOrder::<fn(&_) -> f64>::Uniform,
         |_, _, _| {},
     )
 }
@@ -181,17 +219,19 @@ pub(crate) enum BranchDecision {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn all_simple_paths_multi_observed<'a, TargetColl, G, S, F, C, P, O>(
+pub(crate) fn all_simple_paths_multi_observed<'a, TargetColl, G, S, F, C, P, W, O>(
     graph: G,
     from: G::NodeId,
     to: &'a HashSet<G::NodeId, S>,
     excluded_nodes: Option<&'a HashSet<G::NodeId, S>>,
+    allowed_nodes: Option<&'a HashSet<G::NodeId, S>>,
     min_intermediate_nodes: usize,
     max_intermediate_nodes: Option<usize>,
     initial_cost: C,
     min_cost: Option<C>,
     cost_fn: F,
     edge_allowed: P,
+    edge_order: EdgeOrder<W>,
     mut observe: O,
 ) -> impl Iterator<Item = (TargetColl, C)> + 'a
 where
@@ -203,6 +243,7 @@ where
     C: Clone + PartialOrd + 'a,
     F: Fn(C, &<<G as IntoEdgeReferences>::EdgeRef as EdgeRef>::Weight, usize, G::NodeId, G::NodeId) -> C + 'a,
     P: Fn(&<<G as IntoEdgeReferences>::EdgeRef as EdgeRef>::Weight) -> bool + 'a,
+    W: Fn(&<<G as IntoEdgeReferences>::EdgeRef as EdgeRef>::Weight) -> f64 + 'a,
     O: FnMut(&IndexSet<G::NodeId, S>, &<G as IntoEdgeReferences>::EdgeRef, BranchDecision) + 'a,
 {
     let max_nodes = if let Some(l) = max_intermediate_nodes {
@@ -216,10 +257,10 @@ where
     // list of visited nodes
     let mut visited: IndexSet<G::NodeId, S> = IndexSet::from_iter(Some(from));
     // list of edges from currently exploring path nodes,
-    // last elem is a shuffled vec of edges of last visited node
+    // last elem is an ordered vec of edges of last visited node
     let mut rng = rand::rng();
     let mut initial: SmallVec<[_; 16]> = graph.edges_directed(from, Outgoing).collect();
-    initial.shuffle(&mut rng);
+    order_edges(&mut initial, &edge_order, &mut rng);
     let mut stack = Vec::with_capacity(max_nodes);
     stack.push(initial.into_iter());
     // accumulated cost at each depth level, parallel to visited
@@ -238,7 +279,9 @@ where
                     observe(&visited, &edge, BranchDecision::Cycle);
                     continue;
                 }
-                if excluded_nodes.is_some_and(|excl| excl.contains(&child)) {
+                if excluded_nodes.is_some_and(|excl| excl.contains(&child))
+                    || allowed_nodes.is_some_and(|allowed| !allowed.contains(&child))
+                {
                     observe(&visited, &edge, BranchDecision::Excluded);
                     continue;
                 }
@@ -287,7 +330,7 @@ where
                 if (current_nodes < (max_nodes - 1)) && to.iter().any(|n| *n != child && !visited.contains(n)) {
                     visited.insert(child);
                     let mut child_edges: SmallVec<[_; 16]> = graph.edges_directed(child, Outgoing).collect();
-                    child_edges.shuffle(&mut rng);
+                    order_edges(&mut child_edges, &edge_order, &mut rng);
                     stack.push(child_edges.into_iter());
                     costs.push(new_cost);
                 }
