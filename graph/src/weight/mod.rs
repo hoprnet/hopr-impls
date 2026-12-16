@@ -176,6 +176,8 @@ impl Observations {
                 relay_starved: _,
                 last_probe: _,
                 sent_uncapped: _,
+                ack_pending: _,
+                ack_credit: _,
             } = stream;
             (stream.probe_samples(), *disconnects)
         });
@@ -253,6 +255,7 @@ impl EdgeObservableWrite for Observations {
                 // carry ACKs for packets counted in another one; `ack_rate` clamps the ratio.
                 let acks = num_acks as f64;
                 let mut carried_sent = imm.messages_sent * ACK_DECAY;
+                let mut history_cap_scale = 1.0;
                 let mut carried_acks = imm.acks_received * ACK_DECAY;
                 let carried_uncapped = imm.sent_uncapped * ACK_DECAY;
                 // Cap historical inertia to the geometric steady-state multiple of the current
@@ -260,6 +263,7 @@ impl EdgeObservableWrite for Observations {
                 let max_carried = packets * (ACK_DECAY / (1.0 - ACK_DECAY));
                 if packets > 0.0 && carried_sent > max_carried && carried_sent > 0.0 {
                     let scale = max_carried / carried_sent;
+                    history_cap_scale = scale;
                     carried_sent = max_carried;
                     carried_acks *= scale;
                 }
@@ -272,10 +276,30 @@ impl EdgeObservableWrite for Observations {
                     1.0
                 };
                 let own_acks = acks.min(packets);
+                let surplus = acks - own_acks;
+                // The previous report's unacknowledged sends are the likeliest targets of a surplus ACK
+                // (the transport flushes ACKs in a report of their own), so they absorb it at full weight,
+                // scaled down together with the history if the cap just cut it.
+                let pending_carried = imm.ack_pending * ACK_DECAY * history_cap_scale;
+                let fill = surplus.min(pending_carried);
+                let rest = surplus - fill;
+                // ACKs that arrived before any send was counted wait as credit for the sends that follow
+                // (consumed first, undecayed), so the order of the two flushes does not matter.
+                let credit_used = imm.ack_credit.min(packets - own_acks);
                 imm.messages_sent = carried_sent + packets;
+                imm.ack_credit = (imm.ack_credit - credit_used) * ACK_DECAY;
+                if imm.messages_sent == 0.0 {
+                    imm.ack_credit += surplus;
+                }
+                imm.ack_pending = if packets > 0.0 {
+                    packets - own_acks - credit_used
+                } else {
+                    pending_carried - fill
+                };
                 // Never more acknowledgements than sends still outstanding: a surplus would stay on the books
                 // and absorb the losses of a later batch.
-                imm.acks_received = (carried_acks + own_acks + (acks - own_acks) * retained).min(imm.messages_sent);
+                imm.acks_received =
+                    (carried_acks + own_acks + credit_used + fill + rest * retained).min(imm.messages_sent);
                 imm.sent_uncapped = carried_uncapped + packets;
             }
         }
@@ -369,6 +393,11 @@ pub struct TransportImmediates {
     /// `messages_sent` as it would stand without the history cap, which says how much of the sends a
     /// late acknowledgement refers to the cap has discounted.
     sent_uncapped: f64,
+    /// Decayed count of sends from the latest report that no ACK has covered yet; a surplus ACK in a
+    /// later report is credited against these at full weight.
+    ack_pending: f64,
+    /// Decayed count of ACKs that arrived while no send was counted, waiting for the sends that follow.
+    ack_credit: f64,
     /// How often this edge was recorded as disconnected.
     ///
     /// The state alone cannot say this: a link that dropped and came back before anyone read it looks
@@ -2896,6 +2925,32 @@ mod starvation_params_tests {
             num_acks: 0,
         });
         assert_eq!(ack_rate(&obs), ack_rate(&before), "an empty report is no evidence");
+    }
+
+    #[test]
+    fn acks_reported_before_their_packets_should_be_credited() {
+        let mut obs = Observations::default();
+        for (num_packets, num_acks) in [(0, 10), (10, 0)] {
+            obs.record(EdgeWeightType::ImmediateProtocolConformance { num_packets, num_acks });
+        }
+        assert_eq!(
+            obs.immediate_qos().and_then(|i| i.ack_rate()),
+            Some(1.0),
+            "ten ACKs that arrived first must cover the ten packets that follow"
+        );
+    }
+
+    #[test]
+    fn late_acks_for_recent_packets_should_not_be_discounted_by_older_history() {
+        let mut obs = Observations::default();
+        for (num_packets, num_acks) in [(1000, 1000), (10, 0), (0, 10)] {
+            obs.record(EdgeWeightType::ImmediateProtocolConformance { num_packets, num_acks });
+        }
+        let rate = obs.immediate_qos().and_then(|i| i.ack_rate()).expect("sampled");
+        assert!(
+            rate > 0.99,
+            "ACKs flushed apart from their packets must read as acknowledged, got {rate}"
+        );
     }
 
     #[test]
