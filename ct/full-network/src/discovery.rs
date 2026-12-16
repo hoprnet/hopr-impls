@@ -13,7 +13,10 @@ use hopr_api::{
     ct::{CoverTrafficGeneration, ProbeRouting, ProbingTrafficGeneration},
     graph::{
         NetworkGraphTraverse, NetworkGraphView,
-        traits::{EdgeImmediateProtocolObservable, EdgeLinkObservable, EdgeNetworkObservableRead, EdgeObservableRead},
+        function::EdgeValueFn,
+        traits::{
+            EdgeImmediateProtocolObservable, EdgeLinkObservable, EdgeNetworkObservableRead, EdgeObservableRead, ValueFn,
+        },
     },
     types::{
         crypto::types::OffchainPublicKey,
@@ -272,6 +275,9 @@ struct NeighborSamples {
     sample: VecDeque<OffchainPublicKey>,
     /// Measured peers, from which the random re-add draws.
     measured: Vec<OffchainPublicKey>,
+    /// Peers in `sample` that are there only because their last probe is old, so the age is checked
+    /// again when their turn comes.
+    age_only: HashSet<OffchainPublicKey>,
 }
 
 impl NeighborSamples {
@@ -281,10 +287,11 @@ impl NeighborSamples {
     }
 
     /// Takes the next peer of the current sample that still needs a probe.
-    fn take_next(&mut self, needs_probe: impl Fn(&OffchainPublicKey) -> bool) -> Option<OffchainPublicKey> {
+    fn take_next(&mut self, needs_probe: impl Fn(&OffchainPublicKey, bool) -> bool) -> Option<OffchainPublicKey> {
         while let Some(peer) = self.sample.pop_front() {
-            // A peer may have been measured out or disconnected since the sample was built.
-            if needs_probe(&peer) {
+            // A peer may have been measured out, probed or disconnected since the sample was built.
+            let age_only = self.age_only.remove(&peer);
+            if needs_probe(&peer, age_only) {
                 return Some(peer);
             }
         }
@@ -301,9 +308,20 @@ impl NeighborSamples {
     }
 
     /// Replaces the sample for the next pass through the graph.
-    fn install(&mut self, sample: VecDeque<OffchainPublicKey>, measured: Vec<OffchainPublicKey>) {
+    fn install(
+        &mut self,
+        sample: VecDeque<OffchainPublicKey>,
+        measured: Vec<OffchainPublicKey>,
+        age_only: HashSet<OffchainPublicKey>,
+    ) {
         self.sample = sample;
         self.measured = measured;
+        self.age_only = age_only;
+    }
+
+    /// Drops state for peers that are no longer present in the graph.
+    fn retain_peers(&mut self, live: &HashSet<OffchainPublicKey>) {
+        self.states.retain(|peer, _| live.contains(peer));
     }
 }
 
@@ -321,6 +339,15 @@ struct LoopbackPass {
     evidence: HashSet<(OffchainPublicKey, OffchainPublicKey)>,
     /// Focus `paths` was built for, so a focus change rebuilds it.
     focus: Option<HashSet<OffchainPublicKey>>,
+    /// [`EgressControl::wake_probing`] generation observed when `paths` was built.
+    wake_generation: u64,
+    /// Every edge the routes of `paths` cross, and whether it showed a SURB anomaly when last looked at.
+    /// An edge that turns anomalous is the only reason to validate the routes behind the cursor.
+    edge_anomalies: HashMap<(OffchainPublicKey, OffchainPublicKey), bool>,
+    /// An edge turned anomalous but no queued route was promoted for it (its loop was left out of the pass).
+    /// Stays set until the pass is rebuilt, so a later wake still rebuilds even though the edge has already
+    /// been seen as turned.
+    unpromoted_anomaly: bool,
 }
 
 impl LoopbackPass {
@@ -332,8 +359,11 @@ impl LoopbackPass {
     }
 
     /// Whether the pass must be rebuilt before the next candidate is offered.
-    fn is_spent(&self, focus: Option<&HashSet<OffchainPublicKey>>) -> bool {
-        self.paths.is_empty() || self.cursor >= self.paths.len() || self.focus.as_ref() != focus
+    fn is_spent(&self, focus: Option<&HashSet<OffchainPublicKey>>, wake_generation: u64) -> bool {
+        self.paths.is_empty()
+            || self.cursor >= self.paths.len()
+            || self.focus.as_ref() != focus
+            || self.wake_generation != wake_generation
     }
 
     /// Whether a pass ran to its end, i.e. covered its whole candidate set.
@@ -341,17 +371,20 @@ impl LoopbackPass {
         !self.paths.is_empty() && self.cursor >= self.paths.len()
     }
 
-    /// Installs a pass built for `focus`, with the cursor back at its start.
+    /// Installs a pass built for `focus` at `wake_generation`, with the cursor back at its start.
     fn install(
         &mut self,
         paths: Vec<WeightedRoute>,
         evidence: HashSet<(OffchainPublicKey, OffchainPublicKey)>,
         focus: Option<HashSet<OffchainPublicKey>>,
+        wake_generation: u64,
     ) {
         self.paths = paths;
         self.cursor = 0;
         self.evidence = evidence;
         self.focus = focus;
+        self.wake_generation = wake_generation;
+        self.unpromoted_anomaly = false;
     }
 }
 
@@ -381,24 +414,40 @@ where
             // Scoped so the shared borrow of the graph ends before the rebuild below needs `&mut self`.
             let taken = {
                 let (graph, me, connected_only) = (&self.graph, self.me, self.cfg.probe_connected_only);
-                self.samples
-                    .take_next(|peer| neighbor_needs_probe(graph, me, connected_only, peer))
+                let (recheck_age, now_unix) = (
+                    self.cfg.neighbor_recheck_age,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default(),
+                );
+                self.samples.take_next(|peer, age_only| {
+                    neighbor_needs_probe(graph, me, connected_only, peer)
+                        && (!age_only
+                            || recheck_age.is_none_or(|max_age| {
+                                graph
+                                    .edge(&me, peer)
+                                    .as_ref()
+                                    .and_then(|obs| obs.immediate_qos())
+                                    .map(|imm| imm.last_probe())
+                                    .is_none_or(|last| last.is_zero() || now_unix.saturating_sub(last) >= max_age)
+                            }))
+                })
             };
             if let Some(peer) = taken {
                 return Some(peer);
             }
 
-            // Every measured peer is left alone while it stays connected. Re-add one at random, so a
-            // stale assumption about a static link cannot hold forever.
-            if let Some(peer) = self.samples.readd(self.cfg.readd_probability) {
-                return Some(peer);
+            // The sample ran out: refresh it first, so a cached measured list cannot hide peers that
+            // went stale or degraded since it was built.
+            if !rebuilt {
+                self.rebuild_sample().await;
+                rebuilt = true;
+                continue;
             }
 
-            if rebuilt {
-                return None;
-            }
-            self.rebuild_sample().await;
-            rebuilt = true;
+            // Every measured peer is left alone while it stays connected. Re-add one at random, so a
+            // stale assumption about a static link cannot hold forever.
+            return self.samples.readd(self.cfg.readd_probability);
         }
     }
 
@@ -406,13 +455,19 @@ where
     async fn rebuild_sample(&mut self) {
         let mut fresh = Vec::new();
         let mut degraded = Vec::new();
+        let mut stale = Vec::new();
         let mut measured = Vec::new();
+        let mut seen = HashSet::new();
         let mut nodes = self.graph.nodes();
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
 
         while let Some(peer) = nodes.next().await {
             if peer == self.me {
                 continue;
             }
+            seen.insert(peer);
 
             let obs = self.graph.edge(&self.me, &peer);
             let immediate = obs.as_ref().and_then(|obs| obs.immediate_qos());
@@ -458,20 +513,100 @@ where
 
             if deficit > 0.0 {
                 degraded.push((peer, deficit));
+            } else if let Some(max_age) = self.cfg.neighbor_recheck_age
+                && let Some(last_probe) = immediate.map(|imm| imm.last_probe()).filter(|t| !t.is_zero())
+                && now_unix.saturating_sub(last_probe) >= max_age
+            {
+                stale.push((peer, now_unix.saturating_sub(last_probe)));
             } else {
                 measured.push(peer);
             }
         }
 
-        // The further below its threshold a peer sits, the more often it is reprobed, so the deepest
-        // deficit leads the sample.
-        degraded.sort_by(|left, right| right.1.total_cmp(&left.1));
+        self.samples.retain_peers(&seen);
 
+        // The further below its threshold a peer sits, the more often it is reprobed, so the deepest
+        // deficit leads the sample, followed by stale peers oldest-first.
+        degraded.sort_by(|left, right| right.1.total_cmp(&left.1));
+        stale.sort_by_key(|left| std::cmp::Reverse(left.1));
+
+        let age_only = stale.iter().map(|(peer, _)| *peer).collect();
         let sample = uniform_shuffle(fresh)
             .into_iter()
             .chain(degraded.into_iter().map(|(peer, _)| peer))
+            .chain(stale.into_iter().map(|(peer, _)| peer))
             .collect();
-        self.samples.install(sample, measured);
+        self.samples.install(sample, measured, age_only);
+    }
+}
+
+// Full route validations run by `LoopbackProber::carried_anomaly_is_valid` on this thread.
+#[cfg(test)]
+thread_local! {
+    static FUNDING_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Positive floor weight for a loop unvalued by routing (e.g. crossing a starved relay) so it
+/// still receives recovery probes instead of being dropped at weight zero.
+const UNVALUED_RECOVERY_WEIGHT: f64 = 0.05;
+
+/// Bounded history of recently offered loopbacks used to rotate coverage across cycles without
+/// growing DFS enumeration windows.
+const RECENTLY_PROBED_CAP: usize = LOOPBACK_SAMPLE * 4;
+
+/// Classified loopback candidate ready to be placed into its priority tier.
+#[derive(Clone)]
+struct LoopbackCandidate {
+    route: WeightedRoute,
+    path_id: PathId,
+    has_anomaly: bool,
+    has_unmeasured_latency: bool,
+}
+
+/// Focus and exploration buckets for a single priority tier (unmeasured or measured).
+#[derive(Default)]
+struct TierBuckets {
+    forward: Vec<WeightedRoute>,
+    returning: Vec<WeightedRoute>,
+    all: Vec<WeightedRoute>,
+}
+
+impl TierBuckets {
+    fn push_focused(&mut self, relevance: FocusRelevance, route: WeightedRoute) {
+        match relevance {
+            FocusRelevance::Forward => self.forward.push(route),
+            FocusRelevance::Return => self.returning.push(route),
+        }
+    }
+
+    fn into_pass(
+        self,
+        has_focus: bool,
+        best_cap: usize,
+        explore_share: f64,
+        recent: &HashSet<PathId>,
+    ) -> (Vec<WeightedRoute>, usize) {
+        let prefer_fresh = |items: Vec<WeightedRoute>| -> Vec<WeightedRoute> {
+            let (fresh, seen): (Vec<_>, Vec<_>) = items
+                .into_iter()
+                .partition(|(route, _)| route_path_id(route).is_none_or(|id| !recent.contains(&id)));
+            if fresh.is_empty() { seen } else { fresh }
+        };
+        let by_weight = |mut paths: Vec<WeightedRoute>| {
+            paths.sort_by(|left, right| right.1.total_cmp(&left.1));
+            paths
+        };
+
+        let all = prefer_fresh(self.all);
+        let ranked = if has_focus {
+            let mut ranked = by_weight(prefer_fresh(self.forward));
+            ranked.extend(by_weight(prefer_fresh(self.returning)));
+            ranked
+        } else {
+            by_weight(all.clone())
+        };
+        let used = ranked.len().min(best_cap);
+        (split_pass(ranked, all, best_cap, explore_share), used)
     }
 }
 
@@ -485,13 +620,10 @@ struct LoopbackProber<U> {
     graph: U,
     pass: LoopbackPass,
     coverage: Arc<CoverageCounters>,
-    /// How far into the enumeration the next pass starts.
-    ///
-    /// The enumeration returns a stable prefix of a bounded sample, so taking the same first
-    /// `LOOPBACK_SAMPLE` paths every cycle would leave the rest of the network unvisited. Each pass
-    /// therefore starts `LOOPBACK_SAMPLE` paths further in and wraps once the enumeration is
-    /// exhausted, so successive cycles reach different paths.
-    window: usize,
+    wake_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Bounded set of recently offered `PathId`s, deprioritized on the next cycle so successive
+    /// bounded samples cover distinct regions of a dense graph in O(1) work per pass.
+    recently_probed: HashSet<PathId>,
 }
 
 impl<U> LoopbackProber<U>
@@ -503,9 +635,192 @@ where
         + Sync
         + 'static,
 {
+    /// The directed edges of a `ProbeRouting::Looping` route, closing edge included.
+    fn route_edges(&self, route: &ProbeRouting) -> Vec<(OffchainPublicKey, OffchainPublicKey)> {
+        let ProbeRouting::Looping((
+            DestinationRouting::Forward {
+                forward_options: RoutingOptions::IntermediatePath(path),
+                ..
+            },
+            _,
+        )) = route
+        else {
+            return Vec::new();
+        };
+        let intermediates: Vec<OffchainPublicKey> = path
+            .as_ref()
+            .iter()
+            .filter_map(|node| match node {
+                NodeId::Offchain(key) => Some(*key),
+                _ => None,
+            })
+            .collect();
+        loopback_edge_pairs(self.me, &intermediates).collect()
+    }
+
+    /// Returns `true` when any edge of a `ProbeRouting::Looping` route currently shows a SURB anomaly.
+    fn route_has_surb_anomaly(&self, route: &ProbeRouting) -> bool {
+        self.route_edges(route)
+            .iter()
+            .any(|(src, dst)| self.graph.edge(src, dst).as_ref().is_some_and(edge_has_surb_anomaly))
+    }
+
+    /// The edges of the current pass that turned anomalous since they were last looked at.
+    fn refresh_edge_anomalies(&mut self) -> HashSet<(OffchainPublicKey, OffchainPublicKey)> {
+        let mut turned = HashSet::new();
+        for (edge, anomalous) in &mut self.pass.edge_anomalies {
+            let now = self
+                .graph
+                .edge(&edge.0, &edge.1)
+                .as_ref()
+                .is_some_and(edge_has_surb_anomaly);
+            if now && !*anomalous {
+                turned.insert(*edge);
+            }
+            *anomalous = now;
+        }
+        turned
+    }
+
+    /// Validates a carried `ProbeRouting::Looping` route against the current graph topology,
+    /// closing-edge reachability, and loopback funding constraints (matching
+    /// `simple_loopback_to_self`), returning `true` only when it is still routable and at least
+    /// one edge shows a SURB anomaly.
+    fn carried_anomaly_is_valid(&self, route: &ProbeRouting) -> bool {
+        #[cfg(test)]
+        FUNDING_VALIDATIONS.with(|count| count.set(count.get() + 1));
+        let ProbeRouting::Looping((
+            DestinationRouting::Forward {
+                forward_options: RoutingOptions::IntermediatePath(path),
+                ..
+            },
+            _,
+        )) = route
+        else {
+            return false;
+        };
+        let intermediates: Vec<OffchainPublicKey> = path
+            .as_ref()
+            .iter()
+            .filter_map(|node| match node {
+                NodeId::Offchain(key) => Some(*key),
+                _ => None,
+            })
+            .collect();
+        if intermediates.len() != path.as_ref().len()
+            || !(MIN_LOOPBACK_HOPS..=MAX_LOOPBACK_HOPS).contains(&intermediates.len())
+            || intermediates.contains(&self.me)
+        {
+            return false;
+        }
+        let mut unique = HashSet::with_capacity(intermediates.len());
+        if !intermediates.iter().all(|k| unique.insert(*k)) {
+            return false;
+        }
+        let edges: Vec<_> = loopback_edge_pairs(self.me, &intermediates).collect();
+        let Some(closing) = edges.last() else {
+            return false;
+        };
+        // Closing edge `last_relay -> me` must still exist and not be known disconnected.
+        let Some(closing_obs) = self.graph.edge(&closing.0, &closing.1) else {
+            return false;
+        };
+        if closing_obs.immediate_qos().and_then(|imm| imm.is_connected()) == Some(false) {
+            return false;
+        }
+        let has_anomaly = edge_has_surb_anomaly(&closing_obs)
+            || edges[..edges.len() - 1]
+                .iter()
+                .any(|(src, dst)| self.graph.edge(src, dst).as_ref().is_some_and(edge_has_surb_anomaly));
+        has_anomaly && self.loop_is_funded(&edges)
+    }
+
+    /// Whether every edge of the loop but the closing one passes the loopback funding constraint
+    /// (matching `simple_loopback_to_self`). A missing edge fails it.
+    fn loop_is_funded(&self, edges: &[(OffchainPublicKey, OffchainPublicKey)]) -> bool {
+        let Some((_, interior)) = edges.split_last() else {
+            return false;
+        };
+        let Some(count) = std::num::NonZeroUsize::new(edges.len()) else {
+            return false;
+        };
+        let value_fn = EdgeValueFn::forward_without_self_loopback(
+            count,
+            hopr_network_graph::DEFAULT_EDGE_PENALTY,
+            0.0,
+            self.graph.ticket_face_value(),
+        );
+        let initial = value_fn.initial_value();
+        let min_value = value_fn.min_value();
+        let eval = value_fn.into_value_fn();
+        for (idx, (src, dst)) in interior.iter().enumerate() {
+            let Some(obs) = self.graph.edge(src, dst) else {
+                return false;
+            };
+            // Each edge is judged on its own: a zero ack rate or score upstream would leave the
+            // accumulated value at zero, and a later funding failure (`-0.0`) would pass `< min`.
+            if min_value.is_some_and(|min| eval(initial, &obs, idx) < min) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// The next loopback path, taken from the persistent cursor over the current pass.
     fn next(&mut self, control: &ControlState) -> Option<ProbeRouting> {
-        if self.pass.is_spent(control.focus.as_deref()) {
+        let current_gen = self.wake_generation.load(std::sync::atomic::Ordering::Acquire);
+        let mut woken = self.pass.wake_generation != current_gen;
+        // A wake that turns no edge of the pass anomalous reveals no new urgent work: it is consumed, and
+        // the pass carries on from its cursor instead of starting over at the loops it already offered.
+        if woken
+            && !self.pass.is_spent(control.focus.as_deref(), self.pass.wake_generation)
+            && self.refresh_edge_anomalies().is_empty()
+            && !self.pass.unpromoted_anomaly
+        {
+            self.pass.wake_generation = current_gen;
+            woken = false;
+        }
+        let carried_anomalies: Vec<WeightedRoute> = if woken {
+            // A wake that did turn an edge rebuilds from a bounded sample that may not contain the loops that
+            // already showed an anomaly, offered or not, the head included. Pool them from the outgoing pass;
+            // the rebuild validates them.
+            self.pass
+                .paths
+                .iter()
+                .filter(|(route, _)| self.route_has_surb_anomaly(route))
+                .cloned()
+                .collect()
+        } else if self
+            .pass
+            .paths
+            .get(self.pass.cursor)
+            .is_some_and(|(head, _)| !self.route_has_surb_anomaly(head))
+        {
+            // Only routes crossing an edge that turned anomalous need the full validation; a stable pass
+            // just advances its cursor.
+            let turned = self.refresh_edge_anomalies();
+            if turned.is_empty() {
+                Vec::new()
+            } else {
+                let promoted: Vec<WeightedRoute> = self.pass.paths[self.pass.cursor + 1..]
+                    .iter()
+                    .filter(|(route, _)| {
+                        self.route_edges(route).iter().any(|edge| turned.contains(edge))
+                            && self.carried_anomaly_is_valid(route)
+                    })
+                    .cloned()
+                    .collect();
+                // The edge is now recorded as turned, so a wake would see no transition: keep it pending.
+                if promoted.is_empty() {
+                    self.pass.unpromoted_anomaly = true;
+                }
+                promoted
+            }
+        } else {
+            Vec::new()
+        };
+
+        if self.pass.is_spent(control.focus.as_deref(), current_gen) || !carried_anomalies.is_empty() {
             // A pass that ran to its end is a full cycle over the candidate set; report what it saw.
             if self.pass.is_complete() {
                 tracing::debug!(
@@ -515,64 +830,90 @@ where
                 );
                 self.coverage.record_cycle(self.pass.evidence.len());
             }
-            self.rebuild_pass(control);
+            self.rebuild_pass(control, current_gen, carried_anomalies);
         }
 
-        self.pass.next()
+        let route = self.pass.next()?;
+        if let Some(id) = route_path_id(&route) {
+            if self.recently_probed.len() >= RECENTLY_PROBED_CAP {
+                self.recently_probed.clear();
+            }
+            self.recently_probed.insert(id);
+        }
+        Some(route)
     }
 
-    /// Builds one full pass over the loopback candidates: the best paths first, the exploration
-    /// share interleaved among them, and the cursor back at the start of a fresh random order.
-    fn rebuild_pass(&mut self, control: &ControlState) {
-        let mut all = Vec::new();
-        let mut forward = Vec::new();
-        let mut returning = Vec::new();
+    /// Builds one full pass over the loopback candidates, ordered by urgency:
+    /// 1. Loops intersecting an edge with a SURB anomaly (live collapse or severely degraded rate).
+    /// 2. Loops containing interior edges that still lack a latency measurement.
+    /// 3. Already-measured loops, keeping focus and best/explore weighting intact.
+    fn rebuild_pass(&mut self, control: &ControlState, wake_generation: u64, carried_anomalies: Vec<WeightedRoute>) {
+        let mut carried: Vec<WeightedRoute> = Vec::new();
+        let mut anomalies: Vec<WeightedRoute> = Vec::new();
+        let mut anomaly_ids: HashSet<PathId> = HashSet::new();
+        let mut unmeasured = TierBuckets::default();
+        let mut measured = TierBuckets::default();
         let mut evidence = HashSet::new();
-
-        // Ask for one window more than the pass will use, so a short answer tells us the
-        // enumeration is exhausted and the window has to wrap.
-        let wanted = self.window + LOOPBACK_SAMPLE;
-        let mut exhausted = false;
+        // What each edge showed when the route crossing it was classified. An edge that turns anomalous after
+        // that is a change the pass has to see, so the first reading it was classified on is the baseline.
+        let mut classified: HashMap<(OffchainPublicKey, OffchainPublicKey), bool> = HashMap::new();
+        // Seed any still-valid anomalous routes detected in the outgoing pass so bounded resampling
+        // in a large graph cannot drop them back out of Tier 1.
+        for route in carried_anomalies {
+            if self.carried_anomaly_is_valid(&route.0)
+                && let Some(id) = route_path_id(&route.0)
+                && anomaly_ids.insert(id)
+            {
+                for edge in self.route_edges(&route.0) {
+                    let obs = self.graph.edge(&edge.0, &edge.1);
+                    note_classified(
+                        &mut classified,
+                        &[(edge, obs.as_ref().is_some_and(edge_has_surb_anomaly))],
+                    );
+                    // The route was not weighed, so its healthy edges would otherwise miss the coverage.
+                    if obs.as_ref().is_some_and(edge_has_healthy_surb_evidence) {
+                        evidence.insert(edge);
+                    }
+                }
+                carried.push(route);
+            }
+        }
 
         for hops in LOOPBACK_HOP_COUNTS {
             if let Some(exits) = control.focus.as_deref() {
-                let focused = self.graph.focused_loopback(hops, Some(wanted), exits);
-                exhausted |= focused.len() < wanted;
-                for (path, path_id, relevance) in focused.into_iter().skip(self.window) {
-                    if let Some(candidate) = self.weigh_candidate(path, path_id, &control.weights, &mut evidence) {
-                        match relevance {
-                            FocusRelevance::Forward => forward.push(candidate),
-                            FocusRelevance::Return => returning.push(candidate),
+                for (path, path_id, relevance) in self.graph.focused_loopback(hops, Some(LOOPBACK_SAMPLE), exits) {
+                    if let Some(candidate) =
+                        self.weigh_candidate(path, path_id, &control.weights, &mut evidence, &mut classified)
+                    {
+                        if candidate.has_anomaly {
+                            if anomaly_ids.insert(candidate.path_id) {
+                                anomalies.push(candidate.route);
+                            }
+                        } else if candidate.has_unmeasured_latency {
+                            unmeasured.push_focused(relevance, candidate.route);
+                        } else {
+                            measured.push_focused(relevance, candidate.route);
                         }
                     }
                 }
             }
 
-            let simple = self.graph.simple_loopback_to_self(hops, Some(wanted));
-            exhausted |= simple.len() < wanted;
-            for (path, path_id) in simple.into_iter().skip(self.window) {
-                if let Some(candidate) = self.weigh_candidate(path, path_id, &control.weights, &mut evidence) {
-                    all.push(candidate);
+            for (path, path_id) in self.graph.simple_loopback_to_self(hops, Some(LOOPBACK_SAMPLE)) {
+                if let Some(candidate) =
+                    self.weigh_candidate(path, path_id, &control.weights, &mut evidence, &mut classified)
+                {
+                    if candidate.has_anomaly {
+                        if anomaly_ids.insert(candidate.path_id) {
+                            anomalies.push(candidate.route);
+                        }
+                    } else if candidate.has_unmeasured_latency {
+                        unmeasured.all.push(candidate.route);
+                    } else {
+                        measured.all.push(candidate.route);
+                    }
                 }
             }
         }
-
-        self.window = if exhausted { 0 } else { self.window + LOOPBACK_SAMPLE };
-
-        // The best set is the selection, not a weighted draw from it: it is what the path owner
-        // values most. With a focus it also stays around the exits, forward loops ahead of return
-        // ones, so the paths routing will take there are the ones kept measured.
-        let by_weight = |mut paths: Vec<WeightedRoute>| {
-            paths.sort_by(|left, right| right.1.total_cmp(&left.1));
-            paths
-        };
-        let ranked = if control.focus.is_some() {
-            let mut ranked = by_weight(forward);
-            ranked.extend(by_weight(returning));
-            ranked
-        } else {
-            by_weight(all.clone())
-        };
 
         // A window that spends fewer probes than the set holds cannot re-measure more paths than
         // that either, so the best set never exceeds the cap the consumer set for it.
@@ -582,52 +923,130 @@ where
             .min(control.best_set_cap.unwrap_or(usize::MAX))
             .max(1);
         let explore_share = 1.0 - self.cfg.best_path_share;
-        let paths = split_pass(ranked, all, best_cap, explore_share);
+        let has_focus = control.focus.is_some();
+
+        // The carried routes and the fresh sample together stay within one sample, so repeated wakes cannot
+        // grow the urgent tier toward every anomalous loop of the graph. Newly detected routes take their room
+        // first, so a fresh collapse cannot lose its slot to routes the pass already knew.
+        let mut urgent = weighted_shuffle(anomalies);
+        urgent.truncate(LOOPBACK_SAMPLE);
+        let mut carried = weighted_shuffle(carried);
+        carried.truncate(LOOPBACK_SAMPLE - urgent.len());
+        urgent.extend(carried);
+        let mut paths = weighted_shuffle(urgent);
+        paths.extend(ordinary_passes(
+            unmeasured,
+            measured,
+            has_focus,
+            best_cap,
+            explore_share,
+            &self.recently_probed,
+        ));
+
         tracing::debug!(paths = paths.len(), explore_share, "rebuilt loopback probe pass");
 
-        self.pass.install(paths, evidence, control.focus.as_deref().cloned());
+        self.pass
+            .install(paths, evidence, control.focus.as_deref().cloned(), wake_generation);
+        self.pass.edge_anomalies = self
+            .pass
+            .paths
+            .iter()
+            .flat_map(|(route, _)| self.route_edges(route))
+            .map(|edge| {
+                let anomalous = classified.get(&edge).copied().unwrap_or_else(|| {
+                    self.graph
+                        .edge(&edge.0, &edge.1)
+                        .as_ref()
+                        .is_some_and(edge_has_surb_anomaly)
+                });
+                (edge, anomalous)
+            })
+            .collect();
+        self.pass.edge_anomalies.extend(classified);
     }
 
-    /// Weighs a candidate, and skips it when any of its edges already carries fresh SURB evidence.
-    ///
-    /// A path whose edges are already measured by real traffic needs no probe: the probe budget is
-    /// better spent where nothing is known.
+    /// Weighs a candidate, skipping it only when every edge carries healthy SURB evidence and
+    /// none shows a SURB anomaly.
     fn weigh_candidate(
         &self,
         path: Vec<OffchainPublicKey>,
         path_id: PathId,
         weights: &PathWeights,
         evidence: &mut HashSet<(OffchainPublicKey, OffchainPublicKey)>,
-    ) -> Option<WeightedRoute> {
+        classified: &mut HashMap<(OffchainPublicKey, OffchainPublicKey), bool>,
+    ) -> Option<LoopbackCandidate> {
         let intermediates = strip_loopback_endpoints(path, &self.me);
         let edges: Vec<_> = loopback_edge_pairs(self.me, &intermediates).collect();
         let mut evidenced = Vec::new();
+        let mut has_anomaly = false;
+        let mut has_unmeasured_latency = false;
+        let mut edge_anomalies = Vec::with_capacity(edges.len());
 
-        for (src, dst) in &edges {
-            if self
-                .graph
-                .edge(src, dst)
-                .is_some_and(|obs| edge_has_fresh_evidence(&obs))
-            {
+        for (idx, (src, dst)) in edges.iter().enumerate() {
+            let obs = self.graph.edge(src, dst);
+            let anomalous = obs.as_ref().is_some_and(edge_has_surb_anomaly);
+            edge_anomalies.push(((*src, *dst), anomalous));
+            if anomalous {
+                has_anomaly = true;
+            }
+            if obs.as_ref().is_some_and(edge_has_healthy_surb_evidence) {
                 evidenced.push((*src, *dst));
+            }
+            // Interior edges (`1..len-1`) are the remote relay-to-relay edges that only loopbacks
+            // can measure for latency.
+            if idx > 0
+                && idx + 1 < edges.len()
+                && obs
+                    .as_ref()
+                    .and_then(|o| o.intermediate_qos().and_then(|q| q.average_latency()))
+                    .is_none()
+            {
+                has_unmeasured_latency = true;
             }
         }
 
-        // Only a path every edge of which is already measured by traffic is a wasted probe: the
-        // rest still measures the edges without evidence, and the graph attributes the outcome per
-        // edge. A path with more of them is worth more, so its weight is scaled by that count.
-        // The metric counts edges with evidence, whichever loops they sit on.
+        // Only healthy SURB evidence counts toward traffic coverage.
         evidence.extend(evidenced.iter().copied());
+        // Skipped loops are recorded too: an edge of one that starts failing must still turn a wake into a rebuild.
+        note_classified(classified, &edge_anomalies);
 
         let unmeasured = edges.len().saturating_sub(evidenced.len());
-        if unmeasured == 0 {
+        if !has_anomaly && unmeasured == 0 {
+            return None;
+        }
+        // The graph's own selection can still hand out a loop an unfunded channel makes unroutable.
+        if !self.loop_is_funded(&edges) {
             return None;
         }
 
-        let weight = weights.weight_of(&intermediates, path_id).unwrap_or(0.0) * unmeasured as f64;
+        // Starved or unvalued loops keep a positive recovery floor so they are not dropped when
+        // routing assigns them zero or `None`.
+        let base_weight = weights
+            .weight_of(&intermediates, path_id)
+            .unwrap_or(UNVALUED_RECOVERY_WEIGHT);
+        let weight = base_weight * unmeasured.max(1) as f64;
         let route = ProbeRouting::Looping((loopback_routing(self.me.into(), intermediates)?, path_id));
 
-        Some((route, weight))
+        Some(LoopbackCandidate {
+            route: (route, weight),
+            path_id,
+            has_anomaly,
+            has_unmeasured_latency,
+        })
+    }
+}
+
+/// Folds the edge readings a route was classified on into `classified`, keeping a quiet reading over a later
+/// anomalous one so an edge that turned in between still reads as turned.
+fn note_classified(
+    classified: &mut HashMap<(OffchainPublicKey, OffchainPublicKey), bool>,
+    readings: &[((OffchainPublicKey, OffchainPublicKey), bool)],
+) {
+    for &(edge, anomalous) in readings {
+        classified
+            .entry(edge)
+            .and_modify(|seen| *seen &= anomalous)
+            .or_insert(anomalous);
     }
 }
 
@@ -652,12 +1071,18 @@ where
     }
 }
 
-/// Whether the edge carries evidence from real traffic, which probing has no reason to duplicate.
-fn edge_has_fresh_evidence(obs: &Observations) -> bool {
-    // Both signals read the SURB window; either one is evidence that traffic crossed the edge.
-    obs.intermediate_qos().is_some_and(|intermediate| {
-        intermediate.surb_delivery_rate().is_some() || intermediate.traffic_rate().is_some()
-    })
+/// Whether the edge carries healthy evidence from real SURB traffic, which probing has no reason
+/// to duplicate. Dead or collapsing SURB streams return `false`.
+fn edge_has_healthy_surb_evidence(obs: &Observations) -> bool {
+    obs.intermediate_qos()
+        .is_some_and(|intermediate| intermediate.has_healthy_surb_evidence())
+}
+
+/// Whether the edge carries a SURB anomaly (live collapse or severely degraded rate) that probing
+/// should immediately verify via loopbacks.
+fn edge_has_surb_anomaly(obs: &Observations) -> bool {
+    obs.intermediate_qos()
+        .is_some_and(|intermediate| intermediate.has_surb_anomaly())
 }
 
 /// A uniform random permutation.
@@ -687,6 +1112,26 @@ fn route_path_id(route: &ProbeRouting) -> Option<PathId> {
     }
 }
 
+/// The unmeasured tier's pass followed by the measured tier's.
+fn ordinary_passes(
+    unmeasured: TierBuckets,
+    measured: TierBuckets,
+    has_focus: bool,
+    best_cap: usize,
+    explore_share: f64,
+    recent: &HashSet<PathId>,
+) -> Vec<WeightedRoute> {
+    // One best-set budget for both tiers, spent in priority order; what a tier leaves out of its best
+    // set stays eligible for exploration.
+    let (mut paths, used) = unmeasured.into_pass(has_focus, best_cap, explore_share, recent);
+    paths.extend(
+        measured
+            .into_pass(has_focus, best_cap.saturating_sub(used), explore_share, recent)
+            .0,
+    );
+    paths
+}
+
 /// Splits the candidates into the best set and the exploration set, then interleaves them.
 ///
 /// The best set is the highest-weighted paths (`ranked` must already be sorted by weight, which is
@@ -698,11 +1143,16 @@ fn split_pass(
     best_cap: usize,
     explore_share: f64,
 ) -> Vec<WeightedRoute> {
-    let best = weighted_shuffle(ranked.into_iter().take(best_cap).collect());
-    let best_paths: HashSet<PathId> = best.iter().filter_map(|(route, _)| route_path_id(route)).collect();
+    let mut ranked = ranked;
+    // Ranked routes the cap leaves out are still candidates for exploration, focused ones included: they
+    // are in no general sample.
+    let displaced = ranked.split_off(best_cap.min(ranked.len()));
+    let best = weighted_shuffle(ranked);
+    let mut taken: HashSet<PathId> = best.iter().filter_map(|(route, _)| route_path_id(route)).collect();
     let explore = weighted_shuffle(
         all.into_iter()
-            .filter(|(route, _)| route_path_id(route).is_none_or(|id| !best_paths.contains(&id)))
+            .chain(displaced)
+            .filter(|(route, _)| route_path_id(route).is_none_or(|id| taken.insert(id)))
             .collect(),
     );
 
@@ -863,7 +1313,7 @@ where
                 samples: NeighborSamples::default(),
             },
             self.control.subscribe(),
-            self.control.wake_handle(),
+            self.control.wake_neighbors_handle(),
             self.cfg.recheck_interval,
         );
 
@@ -874,10 +1324,11 @@ where
                 graph: self.graph.clone(),
                 pass: LoopbackPass::default(),
                 coverage: self.control.coverage_counters(),
-                window: 0,
+                wake_generation: self.control.wake_generation_handle(),
+                recently_probed: HashSet::new(),
             },
             self.control.subscribe(),
-            self.control.wake_handle(),
+            self.control.wake_loopbacks_handle(),
             self.cfg.recheck_interval,
         );
 
@@ -896,7 +1347,7 @@ mod tests {
     use hopr_api::{
         OffchainKeypair,
         ct::{ProbeRouting, ProbingTrafficGeneration},
-        graph::{NetworkGraphUpdate, NetworkGraphWrite},
+        graph::{NetworkGraphUpdate, NetworkGraphWrite, traits::EdgeObservableWrite},
         types::{crypto::keypairs::Keypair, internal::NodeId},
     };
     use hopr_network_graph::ChannelGraph;
@@ -2007,6 +2458,731 @@ mod tests {
         assert!(
             loopback_routing(me_node, stripped_path).is_some(),
             "intermediates-only path should be routable"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn neighbor_recheck_age_should_measure_immediate_probe_freshness_despite_loopback_credits()
+    -> anyhow::Result<()> {
+        let me = random_key();
+        let peer = random_key();
+        let graph = Arc::new(ChannelGraph::new(me));
+
+        // Establish stable immediate probe outcomes on `me -> peer`.
+        mark_edge_ready(&graph, &me, &peer);
+        graph.upsert_edge(&me, &peer, |obs| {
+            for _ in 0..5 {
+                obs.record(hopr_api::graph::traits::EdgeWeightType::Immediate(Ok(
+                    Duration::from_millis(20),
+                )));
+            }
+        });
+
+        let cfg = EgressConfig {
+            neighbor_recheck_age: Some(Duration::from_millis(25)),
+            ..fast_cfg()
+        };
+        let mut prober = NeighborProber {
+            me,
+            cfg,
+            graph: graph.clone(),
+            samples: NeighborSamples::default(),
+        };
+
+        // Wait past `neighbor_recheck_age` while continuing intermediate loopback updates on `me -> peer`.
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        graph.upsert_edge(&me, &peer, |obs| {
+            obs.record(hopr_api::graph::traits::EdgeWeightType::Intermediate(Ok(
+                Duration::from_millis(25),
+            )));
+        });
+
+        // Immediate probe freshness must still detect the peer as stale and re-queue it.
+        assert_eq!(
+            prober.next().await,
+            Some(peer),
+            "intermediate loopback updates must not mask stale immediate neighbor probes"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_sample_that_ran_out_should_be_refreshed_before_a_random_readd() -> anyhow::Result<()> {
+        let me = random_key();
+        let graph = Arc::new(ChannelGraph::new(me));
+        let peers: Vec<_> = (0..8).map(|_| random_key()).collect();
+        for peer in &peers {
+            graph.record_node(*peer);
+            mark_edge_ready(&graph, &me, peer);
+            record_probes(&graph, &me, peer, fast_cfg().stable_samples, 0);
+            // Distinct probe times: the order they went stale in is the order they were recorded.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // No age limit yet: the first pull cannot see a stale peer, however late it is scheduled.
+        let cfg = EgressConfig {
+            readd_probability: 1.0,
+            neighbor_recheck_age: None,
+            ..fast_cfg()
+        };
+        let mut prober = NeighborProber {
+            me,
+            cfg,
+            graph: graph.clone(),
+            samples: NeighborSamples::default(),
+        };
+
+        // Nothing is stale yet: the first pull caches the measured peers and re-adds one of them.
+        assert!(prober.next().await.is_some(), "the re-add fires at probability 1");
+
+        // Every peer is older than this limit by construction, and the order they went stale in is fixed.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        prober.cfg.neighbor_recheck_age = Some(Duration::from_millis(1));
+
+        let mut offered = Vec::new();
+        for _ in 0..3 {
+            offered.push(prober.next().await.context("a stale peer must be offered")?);
+        }
+        assert_eq!(
+            offered,
+            peers[..3].to_vec(),
+            "stale peers must be offered oldest first, not drawn at random from the cached measured list"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_zero_ack_rate_should_not_hide_an_unfunded_channel_on_a_carried_route() -> anyhow::Result<()> {
+        use hopr_api::graph::traits::{Balance, EdgeObservableWrite, EdgeWeightType};
+
+        let build = |funded: bool| -> anyhow::Result<(LoopbackProber<Arc<ChannelGraph>>, ProbeRouting)> {
+            let me = random_key();
+            let graph = Arc::new(ChannelGraph::new(me));
+            let (a, b) = (random_key(), random_key());
+            for (src, dst) in [(me, a), (a, b), (b, me)] {
+                mark_edge_ready(&graph, &src, &dst);
+            }
+            // The first edge acknowledges nothing: its value reaches exactly zero.
+            graph.upsert_edge(&me, &a, |obs| {
+                obs.record(EdgeWeightType::ImmediateProtocolConformance {
+                    num_packets: 10,
+                    num_acks: 0,
+                });
+            });
+            if !funded {
+                graph.upsert_edge(&a, &b, |obs| {
+                    obs.record(EdgeWeightType::Balance(Some(Balance::from(0u64))))
+                });
+            }
+            graph.upsert_edge(&b, &me, |obs| {
+                obs.record(EdgeWeightType::SurbRoundTrips {
+                    expected: 50,
+                    observed: 0,
+                });
+            });
+            let control = EgressControl::default();
+            let prober = LoopbackProber {
+                me,
+                cfg: fast_cfg(),
+                graph,
+                pass: LoopbackPass::default(),
+                coverage: control.coverage_counters(),
+                wake_generation: control.wake_generation_handle(),
+                recently_probed: HashSet::new(),
+            };
+            let routing = loopback_routing(me.into(), vec![a, b]).context("routable loop")?;
+            Ok((prober, ProbeRouting::Looping((routing, [1; 5]))))
+        };
+
+        let (prober, route) = build(true)?;
+        assert!(
+            prober.carried_anomaly_is_valid(&route),
+            "a funded loop with a zero ack rate stays eligible for recovery probes"
+        );
+        let (prober, route) = build(false)?;
+        assert!(
+            !prober.carried_anomaly_is_valid(&route),
+            "a zero ack rate upstream must not erase the funding failure of a later channel"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_wake_should_keep_an_already_offered_anomalous_loop_in_a_large_graph() -> anyhow::Result<()> {
+        // Far more loops than one bounded sample holds, so a rebuild cannot be relied on to rediscover one.
+        let (me, _heads, graph) = disjoint_loops(LOOPBACK_SAMPLE * 15)?;
+        let control = EgressControl::default();
+        let mut prober = LoopbackProber {
+            me,
+            cfg: fast_cfg(),
+            graph: graph.clone(),
+            pass: LoopbackPass::default(),
+            coverage: control.coverage_counters(),
+            wake_generation: control.wake_generation_handle(),
+            recently_probed: HashSet::new(),
+        };
+        let state = control.subscribe().borrow().clone();
+
+        let offered = prober.next(&state).context("first loopback")?;
+        let path = loopback_path(&offered).context("a loopback")?;
+        graph.upsert_edge(&path[0], &path[1], |obs| {
+            obs.record(hopr_api::graph::traits::EdgeWeightType::SurbRoundTrips {
+                expected: 50,
+                observed: 0,
+            });
+        });
+        control.wake_probing();
+
+        let next = prober.next(&state).context("urgent loopback")?;
+        assert_eq!(
+            loopback_path(&next),
+            Some(path),
+            "the collapsed loop was already offered, and a wake must not lose it to the new sample"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_best_cap_should_be_shared_across_the_ordinary_tiers() {
+        let candidate = |tag: usize, weight: f64| {
+            let routing = DestinationRouting::Forward {
+                destination: Box::new(NodeId::Offchain(random_key())),
+                pseudonym: None,
+                forward_options: RoutingOptions::Hops(0u8.try_into().expect("0 is a valid u8")),
+                return_options: None,
+            };
+            (ProbeRouting::Looping((routing, [tag as u64; 5])), weight)
+        };
+        let tier = |tags: std::ops::Range<usize>, heavy: usize| {
+            let mut tier = TierBuckets::default();
+            for tag in tags {
+                tier.all.push(candidate(tag, if tag == heavy { 1.0 } else { 1e-9 }));
+            }
+            tier
+        };
+        // Best-set membership is read from the budget each tier spends, which no random draw touches: the
+        // unmeasured tier takes the only slot, so the measured tier has none left.
+        let (_, used_unmeasured) = tier(0..2, 0).into_pass(false, 1, 1.0, &HashSet::new());
+        assert_eq!(used_unmeasured, 1, "the unmeasured tier keeps the best slot");
+        let (_, used_measured) = tier(10..12, 10).into_pass(false, 1 - used_unmeasured, 1.0, &HashSet::new());
+        assert_eq!(
+            used_measured, 0,
+            "the measured tier must not get a second best slot of its own"
+        );
+
+        // Exploration share 1.0 puts a tier's best set after its exploration set, so the unmeasured tier's
+        // order is fixed. The measured tier has no best slot left and is all exploration, so its heavy route
+        // (weight 1.0 against 1e-9) leads; a measured tier given the full cap would put it last, as its best set.
+        let pass = ordinary_passes(tier(0..2, 0), tier(10..12, 10), false, 1, 1.0, &HashSet::new());
+        let tags: Vec<_> = pass
+            .iter()
+            .map(|(route, _)| route_path_id(route).expect("loopback")[0])
+            .collect();
+        assert_eq!(tags.len(), 4);
+        assert_eq!(tags[1], 0, "the unmeasured tier keeps the best slot");
+        assert_eq!(
+            tags[2..],
+            [10, 11],
+            "the measured tier must reach its routes through exploration only"
+        );
+    }
+
+    #[test]
+    fn a_focused_route_displaced_by_the_best_cap_should_stay_explorable() {
+        let candidate = |tag: usize, weight: f64| {
+            let routing = DestinationRouting::Forward {
+                destination: Box::new(NodeId::Offchain(random_key())),
+                pseudonym: None,
+                forward_options: RoutingOptions::Hops(0u8.try_into().expect("0 is a valid u8")),
+                return_options: None,
+            };
+            (ProbeRouting::Looping((routing, [tag as u64; 5])), weight)
+        };
+        let focused = |tags: std::ops::Range<usize>| {
+            let mut tier = TierBuckets::default();
+            for tag in tags {
+                tier.push_focused(FocusRelevance::Forward, candidate(tag, 1.0));
+            }
+            tier
+        };
+        // One best slot, taken by the unmeasured tier: the measured tier's only route is focused, and
+        // is in no general sample.
+        let pass = ordinary_passes(focused(0..1), focused(10..11), true, 1, 0.5, &HashSet::new());
+
+        let tags: HashSet<_> = pass
+            .iter()
+            .map(|(route, _)| route_path_id(route).expect("loopback")[0])
+            .collect();
+        assert_eq!(
+            tags,
+            HashSet::from([0, 10]),
+            "a displaced focused route must still be explored"
+        );
+    }
+
+    #[test]
+    fn wake_probing_should_invalidate_cached_loopback_pass_for_fresh_surb_anomaly() -> anyhow::Result<()> {
+        let me = random_key();
+        let graph = Arc::new(ChannelGraph::new(me));
+
+        // Two disjoint measured 2-hop loops: me -> a1 -> a2 -> me and me -> b1 -> b2 -> me.
+        let (a1, a2, b1, b2) = (random_key(), random_key(), random_key(), random_key());
+        for (src, dst) in [(me, a1), (a1, a2), (a2, me), (me, b1), (b1, b2), (b2, me)] {
+            mark_edge_ready(&graph, &src, &dst);
+            graph.upsert_edge(&src, &dst, |obs| {
+                obs.record(hopr_api::graph::traits::EdgeWeightType::Intermediate(Ok(
+                    Duration::from_millis(25),
+                )));
+            });
+        }
+
+        let control = EgressControl::default();
+        let mut prober = LoopbackProber {
+            me,
+            cfg: fast_cfg(),
+            graph: graph.clone(),
+            pass: LoopbackPass::default(),
+            coverage: control.coverage_counters(),
+            wake_generation: control.wake_generation_handle(),
+            recently_probed: HashSet::new(),
+        };
+
+        // Pull one route so a multi-route cached pass is active and mid-consumption.
+        let state = control.subscribe().borrow().clone();
+        let first = prober.next(&state).context("expected first loopback")?;
+        let first_is_a = loopback_path(&first).is_some_and(|p| p.contains(&a1));
+
+        // Collapse SURB delivery on the ALREADY-CONSUMED loop, then call `wake_probing()`.
+        // Ordinary cursor progress would emit the other loop; only pass invalidation can immediately
+        // re-emit the already-consumed loop on the next pull.
+        let (collapsed_src, collapsed_dst, collapsed_node) = if first_is_a { (a1, a2, a1) } else { (b1, b2, b1) };
+        graph.upsert_edge(&collapsed_src, &collapsed_dst, |obs| {
+            obs.record(hopr_api::graph::traits::EdgeWeightType::SurbRoundTrips {
+                expected: 50,
+                observed: 0,
+            });
+        });
+        control.wake_probing();
+
+        // The very next pull must rebuild the pass and immediately probe the collapsed loop.
+        let next = prober.next(&state).context("expected urgent anomaly loopback")?;
+        let next_covers_collapsed = loopback_path(&next).is_some_and(|p| p.contains(&collapsed_node));
+        assert!(
+            next_covers_collapsed,
+            "wake_probing must invalidate the cached pass so the collapsed loop is probed next"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stable_loopback_pass_should_not_revalidate_its_remaining_routes_per_probe() -> anyhow::Result<()> {
+        let me = random_key();
+        let graph = Arc::new(ChannelGraph::new(me));
+
+        // Four disjoint measured 2-hop loops without SURB evidence: every route stays in the pass.
+        let loops: Vec<_> = (0..4).map(|_| (random_key(), random_key())).collect();
+        for (x, y) in &loops {
+            for (src, dst) in [(me, *x), (*x, *y), (*y, me)] {
+                mark_edge_ready(&graph, &src, &dst);
+                graph.upsert_edge(&src, &dst, |obs| {
+                    obs.record(hopr_api::graph::traits::EdgeWeightType::Intermediate(Ok(
+                        Duration::from_millis(25),
+                    )));
+                });
+            }
+        }
+
+        let control = EgressControl::default();
+        let mut prober = LoopbackProber {
+            me,
+            cfg: fast_cfg(),
+            graph: graph.clone(),
+            pass: LoopbackPass::default(),
+            coverage: control.coverage_counters(),
+            wake_generation: control.wake_generation_handle(),
+            recently_probed: HashSet::new(),
+        };
+        let state = control.subscribe().borrow().clone();
+        let validations = || FUNDING_VALIDATIONS.with(std::cell::Cell::get);
+
+        prober.next(&state).context("first loopback")?;
+        prober.next(&state).context("second loopback")?;
+        assert_eq!(
+            validations(),
+            0,
+            "a pass whose routes acquired no anomaly must advance without validating the routes behind the head"
+        );
+
+        // A route behind the head collapses: only now is it validated, and it jumps the queue.
+        let tail = prober.pass.paths[prober.pass.cursor + 1].0.clone();
+        let tail_path = loopback_path(&tail).context("tail is a loopback")?;
+        graph.upsert_edge(&tail_path[0], &tail_path[1], |obs| {
+            obs.record(hopr_api::graph::traits::EdgeWeightType::SurbRoundTrips {
+                expected: 50,
+                observed: 0,
+            });
+        });
+        let next = prober.next(&state).context("anomalous loopback")?;
+        assert_eq!(
+            loopback_path(&next),
+            Some(tail_path),
+            "the collapsed route must be probed next"
+        );
+        assert!(
+            validations() > 0,
+            "the route that acquired an anomaly must be validated"
+        );
+        Ok(())
+    }
+
+    /// `count` disjoint loops `me -> head -> last -> me`, as (head, last) pairs.
+    type LoopPairs = (
+        OffchainPublicKey,
+        Vec<(OffchainPublicKey, OffchainPublicKey)>,
+        Arc<ChannelGraph>,
+    );
+
+    fn loop_pairs(count: usize) -> anyhow::Result<LoopPairs> {
+        let me = random_key();
+        let graph = Arc::new(ChannelGraph::new(me));
+        let mut pairs = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (head, last) = (random_key(), random_key());
+            for node in [head, last] {
+                graph.add_node(node);
+            }
+            for (src, dst) in [(me, head), (head, last), (last, me)] {
+                graph.add_edge(&src, &dst)?;
+                mark_edge_ready(&graph, &src, &dst);
+            }
+            pairs.push((head, last));
+        }
+        Ok((me, pairs, graph))
+    }
+
+    fn collapse(graph: &ChannelGraph, src: &OffchainPublicKey, dst: &OffchainPublicKey) {
+        graph.upsert_edge(src, dst, |obs| {
+            obs.record(hopr_api::graph::traits::EdgeWeightType::SurbRoundTrips {
+                expected: 50,
+                observed: 0,
+            });
+        });
+    }
+
+    fn loopback_prober(
+        me: OffchainPublicKey,
+        graph: Arc<ChannelGraph>,
+        control: &EgressControl,
+    ) -> LoopbackProber<Arc<ChannelGraph>> {
+        LoopbackProber {
+            me,
+            cfg: fast_cfg(),
+            graph,
+            pass: LoopbackPass::default(),
+            coverage: control.coverage_counters(),
+            wake_generation: control.wake_generation_handle(),
+            recently_probed: HashSet::new(),
+        }
+    }
+
+    #[test]
+    fn a_wake_that_reveals_no_new_anomaly_should_not_restart_the_pass() -> anyhow::Result<()> {
+        let (me, pairs, graph) = loop_pairs(2)?;
+        collapse(&graph, &pairs[0].0, &pairs[0].1);
+        let control = EgressControl::default();
+        let mut prober = loopback_prober(me, graph.clone(), &control);
+        let state = control.subscribe().borrow().clone();
+
+        let first = prober.next(&state).context("first loopback")?;
+        assert_eq!(
+            loopback_path(&first),
+            Some(vec![pairs[0].0, pairs[0].1]),
+            "the anomaly leads"
+        );
+
+        // Another zero-delivery report on the same loop, then a wake: nothing newly anomalous.
+        collapse(&graph, &pairs[0].0, &pairs[0].1);
+        control.wake_probing();
+
+        let next = prober.next(&state).context("second loopback")?;
+        assert_eq!(
+            loopback_path(&next),
+            Some(vec![pairs[1].0, pairs[1].1]),
+            "the wake must not send the pass back to the loop it just offered"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_wake_should_rebuild_when_a_loop_left_out_of_the_pass_stops_delivering() -> anyhow::Result<()> {
+        let (me, pairs, graph) = loop_pairs(4)?;
+        // The first loop is fully covered by healthy SURB traffic, so the pass leaves it out.
+        let covered = pairs[0];
+        record_surb_evidence(&graph, &me, &covered.0);
+        record_surb_evidence(&graph, &covered.0, &covered.1);
+        record_surb_evidence(&graph, &covered.1, &me);
+        let control = EgressControl::default();
+        let mut prober = loopback_prober(me, graph.clone(), &control);
+        let state = control.subscribe().borrow().clone();
+
+        let first = prober.next(&state).context("first loopback")?;
+        assert_ne!(
+            loopback_path(&first),
+            Some(vec![covered.0, covered.1]),
+            "the covered loop is skipped"
+        );
+
+        collapse(&graph, &covered.0, &covered.1);
+        control.wake_probing();
+
+        let next = prober.next(&state).context("urgent loopback")?;
+        assert_eq!(
+            loopback_path(&next),
+            Some(vec![covered.0, covered.1]),
+            "the covered loop that stopped delivering must be probed next"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_wake_should_rebuild_when_a_pull_already_saw_a_left_out_loop_collapse() -> anyhow::Result<()> {
+        // Five disjoint loops, the first fully covered by healthy SURB traffic and so left out of the pass.
+        let (me, pairs, graph) = loop_pairs(5)?;
+        let covered = pairs[0];
+        record_surb_evidence(&graph, &me, &covered.0);
+        record_surb_evidence(&graph, &covered.0, &covered.1);
+        record_surb_evidence(&graph, &covered.1, &me);
+        let control = EgressControl::default();
+        let mut prober = loopback_prober(me, graph.clone(), &control);
+        let state = control.subscribe().borrow().clone();
+
+        prober.next(&state).context("first loopback")?;
+
+        collapse(&graph, &covered.0, &covered.1);
+        // This pull sees the edge turn, finds no queued route crossing it, and offers an ordinary loop.
+        let ordinary = prober.next(&state).context("ordinary loopback")?;
+        assert_ne!(loopback_path(&ordinary), Some(vec![covered.0, covered.1]));
+
+        control.wake_probing();
+        let next = prober.next(&state).context("urgent loopback")?;
+        assert_eq!(
+            loopback_path(&next),
+            Some(vec![covered.0, covered.1]),
+            "a collapse an earlier pull already saw must still turn the wake into a rebuild"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_collapse_should_keep_its_urgent_slot_against_a_full_set_of_carried_routes() -> anyhow::Result<()> {
+        let (me, pairs, graph) = loop_pairs(2)?;
+        for (head, last) in &pairs {
+            collapse(&graph, head, last);
+        }
+        let control = EgressControl::default();
+        let mut prober = loopback_prober(me, graph, &control);
+        let state = control.subscribe().borrow().clone();
+
+        // A full sample of carried routes on the first loop, so heavy that a joint weighted shuffle would
+        // put them all ahead of anything freshly sampled.
+        let carried = (0..LOOPBACK_SAMPLE)
+            .map(|i| {
+                let routing = loopback_routing(me.into(), vec![pairs[0].0, pairs[0].1]).context("routable loop")?;
+                Ok((ProbeRouting::Looping((routing, [i as u64 + 1; 5])), 1e12))
+            })
+            .collect::<anyhow::Result<Vec<WeightedRoute>>>()?;
+        prober.rebuild_pass(&state, 1, carried);
+
+        assert!(prober.pass.paths.len() <= LOOPBACK_SAMPLE);
+        assert!(
+            prober
+                .pass
+                .paths
+                .iter()
+                .any(|(route, _)| loopback_path(route) == Some(vec![pairs[1].0, pairs[1].1])),
+            "the newly sampled collapse must be in the urgent tier"
+        );
+        Ok(())
+    }
+
+    /// `me -> a -> b -> me` with a zero ack rate on the first edge and, when `unfunded`, no balance on `a -> b`.
+    fn zero_ack_loop(unfunded: bool) -> anyhow::Result<(LoopbackProber<Arc<ChannelGraph>>, [OffchainPublicKey; 2])> {
+        use hopr_api::graph::traits::{Balance, EdgeObservableWrite, EdgeWeightType};
+
+        let me = random_key();
+        let graph = Arc::new(ChannelGraph::new(me));
+        let (a, b) = (random_key(), random_key());
+        for node in [a, b] {
+            graph.add_node(node);
+        }
+        for (src, dst) in [(me, a), (a, b), (b, me)] {
+            graph.add_edge(&src, &dst)?;
+            mark_edge_ready(&graph, &src, &dst);
+        }
+        graph.upsert_edge(&me, &a, |obs| {
+            obs.record(EdgeWeightType::ImmediateProtocolConformance {
+                num_packets: 10,
+                num_acks: 0,
+            });
+        });
+        if unfunded {
+            graph.upsert_edge(&a, &b, |obs| {
+                obs.record(EdgeWeightType::Balance(Some(Balance::from(0u64))))
+            });
+        }
+        let control = EgressControl::default();
+        Ok((loopback_prober(me, graph, &control), [a, b]))
+    }
+
+    #[test]
+    fn an_unfunded_loop_should_not_be_offered_as_a_fresh_candidate() -> anyhow::Result<()> {
+        let control = EgressControl::default();
+        let state = control.subscribe().borrow().clone();
+
+        // Fresh selection: the funded loop is weighed and kept, the unfunded one is dropped even though the
+        // graph still hands it out.
+        let (prober, [a, b]) = zero_ack_loop(false)?;
+        let weigh = |prober: &LoopbackProber<Arc<ChannelGraph>>, path| {
+            prober.weigh_candidate(path, [1; 5], &state.weights, &mut HashSet::new(), &mut HashMap::new())
+        };
+        assert!(
+            weigh(&prober, vec![a, b, prober.me]).is_some(),
+            "a funded loop with a zero ack rate stays eligible"
+        );
+
+        let (mut prober, [a, b]) = zero_ack_loop(true)?;
+        assert!(
+            weigh(&prober, vec![a, b, prober.me]).is_none(),
+            "a zero ack rate upstream must not erase the funding failure of a later channel"
+        );
+        prober.rebuild_pass(&state, 0, Vec::new());
+        assert!(
+            prober.pass.paths.is_empty(),
+            "the rebuilt pass must not queue an unfunded loop"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_rebuilt_urgent_tier_should_stay_bounded_by_the_sample() -> anyhow::Result<()> {
+        let (me, pairs, graph) = loop_pairs(LOOPBACK_SAMPLE * 3 / 2)?;
+        for (head, last) in &pairs {
+            collapse(&graph, head, last);
+        }
+        let control = EgressControl::default();
+        let mut prober = loopback_prober(me, graph, &control);
+        let state = control.subscribe().borrow().clone();
+
+        prober.next(&state).context("first loopback")?;
+        let carried = prober.pass.paths.clone();
+        assert_eq!(carried.len(), LOOPBACK_SAMPLE);
+
+        // The carried loops plus a fresh sample that mostly names others.
+        prober.rebuild_pass(&state, 1, carried);
+        assert!(
+            prober.pass.paths.len() <= LOOPBACK_SAMPLE,
+            "carried and sampled anomalies together must stay within one sample, got {}",
+            prober.pass.paths.len()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn carried_routes_should_count_their_healthy_edges_as_coverage() -> anyhow::Result<()> {
+        // Far more loops than one sample holds, so the sample cannot be relied on to name the carried ones.
+        let (me, pairs, graph) = loop_pairs(LOOPBACK_SAMPLE * 3)?;
+        let carried_pairs = &pairs[..10];
+        for (head, last) in carried_pairs {
+            record_surb_evidence(&graph, &me, head);
+            collapse(&graph, head, last);
+            record_surb_evidence(&graph, last, &me);
+        }
+        let control = EgressControl::default();
+        let mut prober = loopback_prober(me, graph, &control);
+        let state = control.subscribe().borrow().clone();
+
+        let carried = carried_pairs
+            .iter()
+            .enumerate()
+            .map(|(i, (head, last))| {
+                let routing = loopback_routing(me.into(), vec![*head, *last]).context("routable loop")?;
+                Ok((ProbeRouting::Looping((routing, [i as u64 + 1; 5])), 1.0))
+            })
+            .collect::<anyhow::Result<Vec<WeightedRoute>>>()?;
+        prober.rebuild_pass(&state, 1, carried);
+
+        for (head, last) in carried_pairs {
+            for edge in [(me, *head), (*last, me)] {
+                assert!(
+                    prober.pass.evidence.contains(&edge),
+                    "a carried route's healthy edge must count toward coverage"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_classified_route_should_remember_the_edge_state_it_was_classified_on() -> anyhow::Result<()> {
+        let (me, pairs, graph) = loop_pairs(1)?;
+        let control = EgressControl::default();
+        let prober = loopback_prober(me, graph.clone(), &control);
+        let state = control.subscribe().borrow().clone();
+
+        let (path, id) = graph
+            .simple_loopback_to_self(2, Some(LOOPBACK_SAMPLE))
+            .into_iter()
+            .next()
+            .context("one loop")?;
+        let mut classified = HashMap::new();
+        let candidate = prober
+            .weigh_candidate(path, id, &state.weights, &mut HashSet::new(), &mut classified)
+            .context("an unmeasured loop is kept")?;
+
+        // The edge collapses after the route was classified as ordinary.
+        collapse(&graph, &pairs[0].0, &pairs[0].1);
+
+        assert!(
+            classified.values().all(|anomalous| !anomalous),
+            "the snapshot is what the route was judged on, so the later collapse still reads as a change"
+        );
+        assert!(prober.route_has_surb_anomaly(&candidate.route.0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_queued_stale_peer_probed_meanwhile_should_not_be_offered_again() -> anyhow::Result<()> {
+        let me = random_key();
+        let graph = Arc::new(ChannelGraph::new(me));
+        let peers: Vec<_> = (0..2).map(|_| random_key()).collect();
+        for peer in &peers {
+            graph.record_node(*peer);
+            mark_edge_ready(&graph, &me, peer);
+            record_probes(&graph, &me, peer, fast_cfg().stable_samples, 0);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let cfg = EgressConfig {
+            neighbor_recheck_age: Some(Duration::from_millis(400)),
+            ..fast_cfg()
+        };
+        let mut prober = NeighborProber {
+            me,
+            cfg,
+            graph: graph.clone(),
+            samples: NeighborSamples::default(),
+        };
+
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        assert_eq!(prober.next().await, Some(peers[0]), "both are stale, the older leads");
+
+        // The offered peer is probed, and so is the second queued one before its turn.
+        record_probes(&graph, &me, &peers[0], 1, 0);
+        record_probes(&graph, &me, &peers[1], 1, 0);
+        assert_eq!(
+            prober.next().await,
+            None,
+            "a peer queued only for its age must be rechecked against its age before it is offered"
         );
         Ok(())
     }
