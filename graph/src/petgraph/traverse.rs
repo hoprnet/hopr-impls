@@ -2521,7 +2521,18 @@ mod tests {
         let relay = pubkey_from(&SECRET_1);
         let exit = pubkey_from(&SECRET_2);
         let other = pubkey_from(&SECRET_3);
-        let graph = ChannelGraph::new(me);
+        // Exclusion is off by default: without it the search never retries and the counter is not exercised.
+        let graph = ChannelGraph::with_config(
+            me,
+            crate::ChannelGraphConfig {
+                affiliation: crate::AffiliationConfig {
+                    enabled: true,
+                    ..crate::AffiliationConfig::default()
+                },
+                ..crate::ChannelGraphConfig::default()
+            },
+        )
+        .map_err(anyhow::Error::msg)?;
         for node in [relay, exit, other] {
             graph.add_node(node);
         }
@@ -2545,6 +2556,10 @@ mod tests {
         let snapshot = graph.searches.snapshot();
         let sample = snapshot.samples.first().context("missing search diagnostic sample")?;
         let total = calls.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            sample.excluded_skipped > 0,
+            "the strict pass must exclude the affiliated relay"
+        );
         assert!(total >= 3, "both passes must evaluate edges, got {total}");
         assert_eq!(
             sample.evaluations, total,
