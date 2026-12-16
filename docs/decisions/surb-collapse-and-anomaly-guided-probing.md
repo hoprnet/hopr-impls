@@ -45,8 +45,9 @@ broke their coordination:
 **Consequences.**
 
 - Collapse detection is report-driven: on the next SURB report whose 4 s recent window falls below half of the 24 s baseline, the edge is
-  discounted immediately, and calling `wake_probing()` (or encountering a newly anomalous route in the active pass) rebuilds the pass so the
-  anomalous edge is probed on the next loopback slot instead of waiting up to 60 s.
+  discounted immediately, and calling `wake_probing()` (or encountering a newly anomalous route in the active pass) rebuilds the pass. Newly
+  detected anomalous routes are placed ahead of carried ones in the urgent tier, which is capped at 100 routes, so a new anomaly is probed
+  in the rebuilt pass instead of waiting up to 60 s. When more than 100 routes are urgent, the surplus waits for the next rebuild.
 - Innocent return relays blamed by a dead forward relay recover loopback-backed scoring once a post-collapse loopback returns and the
   loopback return rate clears the starvation gate (`!is_starved()`).
 - `EgressConfig` gains `neighbor_recheck_age: Option<Duration>` (semver minor bump on `hopr-ct-full-network`), and `TransportIntermediates`
