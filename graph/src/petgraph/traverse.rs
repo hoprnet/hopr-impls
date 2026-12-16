@@ -370,7 +370,9 @@ impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
                     config: self.affiliation,
                     me: me_idx,
                     exit: exit_idx,
-                    destination: Some(end_idx),
+                    // Only the exit (or `me`) is exempt as fixed destination; a scoped relay destination is
+                    // a relay of the full route and must stay distinct from earlier relays.
+                    destination: (scoped_exit.is_none() || Some(end_idx) == exit_idx).then_some(end_idx),
                 });
 
             // find_paths returns [intermediates…, destination]; pop destination since caller

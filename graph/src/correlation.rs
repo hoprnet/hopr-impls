@@ -56,7 +56,11 @@ impl SearchContext {
     }
 
     /// Bypasses affiliation exclusion within this scope for an unconstrained fallback retry.
+    ///
+    /// The retry is a separate query with its own edge-evaluation counter, so it gets a fresh
+    /// `search_id` (same `selection_id` and `exit`) to keep evaluation ids unique per search.
     pub fn with_relaxed_affiliation(mut self) -> Self {
+        self.search_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         self.relax_affiliation = true;
         self
     }
@@ -115,6 +119,15 @@ mod tests {
             assert_eq!(current_search_context(), Some(outer));
         });
         assert_eq!(current_search_context(), None);
+    }
+    #[test]
+    fn relaxed_retry_should_get_a_fresh_search_id_on_the_same_selection() {
+        let strict = SearchContext::new(next_selection_id(), "phase2");
+        let relaxed = strict.with_relaxed_affiliation();
+        assert_eq!(relaxed.selection_id, strict.selection_id);
+        assert_eq!(relaxed.phase, strict.phase);
+        assert_ne!(relaxed.search_id, strict.search_id);
+        assert!(relaxed.relax_affiliation);
     }
     #[test]
     fn context_is_thread_local() {

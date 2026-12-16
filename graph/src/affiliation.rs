@@ -81,6 +81,7 @@ fn is_global_ipv4(ip: Ipv4Addr) -> bool {
     let is_cgnat = a == 100 && (64..=127).contains(&b); // 100.64.0.0/10 (RFC 6598)
     // 192.0.0.0/24 (RFC 6890), except the globally reachable PCP (.9) and TURN (.10) anycast addresses.
     let is_ietf_protocol = a == 192 && b == 0 && c == 0 && !matches!(d, 9 | 10);
+    let is_6a44_anycast = ip == Ipv4Addr::new(192, 88, 99, 2); // 6a44 anycast 192.88.99.2/32 (RFC 6751), not globally reachable
     let is_benchmarking = a == 198 && (18..=19).contains(&b); // 198.18.0.0/15 (RFC 2544)
     let is_reserved = a >= 240; // 240.0.0.0/4
 
@@ -94,6 +95,7 @@ fn is_global_ipv4(ip: Ipv4Addr) -> bool {
         || ip.is_multicast()
         || is_cgnat
         || is_ietf_protocol
+        || is_6a44_anycast
         || is_benchmarking
         || is_reserved)
 }
@@ -122,6 +124,7 @@ fn is_global_ipv6(ip: Ipv6Addr) -> bool {
         || (segs[0] == 0x3fff && segs[1] < 0x1000); // 3fff::/20 (RFC 9637)
     let is_srv6_sid = segs[0] == 0x5f00; // 5f00::/16 (RFC 9602)
     let is_ipv4_mapped = ip.to_ipv4_mapped().is_some();
+    let is_site_local = segs[0] & 0xffc0 == 0xfec0; // fec0::/10 (deprecated, RFC 3879)
 
     !(ip.is_loopback()
         || ip.is_unspecified()
@@ -134,7 +137,8 @@ fn is_global_ipv6(ip: Ipv6Addr) -> bool {
         || is_ietf_protocol
         || is_documentation
         || is_srv6_sid
-        || is_ipv4_mapped)
+        || is_ipv4_mapped
+        || is_site_local)
 }
 
 /// Masks an IPv4 address down to its leading `prefix_len` bits (`1..=32`).
@@ -519,6 +523,33 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn affiliation_should_treat_6a44_anycast_and_site_local_as_non_global() {
+        let default_cfg = AffiliationConfig::default();
+        let include_local_cfg = AffiliationConfig {
+            ignore_non_global_ips: false,
+            ..AffiliationConfig::default()
+        };
+
+        // 192.88.99.2 (6a44 anycast, RFC 6751) is not globally reachable.
+        let a = NodeAffiliation::default().with_ipv4_addrs([Ipv4Addr::new(192, 88, 99, 2)]);
+        let b = NodeAffiliation::default().with_ipv4_addrs([Ipv4Addr::new(192, 88, 99, 2)]);
+        assert_eq!(a.match_reason(&b, &default_cfg), None);
+        assert_eq!(
+            a.match_reason(&b, &include_local_cfg),
+            Some(AffiliationMatch::SameIpv4Prefix)
+        );
+
+        // fec0::/10 (deprecated site-local, RFC 3879) is not globally reachable.
+        let a = NodeAffiliation::default().with_ipv6_addrs(["fec0::1".parse::<Ipv6Addr>().unwrap()]);
+        let b = NodeAffiliation::default().with_ipv6_addrs(["fec0::2".parse::<Ipv6Addr>().unwrap()]);
+        assert_eq!(a.match_reason(&b, &default_cfg), None);
+        assert_eq!(
+            a.match_reason(&b, &include_local_cfg),
+            Some(AffiliationMatch::SameIpv6Prefix)
+        );
     }
 
     #[test]

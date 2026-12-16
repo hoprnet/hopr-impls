@@ -587,7 +587,7 @@ fn scoped_exit_should_stay_out_of_relay_slots_when_affiliation_is_disabled() -> 
             .collect()
     };
 
-    let from = with_search_context(ctx(), || net.graph.simple_paths_from(&net.key("me"), 1, Some(1), vf(2)));
+    let from = with_search_context(ctx(), || net.graph.simple_paths_from(&net.key("me"), 1, None, vf(2)));
     assert_eq!(names(from), vec![vec!["relay".to_string()]]);
 
     let to = with_search_context(ctx(), || {
@@ -663,5 +663,41 @@ fn scoped_strict_search_should_not_fall_back_or_surface_exit_as_relay() -> anyho
 
     assert_eq!(scoped_continuation_len(&net, scoped()), 0);
     assert_eq!(scoped_prefix_from_relay_len(&net, scoped()), 0);
+    Ok(())
+}
+
+#[test]
+fn scoped_fixed_destination_relay_should_stay_distinct_from_earlier_relays() -> anyhow::Result<()> {
+    // me -> a -> b, where `b` is the fixed destination but a relay of the full route toward `exit`.
+    let net = Net::from_json(
+        r#"{
+          "me": "me",
+          "ticket_face_value": 100,
+          "edges": [
+            { "from": "me", "to": "a", "connected": true, "latency_ms": 15, "balance": 100000, "relayed_ms": 20 },
+            { "from": "a",  "to": "b", "balance": 100000, "relayed_ms": 20 }
+          ],
+          "nodes": ["exit"]
+        }"#,
+    )?;
+    net.set_affiliation("a", NodeAffiliation::default().with_safe(addr(3)));
+    net.set_affiliation("b", NodeAffiliation::default().with_safe(addr(3)));
+    net.set_affiliation("exit", NodeAffiliation::default().with_safe(addr(4)));
+    let scoped = || SearchContext::new(next_selection_id(), "phase1").with_exit(net.key("exit"));
+    let two_edges = |ctx: SearchContext| {
+        let value_fn = EdgeValueFn::forward_without_self_loopback(
+            std::num::NonZeroUsize::new(2).expect("non-zero"),
+            DEFAULT_EDGE_PENALTY,
+            DEFAULT_MIN_ACK_RATE,
+            Some(100u64.into()),
+        );
+        with_search_context(ctx, || {
+            net.graph.simple_paths(&net.key("me"), &net.key("b"), 2, None, value_fn)
+        })
+        .len()
+    };
+
+    assert_eq!(two_edges(scoped()), 0);
+    assert_eq!(two_edges(scoped().with_relaxed_affiliation()), 1);
     Ok(())
 }
