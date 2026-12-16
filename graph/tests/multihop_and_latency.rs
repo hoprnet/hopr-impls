@@ -384,9 +384,13 @@ fn intermediate_loopback_latency_should_resist_mixer_delay_spikes() -> anyhow::R
     )?;
 
     // 1 clean sample (residual = 20ms) + 4 samples carrying 140..200ms of random mixer delay.
+    // The graph reads the wall clock when it records a sample, so any scheduling gap between building one
+    // and recording it adds to its residual. The loop's own duration bounds that gap.
+    let started = std::time::Instant::now();
     for total_rtt_ms in [40, 190, 210, 160, 220] {
         record_loopback_ok(&net, &["me", "a", "b", "me"], total_rtt_ms);
     }
+    let scheduling_slack = started.elapsed();
 
     let estimated = net
         .graph
@@ -395,8 +399,9 @@ fn intermediate_loopback_latency_should_resist_mixer_delay_spikes() -> anyhow::R
         .expect("a->b must have an attributed latency");
 
     assert!(
-        estimated <= Duration::from_millis(40),
-        "windowed-min estimator must strip random mixer delay spikes and stay near 20ms, got {estimated:?}"
+        estimated <= Duration::from_millis(40) + scheduling_slack,
+        "windowed-min estimator must strip random mixer delay spikes and stay near 20ms, got {estimated:?} with \
+         {scheduling_slack:?} of scheduling slack"
     );
 
     // Real sustained congestion (all 5 samples in the window elevated to 240ms -> residual 220ms)
