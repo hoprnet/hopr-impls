@@ -1231,7 +1231,10 @@ mod tests {
                 "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n",
                 body.len()
             );
-            socket.write_all(response.as_bytes()).await.expect("wrote the status line");
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("wrote the status line");
             socket.write_all(body).await.expect("wrote the body");
         });
 
@@ -1247,8 +1250,7 @@ mod tests {
 
         let outcome = submit_outcome(&submission, false);
         assert_eq!(
-            "unknown",
-            outcome,
+            "unknown", outcome,
             "a plain-text 5xx means something answered badly, not that nothing answered"
         );
         assert!(submission_counts_as_unanswered(outcome));

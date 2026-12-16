@@ -176,8 +176,8 @@ async fn connector_should_report_degraded_when_writes_keep_timing_out() -> anyho
         let outcome = open_and_wait(&connector, peer).await;
         anyhow::ensure!(
             is_tracking_timeout(&outcome),
-            "must be a genuine tracking timeout, not an admission gate error or any other tracking \
-             failure, got {outcome:?}"
+            "must be a genuine tracking timeout, not an admission gate error or any other tracking failure, got \
+             {outcome:?}"
         );
     }
 

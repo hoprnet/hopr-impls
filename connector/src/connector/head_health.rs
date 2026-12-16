@@ -372,11 +372,19 @@ mod tests {
         assert_eq!(
             entries.len(),
             2,
-            "the stall noticed while the read was still pending must be warned about, not only the \
-             eventual recovery: {entries:?}"
+            "the stall noticed while the read was still pending must be warned about, not only the eventual recovery: \
+             {entries:?}"
         );
-        assert_eq!(entries[0].0, Level::WARN, "the stall, caught while the read was still in flight");
-        assert_eq!(entries[1].0, Level::INFO, "the recovery once that pending read finally concludes");
+        assert_eq!(
+            entries[0].0,
+            Level::WARN,
+            "the stall, caught while the read was still in flight"
+        );
+        assert_eq!(
+            entries[1].0,
+            Level::INFO,
+            "the recovery once that pending read finally concludes"
+        );
     }
 
     #[test]
