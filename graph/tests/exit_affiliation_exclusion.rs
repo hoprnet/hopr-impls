@@ -23,11 +23,19 @@ fn addr(byte: u8) -> Address {
     Address::from([byte; Address::SIZE])
 }
 
-/// Diamond topology with two parallel 1-hop relays (`r_aff` and `r_ind`) for both forward and
-/// return directions.
-fn diamond_1hop() -> anyhow::Result<Net> {
-    Net::from_json(
-        r#"{
+/// Exclusion is off by default, so every exclusion test opts in explicitly.
+fn enabled() -> AffiliationConfig {
+    AffiliationConfig {
+        enabled: true,
+        ..AffiliationConfig::default()
+    }
+}
+
+fn enabled_net(json: &str) -> anyhow::Result<Net> {
+    Net::from_json_with_affiliation(json, enabled())
+}
+
+const DIAMOND_JSON: &str = r#"{
           "me": "me",
           "ticket_face_value": 100,
           "edges": [
@@ -40,8 +48,47 @@ fn diamond_1hop() -> anyhow::Result<Net> {
             { "from": "exit",  "to": "r_ind", "balance": 100000, "relayed_ms": 30 },
             { "from": "r_ind", "to": "me",    "connected": true, "latency_ms": 25, "balance": 100000, "relayed_ms": 30 }
           ]
-        }"#,
-    )
+        }"#;
+
+/// Diamond topology with two parallel 1-hop relays (`r_aff` and `r_ind`) for both forward and
+/// return directions.
+fn diamond_1hop() -> anyhow::Result<Net> {
+    enabled_net(DIAMOND_JSON)
+}
+
+#[test]
+fn affiliation_config_should_default_to_disabled() {
+    assert!(!AffiliationConfig::default().enabled);
+}
+
+#[test]
+fn forward_and_return_1hop_should_not_exclude_affiliated_relay_by_default_but_should_when_enabled() -> anyhow::Result<()>
+{
+    let affiliate = |net: &Net| {
+        net.set_affiliation("exit", NodeAffiliation::default().with_safe(addr(1)));
+        net.set_affiliation("r_aff", NodeAffiliation::default().with_safe(addr(1)));
+        net.set_affiliation("r_ind", NodeAffiliation::default().with_safe(addr(2)));
+    };
+
+    // Default config: pre-feature behaviour, the affiliated relay is still returned in both directions.
+    let default_net = Net::from_json(DIAMOND_JSON)?;
+    affiliate(&default_net);
+    let expected = vec![vec!["r_aff"], vec!["r_ind"]];
+    assert_eq!(default_net.forward("exit", 1).names(), expected);
+    assert_eq!(default_net.returning("exit", 1).names(), expected);
+
+    // Hard exclusion opted in on the same fixture drops the affiliated relay.
+    let hard_net = Net::from_json_with_affiliation(
+        DIAMOND_JSON,
+        AffiliationConfig {
+            fallback_when_exhausted: false,
+            ..enabled()
+        },
+    )?;
+    affiliate(&hard_net);
+    assert_eq!(hard_net.forward("exit", 1).names(), vec![vec!["r_ind"]]);
+    assert_eq!(hard_net.returning("exit", 1).names(), vec![vec!["r_ind"]]);
+    Ok(())
 }
 
 #[test]
@@ -127,7 +174,7 @@ fn multi_hop_forward_and_return_should_exclude_exit_affiliated_relays_at_every_p
     // Two 3-hop chains for forward and return:
     //   bad_chain:  r1 -> r2_aff -> r3  (middle relay r2_aff shares /16 with exit)
     //   good_chain: g1 -> g2 -> g3      (all mutually independent and independent from exit)
-    let net = Net::from_json(
+    let net = enabled_net(
         r#"{
           "me": "me",
           "ticket_face_value": 100,
@@ -206,7 +253,7 @@ fn pairwise_relay_distinctness_should_exclude_relays_affiliated_with_earlier_hop
     }"#;
 
     // Default (`enforce_distinct_relays = true`, Tor-style): rejects r1 -> r2_same_op.
-    let net_pairwise = Net::from_json(json)?;
+    let net_pairwise = enabled_net(json)?;
     net_pairwise.set_affiliation("exit", NodeAffiliation::default().with_safe(addr(1)));
     net_pairwise.set_affiliation("r1", NodeAffiliation::default().with_safe(addr(2)));
     net_pairwise.set_affiliation("r2_same_op", NodeAffiliation::default().with_safe(addr(2)));
@@ -218,7 +265,7 @@ fn pairwise_relay_distinctness_should_exclude_relays_affiliated_with_earlier_hop
     // shares affiliation with `exit`.
     let exit_only_cfg = AffiliationConfig {
         enforce_distinct_relays: false,
-        ..AffiliationConfig::default()
+        ..enabled()
     };
     let net_exit_only = Net::from_json_with_affiliation(json, exit_only_cfg)?;
     net_exit_only.set_affiliation("exit", NodeAffiliation::default().with_safe(addr(1)));
@@ -236,7 +283,7 @@ fn pairwise_relay_distinctness_should_exclude_relays_affiliated_with_earlier_hop
 #[test]
 fn extended_forward_phase2_should_exclude_exit_and_exit_affiliated_relays() -> anyhow::Result<()> {
     // Exit has no incoming channels (Phase 2 appends exit after finding relay prefixes from me).
-    let net = Net::from_json(
+    let net = enabled_net(
         r#"{
           "me": "me",
           "nodes": ["exit"],
@@ -262,7 +309,7 @@ fn extended_forward_phase2_should_exclude_exit_and_exit_affiliated_relays() -> a
 
 #[test]
 fn endpoints_me_and_exit_should_never_be_excluded_even_when_affiliated() -> anyhow::Result<()> {
-    let net = Net::from_json(
+    let net = enabled_net(
         r#"{
           "me": "me",
           "ticket_face_value": 100,
@@ -321,7 +368,7 @@ fn exhaustion_should_respect_hard_vs_soft_fallback_and_scoped_relaxation() -> an
     // Hard exclusion (`fallback_when_exhausted = false`): returns empty when sole relay is affiliated.
     let hard_cfg = AffiliationConfig {
         fallback_when_exhausted: false,
-        ..AffiliationConfig::default()
+        ..enabled()
     };
     let net_hard = Net::from_json_with_affiliation(json, hard_cfg)?;
     net_hard.set_affiliation("exit", NodeAffiliation::default().with_safe(addr(42)));
@@ -332,7 +379,7 @@ fn exhaustion_should_respect_hard_vs_soft_fallback_and_scoped_relaxation() -> an
     // - Direct call falls back to unconstrained `r1` when all relays are affiliated.
     // - Scoped call (`SearchContext::with_exit`) stays strict so a caller can decide at whole-query level.
     // - Scoped relaxed call (`with_relaxed_affiliation`) returns `r1`.
-    let net_soft = Net::from_json(json)?;
+    let net_soft = enabled_net(json)?;
     net_soft.set_affiliation("exit", NodeAffiliation::default().with_safe(addr(42)));
     net_soft.set_affiliation("r1", NodeAffiliation::default().with_safe(addr(42)));
 
@@ -371,7 +418,7 @@ fn exhaustion_should_respect_hard_vs_soft_fallback_and_scoped_relaxation() -> an
 fn affiliation_updates_node_removal_loopback_and_arc_delegation_should_be_consistent() -> anyhow::Result<()> {
     let hard_cfg = AffiliationConfig {
         fallback_when_exhausted: false,
-        ..AffiliationConfig::default()
+        ..enabled()
     };
     let net = Net::from_json_with_affiliation(
         r#"{
@@ -420,7 +467,7 @@ fn affiliation_exclusion_can_be_disabled_via_config() -> anyhow::Result<()> {
     let disabled = AffiliationConfig {
         enabled: false,
         fallback_when_exhausted: false,
-        ..AffiliationConfig::default()
+        ..enabled()
     };
     let net = Net::from_json_with_affiliation(
         r#"{
@@ -442,7 +489,7 @@ fn affiliation_exclusion_can_be_disabled_via_config() -> anyhow::Result<()> {
 
 #[test]
 fn relaxed_phase2_prefix_search_should_still_exclude_scoped_exit_from_relay_slots() -> anyhow::Result<()> {
-    let net = Net::from_json(
+    let net = enabled_net(
         r#"{
           "me": "me",
           "ticket_face_value": 100,
@@ -512,7 +559,7 @@ fn scoped_continuation_len(net: &Net, ctx: SearchContext) -> usize {
 fn scoped_continuation_should_recheck_first_relay_affiliation_with_exit_under_hard_exclusion() -> anyhow::Result<()> {
     let hard = AffiliationConfig {
         fallback_when_exhausted: false,
-        ..AffiliationConfig::default()
+        ..enabled()
     };
     let net = scoped_continuation_net(hard)?;
     let scoped = || SearchContext::new(next_selection_id(), "return").with_exit(net.key("exit"));
@@ -556,7 +603,7 @@ fn scoped_continuation_should_recheck_first_relay_affiliation_with_exit_under_ha
 fn scoped_exit_should_stay_out_of_relay_slots_when_affiliation_is_disabled() -> anyhow::Result<()> {
     let cfg = AffiliationConfig {
         enabled: false,
-        ..AffiliationConfig::default()
+        ..enabled()
     };
     let net = Net::from_json_with_affiliation(
         r#"{
@@ -614,7 +661,7 @@ fn scoped_prefix_from_relay_len(net: &Net, ctx: SearchContext) -> usize {
 fn scoped_prefix_search_should_agree_with_point_to_point_on_first_relay_affiliation() -> anyhow::Result<()> {
     let hard = AffiliationConfig {
         fallback_when_exhausted: false,
-        ..AffiliationConfig::default()
+        ..enabled()
     };
     let net = scoped_continuation_net(hard)?;
     let scoped = || SearchContext::new(next_selection_id(), "phase2").with_exit(net.key("exit"));
@@ -658,7 +705,7 @@ fn scoped_fixed_destination_relay_should_be_checked_against_exit_under_hard_excl
 #[test]
 fn scoped_strict_search_should_not_fall_back_or_surface_exit_as_relay() -> anyhow::Result<()> {
     // Default config has `fallback_when_exhausted = true`; a scoped search must still stay empty.
-    let net = scoped_continuation_net(AffiliationConfig::default())?;
+    let net = scoped_continuation_net(enabled())?;
     let scoped = || SearchContext::new(next_selection_id(), "return").with_exit(net.key("exit"));
 
     assert_eq!(scoped_continuation_len(&net, scoped()), 0);
@@ -669,7 +716,7 @@ fn scoped_strict_search_should_not_fall_back_or_surface_exit_as_relay() -> anyho
 #[test]
 fn scoped_fixed_destination_relay_should_stay_distinct_from_earlier_relays() -> anyhow::Result<()> {
     // me -> a -> b, where `b` is the fixed destination but a relay of the full route toward `exit`.
-    let net = Net::from_json(
+    let net = enabled_net(
         r#"{
           "me": "me",
           "ticket_face_value": 100,

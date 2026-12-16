@@ -2451,6 +2451,7 @@ mod tests {
             me,
             crate::ChannelGraphConfig {
                 affiliation: crate::AffiliationConfig {
+                    enabled: true,
                     fallback_when_exhausted: false,
                     ..crate::AffiliationConfig::default()
                 },
@@ -2561,7 +2562,17 @@ mod tests {
 
         // Direct `simple_paths_from(&exit, 1, ...)` with all neighbors affiliated falls back when
         // `fallback_when_exhausted = true` (default) and returns empty when `false`.
-        let graph_soft = ChannelGraph::new(me);
+        let graph_soft = ChannelGraph::with_config(
+            me,
+            crate::ChannelGraphConfig {
+                affiliation: crate::AffiliationConfig {
+                    enabled: true,
+                    ..crate::AffiliationConfig::default()
+                },
+                ..crate::ChannelGraphConfig::default()
+            },
+        )
+        .map_err(anyhow::Error::msg)?;
         graph_soft.add_node(relay);
         graph_soft.add_node(exit);
         mark_edge_connected(&graph_soft, &exit, &relay);

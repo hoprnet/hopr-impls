@@ -1229,12 +1229,29 @@ mod tests {
         let missing = pubkey_from(&SECRET_3);
         let safe = hopr_api::Address::from([9u8; 20]);
 
-        let graph = Arc::new(ChannelGraph::new(me));
-        assert_eq!(graph.affiliation_config(), AffiliationConfig::default());
+        let default_graph = Arc::new(ChannelGraph::new(me));
+        assert_eq!(default_graph.affiliation_config(), AffiliationConfig::default());
+        assert!(!default_graph.affiliation_config().enabled);
         assert_eq!(
-            NodeAffiliationStore::affiliation_config(&graph),
+            NodeAffiliationStore::affiliation_config(&default_graph),
             AffiliationConfig::default()
         );
+
+        let enabled_cfg = AffiliationConfig {
+            enabled: true,
+            ..AffiliationConfig::default()
+        };
+        let graph = Arc::new(
+            ChannelGraph::with_config(
+                me,
+                ChannelGraphConfig {
+                    affiliation: enabled_cfg,
+                    ..ChannelGraphConfig::default()
+                },
+            )
+            .map_err(anyhow::Error::msg)?,
+        );
+        assert_eq!(graph.affiliation_config(), enabled_cfg);
 
         // Missing nodes return false / empty cleanly.
         assert!(!graph.is_affiliated_with(&peer, &exit));

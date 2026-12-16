@@ -25,8 +25,9 @@ pub const DEFAULT_IPV6_PREFIX_LEN: u8 = 32;
     serde(default, deny_unknown_fields)
 )]
 pub struct AffiliationConfig {
-    /// Master switch for exit-affiliation exclusion. When `false`, exclusion checks become a no-op.
-    #[default(true)]
+    /// Master switch for exit-affiliation exclusion. When `false` (the default), exclusion checks are a no-op and
+    /// path selection behaves as it did before this feature existed. Operators opt in.
+    #[default(false)]
     pub enabled: bool,
     /// Exclude relays registered under the same on-chain Safe address.
     #[default(true)]
@@ -340,6 +341,13 @@ mod tests {
 
     use super::*;
 
+    fn enabled() -> AffiliationConfig {
+        AffiliationConfig {
+            enabled: true,
+            ..AffiliationConfig::default()
+        }
+    }
+
     fn addr(byte: u8) -> Address {
         Address::from([byte; Address::SIZE])
     }
@@ -347,7 +355,7 @@ mod tests {
     #[test]
     fn affiliation_config_should_validate_defaults_and_reject_out_of_range_prefixes() {
         let defaults = AffiliationConfig::default();
-        assert!(defaults.enabled);
+        assert!(!defaults.enabled);
         assert!(defaults.match_safe);
         assert!(defaults.match_safe_owner);
         assert_eq!(defaults.ipv4_prefix_len, Some(16));
@@ -383,7 +391,7 @@ mod tests {
 
     #[test]
     fn affiliation_should_match_each_configured_signal_independently() {
-        let cfg = AffiliationConfig::default();
+        let cfg = enabled();
 
         // Safe match
         let a = NodeAffiliation::default().with_safe(addr(1));
@@ -417,10 +425,10 @@ mod tests {
 
     #[test]
     fn affiliation_should_ignore_non_global_ips_by_default_and_respect_override() {
-        let default_cfg = AffiliationConfig::default();
+        let default_cfg = enabled();
         let include_local_cfg = AffiliationConfig {
             ignore_non_global_ips: false,
-            ..AffiliationConfig::default()
+            ..enabled()
         };
 
         for (ip1, ip2) in [
@@ -496,12 +504,12 @@ mod tests {
 
         let slash_24 = AffiliationConfig {
             ipv4_prefix_len: Some(24),
-            ..AffiliationConfig::default()
+            ..enabled()
         };
-        let slash_16 = AffiliationConfig::default();
+        let slash_16 = enabled();
         let disabled = AffiliationConfig {
             enabled: false,
-            ..AffiliationConfig::default()
+            ..enabled()
         };
 
         assert_eq!(a.match_reason(&b, &slash_24), None);
@@ -527,10 +535,10 @@ mod tests {
 
     #[test]
     fn affiliation_should_treat_6a44_anycast_and_site_local_as_non_global() {
-        let default_cfg = AffiliationConfig::default();
+        let default_cfg = enabled();
         let include_local_cfg = AffiliationConfig {
             ignore_non_global_ips: false,
-            ..AffiliationConfig::default()
+            ..enabled()
         };
 
         // 192.88.99.2 (6a44 anycast, RFC 6751) is not globally reachable.
@@ -554,10 +562,10 @@ mod tests {
 
     #[test]
     fn affiliation_should_evaluate_ipv4_mapped_ipv6_under_ipv4_prefix_rules() -> anyhow::Result<()> {
-        let default_cfg = AffiliationConfig::default();
+        let default_cfg = enabled();
         let include_local_cfg = AffiliationConfig {
             ignore_non_global_ips: false,
-            ..AffiliationConfig::default()
+            ..enabled()
         };
 
         // Global IPv4-mapped IPv6 must match a raw IPv4 in the same /16 (cannot evade via ::ffff:).
@@ -586,7 +594,7 @@ mod tests {
         // `ipv4_prefix_len = None` disables subnet comparison for raw and IPv4-mapped addresses alike.
         let no_v4_cfg = AffiliationConfig {
             ipv4_prefix_len: None,
-            ..AffiliationConfig::default()
+            ..enabled()
         };
         let raw_same = NodeAffiliation::default().with_ipv4_addrs([Ipv4Addr::new(8, 8, 8, 8)]);
         assert_eq!(exit.match_reason(&raw_same, &no_v4_cfg), None);
@@ -604,7 +612,7 @@ mod tests {
         assert_eq!(aff.ipv6_addrs, vec!["2a01:4f8:100::1".parse::<Ipv6Addr>()?]);
 
         let other = NodeAffiliation::default().with_ipv4_addrs([Ipv4Addr::new(8, 8, 9, 9)]);
-        assert!(aff.shares_affiliation_with(&other, &AffiliationConfig::default()));
+        assert!(aff.shares_affiliation_with(&other, &enabled()));
         assert!(NodeAffiliation::default().is_empty());
         Ok(())
     }
