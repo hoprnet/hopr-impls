@@ -44,6 +44,12 @@ impl SearchContext {
     }
 
     /// Associates this search scope with `exit` for exit-affiliation relay exclusion.
+    ///
+    /// Caller contract: a scoped strict search that finds nothing returns empty and never falls back
+    /// on its own (the `fallback_when_exhausted` retry only runs for unscoped searches). A caller
+    /// with `fallback_when_exhausted = true` must retry the whole query with
+    /// [`with_relaxed_affiliation`](Self::with_relaxed_affiliation); the scoped exit then stays out of
+    /// relay slots while the Safe/subnet checks are dropped.
     pub fn with_exit(mut self, exit: OffchainPublicKey) -> Self {
         self.exit = Some(exit);
         self

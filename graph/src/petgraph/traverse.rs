@@ -323,14 +323,14 @@ impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
             let me_idx = inner.indices.get_by_left(&self.me).copied();
             let exit_idx = exit_key.and_then(|k| inner.indices.get_by_left(&k).copied());
 
-            // The start is exempt from exclusion, but a scoped continuation starting at a relay must
-            // not run when that relay has since become affiliated with the exit (strict search only).
+            // The endpoints are exempt from exclusion, but in a scoped continuation a relay start and a
+            // relay destination must not be affiliated with the exit (strict search only).
             if scoped_exit.is_some()
                 && !relaxed
                 && let Some(ex) = exit_idx
-                && *start != ex
-                && Some(*start) != me_idx
-                && inner.nodes_affiliated(*start, ex, &self.affiliation)
+                && [*start, end_idx]
+                    .into_iter()
+                    .any(|n| n != ex && Some(n) != me_idx && inner.nodes_affiliated(n, ex, &self.affiliation))
             {
                 search.outcome = "no_eligible_paths";
                 return Default::default();
@@ -394,6 +394,8 @@ impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
                 &mut search,
             );
 
+            // Scoped searches never reach this fallback, so the scoped exit cannot reappear as a relay;
+            // unscoped, the exit is the start or the fixed destination, never a relay slot.
             if found.is_empty()
                 && self.affiliation.enabled
                 && !relaxed
@@ -488,6 +490,18 @@ impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
             let me_idx = inner.indices.get_by_left(&self.me).copied();
             let exit_idx = exit_key.and_then(|k| inner.indices.get_by_left(&k).copied());
 
+            // Same relay-start recheck as `simple_paths`, under the same lock.
+            if scoped_exit.is_some()
+                && !relaxed
+                && let Some(ex) = exit_idx
+                && *start != ex
+                && Some(*start) != me_idx
+                && inner.nodes_affiliated(*start, ex, &self.affiliation)
+            {
+                search.outcome = "no_eligible_paths";
+                return Default::default();
+            }
+
             let initial_value = value_fn.initial_value();
             let min_value = value_fn.min_value();
             let value_fn = value_fn.into_value_fn();
@@ -544,6 +558,8 @@ impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
                 &mut search,
             );
 
+            // Scoped searches never reach this fallback, so the scoped exit cannot reappear as a relay;
+            // unscoped, the exit is the start or the fixed destination, never a relay slot.
             if found.is_empty()
                 && self.affiliation.enabled
                 && !relaxed

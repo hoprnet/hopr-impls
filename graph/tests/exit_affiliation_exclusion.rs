@@ -596,3 +596,72 @@ fn scoped_exit_should_stay_out_of_relay_slots_when_affiliation_is_disabled() -> 
     assert_eq!(names(to), vec![vec!["relay".to_string()]]);
     Ok(())
 }
+
+fn scoped_prefix_from_relay_len(net: &Net, ctx: SearchContext) -> usize {
+    let value_fn = EdgeValueFn::forward_without_self_loopback(
+        std::num::NonZeroUsize::new(2).expect("non-zero"),
+        DEFAULT_EDGE_PENALTY,
+        DEFAULT_MIN_ACK_RATE,
+        Some(100u64.into()),
+    );
+    with_search_context(ctx, || {
+        net.graph.simple_paths_from(&net.key("relay"), 1, None, value_fn)
+    })
+    .len()
+}
+
+#[test]
+fn scoped_prefix_search_should_agree_with_point_to_point_on_first_relay_affiliation() -> anyhow::Result<()> {
+    let hard = AffiliationConfig {
+        fallback_when_exhausted: false,
+        ..AffiliationConfig::default()
+    };
+    let net = scoped_continuation_net(hard)?;
+    let scoped = || SearchContext::new(next_selection_id(), "phase2").with_exit(net.key("exit"));
+
+    assert_eq!(scoped_continuation_len(&net, scoped()), 0);
+    assert_eq!(scoped_prefix_from_relay_len(&net, scoped()), 0);
+    assert_eq!(
+        scoped_prefix_from_relay_len(&net, scoped().with_relaxed_affiliation()),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn scoped_fixed_destination_relay_should_be_checked_against_exit_under_hard_exclusion() -> anyhow::Result<()> {
+    let net = diamond_1hop()?;
+    net.set_affiliation("exit", NodeAffiliation::default().with_safe(addr(5)));
+    net.set_affiliation("r_aff", NodeAffiliation::default().with_safe(addr(5)));
+    let scoped = || SearchContext::new(next_selection_id(), "phase1").with_exit(net.key("exit"));
+    let one_edge = |ctx: SearchContext, dest: &str| {
+        let value_fn = EdgeValueFn::forward_without_self_loopback(
+            std::num::NonZeroUsize::new(1).expect("non-zero"),
+            DEFAULT_EDGE_PENALTY,
+            DEFAULT_MIN_ACK_RATE,
+            Some(100u64.into()),
+        );
+        with_search_context(ctx, || {
+            net.graph
+                .simple_paths(&net.key("me"), &net.key(dest), 1, None, value_fn)
+        })
+        .len()
+    };
+
+    // The destination is a relay of the complete route, so it must not share a Safe with the exit.
+    assert_eq!(one_edge(scoped(), "r_aff"), 0);
+    assert_eq!(one_edge(scoped(), "r_ind"), 1);
+    assert_eq!(one_edge(scoped().with_relaxed_affiliation(), "r_aff"), 1);
+    Ok(())
+}
+
+#[test]
+fn scoped_strict_search_should_not_fall_back_or_surface_exit_as_relay() -> anyhow::Result<()> {
+    // Default config has `fallback_when_exhausted = true`; a scoped search must still stay empty.
+    let net = scoped_continuation_net(AffiliationConfig::default())?;
+    let scoped = || SearchContext::new(next_selection_id(), "return").with_exit(net.key("exit"));
+
+    assert_eq!(scoped_continuation_len(&net, scoped()), 0);
+    assert_eq!(scoped_prefix_from_relay_len(&net, scoped()), 0);
+    Ok(())
+}

@@ -551,6 +551,15 @@ mod tests {
             mapped_local_a.match_reason(&mapped_local_b, &include_local_cfg),
             Some(AffiliationMatch::SameIpv4Prefix)
         );
+
+        // `ipv4_prefix_len = None` disables subnet comparison for raw and IPv4-mapped addresses alike.
+        let no_v4_cfg = AffiliationConfig {
+            ipv4_prefix_len: None,
+            ..AffiliationConfig::default()
+        };
+        let raw_same = NodeAffiliation::default().with_ipv4_addrs([Ipv4Addr::new(8, 8, 8, 8)]);
+        assert_eq!(exit.match_reason(&raw_same, &no_v4_cfg), None);
+        assert_eq!(exit.match_reason(&mapped_same, &no_v4_cfg), None);
         Ok(())
     }
 
