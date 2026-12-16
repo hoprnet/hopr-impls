@@ -132,6 +132,9 @@ impl WriteHealth {
     }
 
     /// Whether the write path is currently reported as stalled.
+    ///
+    /// `false` as soon as the hold ends, whether or not the probe it admits has resolved yet: see
+    /// [`has_outstanding_probe`](Self::has_outstanding_probe) for that.
     pub(crate) fn is_stalled(&self) -> bool {
         self.is_stalled_at(Instant::now())
     }
@@ -142,6 +145,16 @@ impl WriteHealth {
             Some(last) if streak.unanswered >= self.threshold() => now.saturating_duration_since(last) < self.hold(),
             _ => false,
         }
+    }
+
+    /// Whether a write is currently admitted as the probe and has not yet resolved.
+    ///
+    /// The hold ending admits exactly one write and clears [`is_stalled`](Self::is_stalled) at
+    /// once, before that write's own outcome is known. A caller gating on admission to decide
+    /// whether a write may go out needs both checks: this one covers the gap `is_stalled` cannot,
+    /// between the hold ending and the probe resolving.
+    pub(crate) fn has_outstanding_probe(&self) -> bool {
+        self.streak.lock().probe.is_some()
     }
 
     /// Releases `admission`'s reservation, if it still holds one and it is still the current one,
@@ -358,6 +371,28 @@ mod tests {
         );
         health.release_probe(fresh_probe);
         assert!(health.try_admit_at(last + HOLD + HOLD).is_some());
+    }
+
+    #[test]
+    fn write_health_has_outstanding_probe_covers_the_gap_is_stalled_cannot() {
+        let health = health(1);
+        health.record_unanswered(Admission::Clear);
+        let last = health.streak.lock().last.expect("recorded");
+
+        assert!(!health.has_outstanding_probe(), "nothing granted yet");
+
+        let probe = health.try_admit_at(last + HOLD).expect("admitted as the probe");
+        assert!(
+            !health.is_stalled_at(last + HOLD),
+            "is_stalled clears the instant the hold ends"
+        );
+        assert!(
+            health.has_outstanding_probe(),
+            "but the probe granted at that exact moment has not resolved yet"
+        );
+
+        health.release_probe(probe);
+        assert!(!health.has_outstanding_probe(), "resolved: no longer outstanding");
     }
 
     #[test]

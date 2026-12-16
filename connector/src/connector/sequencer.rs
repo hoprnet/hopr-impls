@@ -175,13 +175,13 @@ where
                             let submission = async {
                                 // Admission was checked once when this write was enqueued, which can be long
                                 // before it reaches the front of this queue. A write with no reservation of
-                                // its own must not go out while the path is currently stalled; one that holds
-                                // the probe reservation is exactly the write allowed to, regardless.
-                                if write_health.is_stalled() && matches!(admission, Admission::Clear) {
-                                    return Err(ConnectorError::InvalidState(
-                                        "the write path is probing after a stall; wait for the outstanding write to \
-                                         resolve",
-                                    ));
+                                // its own must not go out while the path is currently stalled or recovering;
+                                // one that holds the probe reservation is exactly the write allowed to,
+                                // regardless. Checked again immediately before each signing attempt below:
+                                // this one only avoids the gas and nonce reads when already obviously held
+                                // back.
+                                if held_back(&write_health, admission) {
+                                    return Err(write_path_held_back_error());
                                 }
                                 let (chain_id, gas_estimation) = read_gas_estimation(client.as_ref()).await?;
 
@@ -208,7 +208,16 @@ where
                                         let tx = tx.clone();
                                         let client = &client;
                                         let signer = &signer;
+                                        let write_health = &write_health;
                                         async move {
+                                            // The gas or nonce read above, or an earlier attempt's retry
+                                            // delay, can itself take long enough to straddle a stall that
+                                            // started, or a recovery that ended, after the check above ran.
+                                            // Every attempt, including a retry, is rechecked right before it
+                                            // signs.
+                                            if held_back(write_health, admission) {
+                                                return Err(write_path_held_back_error());
+                                            }
                                             let tx = tx
                                                 .sign_and_encode_to_eip2718(
                                                     nonce,
@@ -578,6 +587,22 @@ fn submission_counts_as_unanswered(outcome: &str) -> bool {
 /// for it must be released at once instead of waiting for a track result that will never come.
 fn submission_is_terminal(outcome: &str) -> bool {
     !matches!(outcome, "accepted" | "deduplicated")
+}
+
+/// Whether a write holding `admission` must be held back right now rather than signed and sent.
+///
+/// A write with no reservation of its own (`Admission::Clear`) must not go out while the path is
+/// stalled, nor during the gap between the hold ending and the one admitted probe resolving:
+/// `is_stalled` alone clears the instant the hold ends, before that probe's own outcome is known,
+/// so both checks are needed together. A write holding the probe reservation is exactly the one
+/// allowed to go out in either case.
+fn held_back(write_health: &WriteHealth, admission: Admission) -> bool {
+    (write_health.is_stalled() || write_health.has_outstanding_probe()) && matches!(admission, Admission::Clear)
+}
+
+/// The retryable error returned to a caller whose write was held back by [`held_back`].
+fn write_path_held_back_error() -> ConnectorError {
+    ConnectorError::InvalidState("the write path is probing after a stall; wait for the outstanding write to resolve")
 }
 
 /// Outcome of a chain write whose tracking failed.
@@ -1182,6 +1207,51 @@ mod tests {
         );
         assert_eq!("unknown", unrecognized);
         assert!(submission_counts_as_unanswered(unrecognized));
+    }
+
+    /// A plain-text 5xx response against the real client, exercising `is_transport_error` through
+    /// the actual HTTP error mapping instead of a synthetic `ErrorKind`: `blokli-client` never calls
+    /// `error_for_status`, so this decodes as `Serialization` with the status discarded, which must
+    /// stay `unknown`, not `transport_error`. A future change to that mapping would otherwise be
+    /// able to silently regress this without any test noticing.
+    #[tokio::test]
+    async fn a_plain_text_5xx_response_counts_as_unanswered_not_transport_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("can bind a local port");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("bound address").port();
+        let server = tokio::spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).expect("tokio listener");
+            let (mut socket, _) = listener.accept().await.expect("accepted a connection");
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let body = b"service unavailable";
+            let response = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.expect("wrote the status line");
+            socket.write_all(body).await.expect("wrote the body");
+        });
+
+        let base_url = format!("http://127.0.0.1:{port}")
+            .parse::<blokli_client::exports::Url>()
+            .expect("valid url");
+        let client = blokli_client::BlokliClient::new(base_url, blokli_client::BlokliClientConfig::default());
+        let submission: errors::Result<errors::Result<blokli_client::api::TxId>> = Ok(client
+            .submit_and_track_transaction(&[0x02])
+            .await
+            .map_err(ConnectorError::from));
+        server.await.expect("server task");
+
+        let outcome = submit_outcome(&submission, false);
+        assert_eq!(
+            "unknown",
+            outcome,
+            "a plain-text 5xx means something answered badly, not that nothing answered"
+        );
+        assert!(submission_counts_as_unanswered(outcome));
     }
 
     #[test]

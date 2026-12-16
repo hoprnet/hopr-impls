@@ -1209,26 +1209,27 @@ where
                     update_chain_health(&checked_health, &current, &mut previous_health);
                 }
                 // The head read must not hold up the subscription stream either, and it has its own
-                // deadline. Disabled, there is nothing worth reading for. In flight, this tick is
-                // skipped rather than piling another read on top of one still running.
-                if matches!(event_type, Ok(SubscribedEventType::HeadCheck))
-                    && head_health.is_enabled()
-                    && head_poll_in_flight
-                        .compare_exchange(
-                            false,
-                            true,
-                            AtomicOrdering::AcqRel,
-                            AtomicOrdering::Acquire,
-                        )
+                // deadline. Disabled, there is nothing worth reading for.
+                if matches!(event_type, Ok(SubscribedEventType::HeadCheck)) && head_health.is_enabled() {
+                    // A single read stuck in flight can itself run longer than the stall threshold,
+                    // so the transition is re-evaluated on every tick regardless of whether a new
+                    // read is about to be issued: otherwise nothing notices the stall until that one
+                    // read finally concludes, successfully or not.
+                    head_health.record_unreadable();
+                    // In flight, this tick is skipped rather than piling another read on top of one
+                    // still running.
+                    if head_poll_in_flight
+                        .compare_exchange(false, true, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
                         .is_ok()
-                {
-                    let head_poll_in_flight = head_poll_in_flight.clone();
-                    let head_client = head_client.clone();
-                    let head_health = head_health.clone();
-                    hopr_utils::runtime::prelude::spawn(async move {
-                        poll_chain_head(head_client, head_health).await;
-                        head_poll_in_flight.store(false, AtomicOrdering::Release);
-                    });
+                    {
+                        let head_poll_in_flight = head_poll_in_flight.clone();
+                        let head_client = head_client.clone();
+                        let head_health = head_health.clone();
+                        hopr_utils::runtime::prelude::spawn(async move {
+                            poll_chain_head(head_client, head_health).await;
+                            head_poll_in_flight.store(false, AtomicOrdering::Release);
+                        });
+                    }
                 }
                 // The gauge refresh reads the chain and must not hold up the subscription stream.
                 #[cfg(feature = "telemetry")]

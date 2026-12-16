@@ -10,7 +10,10 @@
 
 use std::time::Duration;
 
-use blokli_client::api::types::TransactionStatus;
+use blokli_client::{
+    api::types::TransactionStatus,
+    errors::{ErrorKind, TrackingErrorKind},
+};
 use hex_literal::hex;
 use hopr_api::{
     ComponentState,
@@ -126,6 +129,22 @@ where
     connector.open_channel(peer, 10.into()).await?.await
 }
 
+/// Whether `outcome` is specifically a tracking timeout, as opposed to any other failure
+/// (`SubmissionFailed` also increments the write-health streak, so it must not be mistaken for one;
+/// an admission-gate error must not either).
+fn is_tracking_timeout(outcome: &Result<ChainReceipt, ConnectorError>) -> bool {
+    matches!(
+        outcome,
+        Err(ConnectorError::ClientError(client_error))
+            if matches!(client_error.kind(), ErrorKind::TrackingError(TrackingErrorKind::Timeout))
+    )
+}
+
+/// Whether `outcome` is specifically the write-health gate's admission error.
+fn is_gate_error<T>(outcome: &Result<T, ConnectorError>) -> bool {
+    matches!(outcome, Err(ConnectorError::InvalidState(_)))
+}
+
 /// Blokli stops tracking the writes of a node that is otherwise healthy. After several writes in a row
 /// that timed out, the connector's status must not stay `Ready`.
 #[tokio::test]
@@ -156,12 +175,9 @@ async fn connector_should_report_degraded_when_writes_keep_timing_out() -> anyho
     for peer in peers.by_ref().take(3) {
         let outcome = open_and_wait(&connector, peer).await;
         anyhow::ensure!(
-            !matches!(outcome, Err(ConnectorError::InvalidState(_))),
-            "must be a tracking timeout, not an admission gate error, got {outcome:?}"
-        );
-        anyhow::ensure!(
-            outcome.is_err(),
-            "the write must have timed out while the chain is silent"
+            is_tracking_timeout(&outcome),
+            "must be a genuine tracking timeout, not an admission gate error or any other tracking \
+             failure, got {outcome:?}"
         );
     }
 
@@ -175,7 +191,7 @@ async fn connector_should_report_degraded_when_writes_keep_timing_out() -> anyho
     // before it ever reaches tracking, not a new timeout.
     let gated = open_and_wait(&connector, peers.next().expect("a peer")).await;
     assert!(
-        matches!(gated, Err(ConnectorError::InvalidState(_))),
+        is_gate_error(&gated),
         "a write attempted while already degraded must be held back by the gate, got {gated:?}"
     );
     Ok(())
@@ -293,8 +309,8 @@ async fn connector_should_admit_only_one_of_two_writes_racing_for_the_probe() ->
     );
     assert_eq!(
         1,
-        outcomes.iter().filter(|r| r.is_err()).count(),
-        "the other must be held back while that probe is outstanding"
+        outcomes.iter().filter(|r| is_gate_error(r)).count(),
+        "the other must be held back specifically by the gate while that probe is outstanding"
     );
     for receipt in outcomes.into_iter().flatten() {
         assert!(

@@ -87,7 +87,10 @@ impl HeadHealth {
     /// Starts the stall clock for a head that has not been read yet. A known head keeps its block and
     /// gets a new clock, so a reconnection does not report a stall that ended with the old connection.
     pub(crate) fn start(&self) {
-        let now = Instant::now();
+        self.start_at(Instant::now());
+    }
+
+    fn start_at(&self, now: Instant) {
         let mut head = self.head.lock();
         *head = Some(Head {
             block: head.and_then(|known| known.block),
@@ -124,11 +127,15 @@ impl HeadHealth {
         }
     }
 
-    /// Records that this poll's read did not produce a head: a failed read, a timed out one, or one
-    /// that reported a value this connector cannot use (such as a negative block number).
+    /// Re-evaluates the stall transition without a new head to report: a failed read, a timed out
+    /// one, one that reported a value this connector cannot use (such as a negative block number),
+    /// or simply a tick while the one in-flight read has not concluded either way.
     ///
-    /// Does not touch the known block or restart the clock: an unreadable read is no progress, the
-    /// same as a repeated block, so it participates in the same stall check and warn-once logic.
+    /// Does not touch the known block or restart the clock: no new head is no progress, the same as
+    /// a repeated block, so it participates in the same stall check and warn-once logic. Calling
+    /// this on every poll tick, not only when a read attempt concludes, matters because a single
+    /// slow read can itself run longer than the stall threshold: nothing else would notice that
+    /// until it finally resolves, successfully or not.
     pub(crate) fn record_unreadable(&self) {
         self.record_unreadable_at(Instant::now());
     }
@@ -203,17 +210,18 @@ mod tests {
         let start = Instant::now();
         health.record_head_at(100, start);
 
-        health.start();
-        // Strictly later than `start()`'s own clock, regardless of clock resolution: the restarted
-        // clock's boundary is at or before `after_start`, so `after_start + STALL` is at or after it.
-        let after_start = Instant::now();
+        // An explicit, later instant: both boundary assertions below derive from this same value,
+        // so the restarted clock's own boundary can never coincide with, or be reached before,
+        // either query, whatever the scheduler does between the two calls.
+        let restarted = start + Duration::from_secs(1);
+        health.start_at(restarted);
 
         assert_eq!(
-            health.stall_at(after_start + STALL - Duration::from_millis(1)),
+            health.stall_at(restarted + STALL - Duration::from_millis(1)),
             None,
             "the new connection gets a fresh clock"
         );
-        assert_eq!(health.stall_at(after_start + STALL), Some(HeadStall::Stuck(100)));
+        assert_eq!(health.stall_at(restarted + STALL), Some(HeadStall::Stuck(100)));
     }
 
     #[test]
@@ -341,6 +349,34 @@ mod tests {
             "a stall that never produces a single successful read must still warn, exactly once: {entries:?}"
         );
         assert_eq!(entries[0].0, Level::WARN);
+    }
+
+    #[test]
+    fn head_health_should_warn_for_a_single_read_that_outlives_the_stall_threshold() {
+        use tracing::Level;
+
+        let logs = Logs::default();
+        let health = health();
+        let start = Instant::now();
+        health.record_head_at(100, start);
+
+        tracing::subscriber::with_default(logs.clone(), || {
+            // A tick fires while a single read is still pending: nothing failed, nothing succeeded
+            // yet, but the deadline has already been crossed since the last known progress.
+            health.record_unreadable_at(start + STALL);
+            // That same pending read concludes afterward, with real progress.
+            health.record_head_at(101, start + STALL + Duration::from_secs(1));
+        });
+
+        let entries = logs.0.lock().unwrap();
+        assert_eq!(
+            entries.len(),
+            2,
+            "the stall noticed while the read was still pending must be warned about, not only the \
+             eventual recovery: {entries:?}"
+        );
+        assert_eq!(entries[0].0, Level::WARN, "the stall, caught while the read was still in flight");
+        assert_eq!(entries[1].0, Level::INFO, "the recovery once that pending read finally concludes");
     }
 
     #[test]
