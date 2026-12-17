@@ -224,6 +224,9 @@ pub(crate) struct SearchRecord {
     pub rejected_prefix_nodes: Option<Vec<String>>,
     pub rejected_reason: Option<&'static str>,
     pub rejected_evaluation_id: Option<u64>,
+    /// Edge evaluations so far; one search keeps a single running count across the fallback retry.
+    #[serde(skip)]
+    pub evaluations: u64,
     pub rejected_examples_omitted: u64,
     pub rejected_prefix_truncated: bool,
     pub rejected_edge: Option<GraphEdge>,
@@ -300,6 +303,7 @@ mod coverage_tests {
             rejected_prefix_nodes: Some(vec![key.clone(); 5]),
             rejected_reason: Some("value_below_minimum"),
             rejected_evaluation_id: Some(u64::MAX),
+            evaluations: 0,
             rejected_examples_omitted: u64::MAX,
             rejected_prefix_truncated: true,
             rejected_edge: Some(row.clone()),

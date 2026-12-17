@@ -41,6 +41,18 @@ Construct via `ChannelGraph::with_config(me, ChannelGraphConfig { ... })` (valid
 - `loopback_window`: loopback evidence retention between `12s` and `1h` (default `60s`, 12 buckets). When pairing with
   `hopr-ct-full-network` cover traffic (`noise` feature), validate `EgressConfig::validate_against_loopback_window` so the cover-traffic
   interval fits twice inside the window.
+- `affiliation`: `AffiliationConfig` controlling config-driven relay exclusion in `simple_paths` and `simple_paths_from` (default disabled,
+  so path selection is unchanged until an operator sets `enabled`; matches on-chain Safe, Safe owners, and IP subnets at configurable prefix
+  lengths, with defaults IPv4 `/16` and IPv6 `/32`; ignores non-global IPs; enforces Tor-style pairwise relay distinctness across multi-hop
+  paths; falls back unconstrained with a warning when strict exclusion exhausts all paths, or hard-excludes when `fallback_when_exhausted`
+  is `false`). Attach node metadata via `NodeAffiliationStore`; split-search callers pass the exit via
+  `correlation::SearchContext::with_exit`. A scoped search never falls back on its own: when strict exclusion exhausts it returns no paths,
+  even with `fallback_when_exhausted`. A caller retries the whole query with `SearchContext::with_relaxed_affiliation` only when
+  `fallback_when_exhausted` is enabled; otherwise it keeps the empty result, because relaxation bypasses the affiliation checks regardless
+  of that flag. Loopback probing is unaffected. Without `with_exit`, `simple_paths_from` treats a nonlocal source as the exit, so under hard
+  exclusion relays affiliated with that source are removed: a continuation from relay `A` can lose relay paths through a neighbour sharing
+  `A`'s Safe even when neither is affiliated with the real exit. Direct continuation callers must scope with `with_exit(actual exit)`;
+  `simple_paths` infers an exit only when one endpoint is the local node.
 
 `PROBE_SUCCESS_AVERAGING_WINDOW` (`5`) is the probe success-rate EMA window; callers stopping neighbor probing should wait at least this
 many outcomes.

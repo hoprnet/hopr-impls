@@ -53,12 +53,30 @@ pub(crate) enum StarvedEdges {
     Walk,
 }
 
+/// Pairwise relay-distinctness filter checked dynamically against already-visited path hops.
+#[derive(Clone, Copy)]
+pub(crate) struct PairwiseFilter {
+    pub(crate) config: crate::AffiliationConfig,
+    pub(crate) me: Option<NodeIndex>,
+    pub(crate) exit: Option<NodeIndex>,
+    /// Fixed destination endpoint (`Some(end)` for `simple_paths`, `None` for `simple_paths_from`).
+    pub(crate) destination: Option<NodeIndex>,
+}
+
+/// Static node exclusion set and optional pairwise relay filter applied during DFS.
+#[derive(Default)]
+pub(crate) struct ExclusionFilter<'a> {
+    pub(crate) excluded_nodes: Option<&'a HashSet<NodeIndex>>,
+    pub(crate) pairwise: Option<PairwiseFilter>,
+}
+
 /// Core path-finding routine that runs [`find_exact_length_paths`] on the inner petgraph.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn find_paths<C>(
     inner: &InnerGraph,
     source: NodeIndex,
     destinations: TargetSet<'_>,
+    exclusion: ExclusionFilter<'_>,
     allowed_nodes: Option<&[bool]>,
     length: usize,
     take_count: Option<usize>,
@@ -83,8 +101,8 @@ where
     let selection_id = search.selection_id;
     let search_id = search.search_id;
     let phase = search.phase;
+    let evaluation = Cell::new(search.evaluations);
     let diagnostics = RefCell::new(search);
-    let evaluation = Cell::new(0u64);
     let edge_order = match starved {
         StarvedEdges::Walk => EdgeOrder::Uniform,
         StarvedEdges::Exclude => EdgeOrder::Weighted(move |w: &crate::Observations| {
@@ -94,13 +112,14 @@ where
             s * s
         }),
     };
+    let pairwise = exclusion.pairwise;
     let raw_paths = find_exact_length_paths(
         &inner.graph,
         &inner.weights,
         |from, to| inner.find_edge(from, to),
         source,
         destinations,
-        None,
+        exclusion.excluded_nodes,
         allowed_nodes,
         length,
         take_count,
@@ -120,7 +139,17 @@ where
         },
         // A starved edge is what probing must still reach, so only routing leaves it out.
         move |w| starved == StarvedEdges::Walk || !w.is_starved_at(now),
-        |_, _| true,
+        move |visited, child| {
+            let Some(pw) = pairwise else {
+                return true;
+            };
+            if pw.destination == Some(child) || pw.me == Some(child) {
+                return true;
+            }
+            visited.iter().all(|&prior| {
+                pw.me == Some(prior) || pw.exit == Some(prior) || !inner.nodes_affiliated(prior, child, &pw.config)
+            })
+        },
         edge_order,
         |visited, edge_src, edge_dst, edge_weight, reason| {
             let mut search = diagnostics.borrow_mut();
@@ -133,6 +162,7 @@ where
             }
             let rejection = match reason {
                 BranchDecision::BelowMinimum => Some("value_below_minimum"),
+                BranchDecision::Excluded => Some("node_excluded"),
                 BranchDecision::TargetTooEarly => Some("target_reached_before_requested_length"),
                 BranchDecision::DepthLimit => Some("requested_length_exhausted_before_target"),
                 _ => None,
@@ -162,6 +192,7 @@ where
             }
             search.rejected_examples_omitted = search
                 .below_minimum
+                .saturating_add(search.excluded_skipped)
                 .saturating_add(search.target_too_early)
                 .saturating_add(search.depth_limited)
                 .saturating_sub(u64::from(search.rejected_edge.is_some()));
@@ -188,6 +219,7 @@ where
             }
         },
     );
+    diagnostics.borrow_mut().evaluations = evaluation.get();
 
     raw_paths
         .into_iter()
@@ -271,28 +303,134 @@ impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
             };
             let end_idx = *end;
 
+            let ctx = crate::correlation::current_search_context();
+            let scoped_exit = ctx.and_then(|c| c.exit);
+            let relaxed = ctx.is_some_and(|c| c.relax_affiliation);
+            let exit_key = scoped_exit.or_else(|| {
+                if *source == self.me && *destination != self.me {
+                    Some(*destination)
+                } else if *destination == self.me && *source != self.me {
+                    Some(*source)
+                } else {
+                    None
+                }
+            });
+            let me_idx = inner.indices.get_by_left(&self.me).copied();
+            let exit_idx = exit_key.and_then(|k| inner.indices.get_by_left(&k).copied());
+
+            // The endpoints are exempt from exclusion, but in a scoped continuation a relay start and a
+            // relay destination must not be affiliated with the exit (strict search only).
+            if scoped_exit.is_some()
+                && !relaxed
+                && let Some(ex) = exit_idx
+                && [*start, end_idx]
+                    .into_iter()
+                    .any(|n| n != ex && Some(n) != me_idx && inner.nodes_affiliated(n, ex, &self.affiliation))
+            {
+                search.outcome = "no_eligible_paths";
+                return Default::default();
+            }
+
+            let initial_value = value_fn.initial_value();
+            let min_value = value_fn.min_value();
+            let value_fn = value_fn.into_value_fn();
+
+            // A scoped exit is kept out of relay slots even with affiliation disabled.
+            let excluded = if self.affiliation.enabled || scoped_exit.is_some() {
+                let mut excl = match exit_idx {
+                    Some(ex) => {
+                        // Relaxation drops the Safe/subnet checks, never the exit's own exclusion.
+                        let mut set = if relaxed {
+                            HashSet::new()
+                        } else {
+                            inner.affiliated_node_indices(ex, &[*start, end_idx], &self.affiliation)
+                        };
+                        if ex != *start && ex != end_idx {
+                            set.insert(ex);
+                        }
+                        set
+                    }
+                    None => HashSet::new(),
+                };
+                if let Some(me) = me_idx {
+                    excl.remove(&me);
+                }
+                excl
+            } else {
+                HashSet::new()
+            };
+
+            let pairwise = (self.affiliation.enabled && !relaxed && self.affiliation.enforce_distinct_relays)
+                .then_some(PairwiseFilter {
+                    config: self.affiliation,
+                    me: me_idx,
+                    exit: exit_idx,
+                    // Only the exit (or `me`) is exempt as fixed destination; a scoped relay destination is
+                    // a relay of the full route and must stay distinct from earlier relays.
+                    destination: (scoped_exit.is_none() || Some(end_idx) == exit_idx).then_some(end_idx),
+                });
+
             // find_paths returns [intermediates…, destination]; pop destination since caller
             // supplies it as an explicit input argument and it must not repeat in the path body.
-            find_paths(
+            let mut found = find_paths(
                 &inner,
                 *start,
                 TargetSet::Single(end_idx),
+                ExclusionFilter {
+                    excluded_nodes: (!excluded.is_empty()).then_some(&excluded),
+                    pairwise,
+                },
                 None,
                 length,
                 take_count,
-                value_fn.initial_value(),
-                value_fn.min_value(),
-                value_fn.into_value_fn(),
+                initial_value.clone(),
+                min_value.clone(),
+                value_fn.clone(),
                 StarvedEdges::Exclude,
                 self.edge_penalty,
                 &mut search,
-            )
-            .into_iter()
-            .map(|(mut nodes, path_id, cost)| {
-                nodes.pop(); // strip destination — caller already knows it
-                (nodes, path_id, cost)
-            })
-            .collect()
+            );
+
+            // Scoped searches never reach this fallback, so the scoped exit cannot reappear as a relay;
+            // unscoped, the exit is the start or the fixed destination, never a relay slot.
+            if found.is_empty()
+                && self.affiliation.enabled
+                && !relaxed
+                && scoped_exit.is_none()
+                && self.affiliation.fallback_when_exhausted
+                && search.excluded_skipped > 0
+            {
+                tracing::warn!(
+                    %source,
+                    %destination,
+                    length,
+                    excluded_skipped = search.excluded_skipped,
+                    "no unaffiliated paths found; retrying without affiliation exclusion"
+                );
+                found = find_paths(
+                    &inner,
+                    *start,
+                    TargetSet::Single(end_idx),
+                    ExclusionFilter::default(),
+                    None,
+                    length,
+                    take_count,
+                    initial_value,
+                    min_value,
+                    value_fn,
+                    StarvedEdges::Exclude,
+                    self.edge_penalty,
+                    &mut search,
+                );
+            }
+
+            found
+                .into_iter()
+                .map(|(mut nodes, path_id, cost)| {
+                    nodes.pop(); // strip destination — caller already knows it
+                    (nodes, path_id, cost)
+                })
+                .collect()
         })();
         self.finish_search(
             search,
@@ -340,20 +478,114 @@ impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
                 return Default::default();
             };
 
-            find_paths(
+            let ctx = crate::correlation::current_search_context();
+            let scoped_exit = ctx.and_then(|c| c.exit);
+            let relaxed = ctx.is_some_and(|c| c.relax_affiliation);
+            let exit_key = scoped_exit.or_else(|| (*source != self.me).then_some(*source));
+            let me_idx = inner.indices.get_by_left(&self.me).copied();
+            let exit_idx = exit_key.and_then(|k| inner.indices.get_by_left(&k).copied());
+
+            // Same relay-start recheck as `simple_paths`, under the same lock.
+            if scoped_exit.is_some()
+                && !relaxed
+                && let Some(ex) = exit_idx
+                && *start != ex
+                && Some(*start) != me_idx
+                && inner.nodes_affiliated(*start, ex, &self.affiliation)
+            {
+                search.outcome = "no_eligible_paths";
+                return Default::default();
+            }
+
+            let initial_value = value_fn.initial_value();
+            let min_value = value_fn.min_value();
+            let value_fn = value_fn.into_value_fn();
+
+            // A scoped exit is kept out of relay slots even with affiliation disabled.
+            let excluded = if self.affiliation.enabled || scoped_exit.is_some() {
+                let mut excl = match exit_idx {
+                    Some(ex) => {
+                        // Relaxation drops the Safe/subnet checks, never the exit's own exclusion.
+                        let mut set = if relaxed {
+                            HashSet::new()
+                        } else {
+                            inner.affiliated_node_indices(ex, &[*start], &self.affiliation)
+                        };
+                        if ex != *start {
+                            set.insert(ex);
+                        }
+                        set
+                    }
+                    None => HashSet::new(),
+                };
+                if let Some(me) = me_idx {
+                    excl.remove(&me);
+                }
+                excl
+            } else {
+                HashSet::new()
+            };
+
+            let pairwise = (self.affiliation.enabled && !relaxed && self.affiliation.enforce_distinct_relays)
+                .then_some(PairwiseFilter {
+                    config: self.affiliation,
+                    me: me_idx,
+                    exit: exit_idx,
+                    destination: None,
+                });
+
+            let mut found = find_paths(
                 &inner,
                 *start,
                 TargetSet::AnyExcept(*start),
+                ExclusionFilter {
+                    excluded_nodes: (!excluded.is_empty()).then_some(&excluded),
+                    pairwise,
+                },
                 None,
                 length,
                 take_count,
-                value_fn.initial_value(),
-                value_fn.min_value(),
-                value_fn.into_value_fn(),
+                initial_value.clone(),
+                min_value.clone(),
+                value_fn.clone(),
                 StarvedEdges::Exclude,
                 self.edge_penalty,
                 &mut search,
-            )
+            );
+
+            // Scoped searches never reach this fallback, so the scoped exit cannot reappear as a relay;
+            // unscoped, the exit is the start or the fixed destination, never a relay slot.
+            if found.is_empty()
+                && self.affiliation.enabled
+                && !relaxed
+                && scoped_exit.is_none()
+                && self.affiliation.fallback_when_exhausted
+                && search.excluded_skipped > 0
+            {
+                tracing::warn!(
+                    %source,
+                    length,
+                    excluded_skipped = search.excluded_skipped,
+                    "no unaffiliated prefix paths found; retrying without affiliation exclusion"
+                );
+                found = find_paths(
+                    &inner,
+                    *start,
+                    TargetSet::AnyExcept(*start),
+                    ExclusionFilter::default(),
+                    None,
+                    length,
+                    take_count,
+                    initial_value,
+                    min_value,
+                    value_fn,
+                    StarvedEdges::Exclude,
+                    self.edge_penalty,
+                    &mut search,
+                );
+            }
+
+            found
         })();
         self.finish_search(
             search,
@@ -421,6 +653,7 @@ impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
                         &inner,
                         *me_idx,
                         TargetSet::Mask(&connected_neighbors),
+                        ExclusionFilter::default(),
                         None,
                         hops,
                         take_count,
@@ -581,6 +814,7 @@ impl ChannelGraph {
             rejected_prefix_nodes: None,
             rejected_reason: None,
             rejected_evaluation_id: None,
+            evaluations: 0,
             rejected_examples_omitted: 0,
             rejected_prefix_truncated: false,
             rejected_edge: None,
@@ -876,6 +1110,7 @@ impl FocusedLoopback for ChannelGraph {
                 &inner,
                 me,
                 TargetSet::Mask(&focused_closing),
+                ExclusionFilter::default(),
                 Some(&neighborhood),
                 hops,
                 // Unrelated loops inside the neighborhood come out in no useful order, so the bound applies after
@@ -2295,5 +2530,212 @@ mod tests {
         assert_eq!(query["destination"], dest.to_string());
         assert_eq!(query["length"], "1");
         assert_eq!(query["take_count"], "Some(1)");
+    }
+
+    #[test]
+    fn search_diagnostics_should_record_node_excluded_when_affiliation_exhausts_relays() -> anyhow::Result<()> {
+        let me = pubkey_from(&SECRET_0);
+        let relay = pubkey_from(&SECRET_1);
+        let exit = pubkey_from(&SECRET_2);
+
+        let graph = ChannelGraph::with_config(
+            me,
+            crate::ChannelGraphConfig {
+                affiliation: crate::AffiliationConfig {
+                    enabled: true,
+                    fallback_when_exhausted: false,
+                    ..crate::AffiliationConfig::default()
+                },
+                ..crate::ChannelGraphConfig::default()
+            },
+        )
+        .map_err(anyhow::Error::msg)?;
+
+        graph.add_node(relay);
+        graph.add_node(exit);
+        mark_edge_connected(&graph, &me, &relay);
+        graph.add_edge(&relay, &exit)?;
+
+        let shared_safe = hopr_api::Address::from([7u8; 20]);
+        crate::NodeAffiliationStore::set_node_affiliation(
+            &graph,
+            &exit,
+            crate::NodeAffiliation::default().with_safe(shared_safe),
+        );
+        crate::NodeAffiliationStore::set_node_affiliation(
+            &graph,
+            &relay,
+            crate::NodeAffiliation::default().with_safe(shared_safe),
+        );
+
+        let value_fn = EdgeValueFn::forward(
+            std::num::NonZeroUsize::new(2).unwrap(),
+            TEST_EDGE_PENALTY,
+            TEST_MIN_ACK_RATE,
+            None,
+        );
+        let paths = graph.simple_paths(&me, &exit, 2, None, value_fn);
+        assert!(paths.is_empty());
+
+        let snapshot = graph.searches.snapshot();
+        assert_eq!(snapshot.empty, 1);
+        let sample = snapshot.samples.first().context("missing search diagnostic sample")?;
+        assert!(sample.excluded_skipped > 0);
+        assert_eq!(sample.rejected_reason, Some("node_excluded"));
+        Ok(())
+    }
+
+    #[test]
+    fn fallback_retry_should_continue_edge_evaluation_ids_from_the_strict_pass() -> anyhow::Result<()> {
+        struct Counting(Arc<std::sync::atomic::AtomicU64>);
+        impl hopr_api::graph::traits::ValueFn for Counting {
+            type Value = u64;
+            type Weight = crate::Observations;
+
+            fn initial_value(&self) -> u64 {
+                1
+            }
+
+            fn min_value(&self) -> Option<u64> {
+                Some(1)
+            }
+
+            fn into_value_fn(self) -> Arc<dyn Fn(u64, &crate::Observations, usize) -> u64 + Send + Sync> {
+                Arc::new(move |c, _, _| {
+                    self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    c
+                })
+            }
+        }
+
+        let me = pubkey_from(&SECRET_0);
+        let relay = pubkey_from(&SECRET_1);
+        let exit = pubkey_from(&SECRET_2);
+        let other = pubkey_from(&SECRET_3);
+        // Exclusion is off by default: without it the search never retries and the counter is not exercised.
+        let graph = ChannelGraph::with_config(
+            me,
+            crate::ChannelGraphConfig {
+                affiliation: crate::AffiliationConfig {
+                    enabled: true,
+                    ..crate::AffiliationConfig::default()
+                },
+                ..crate::ChannelGraphConfig::default()
+            },
+        )
+        .map_err(anyhow::Error::msg)?;
+        for node in [relay, exit, other] {
+            graph.add_node(node);
+        }
+        // The strict pass evaluates me -> other (a dead end), then excludes the affiliated relay.
+        mark_edge_connected(&graph, &me, &other);
+        mark_edge_connected(&graph, &me, &relay);
+        mark_edge_connected(&graph, &relay, &exit);
+        let safe = hopr_api::Address::from([9u8; 20]);
+        for node in [&exit, &relay] {
+            crate::NodeAffiliationStore::set_node_affiliation(
+                &graph,
+                node,
+                crate::NodeAffiliation::default().with_safe(safe),
+            );
+        }
+
+        let calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let paths = graph.simple_paths(&me, &exit, 2, None, Counting(calls.clone()));
+        assert_eq!(paths.len(), 1, "fallback must find the affiliated relay");
+
+        let snapshot = graph.searches.snapshot();
+        let sample = snapshot.samples.first().context("missing search diagnostic sample")?;
+        let total = calls.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            sample.excluded_skipped > 0,
+            "the strict pass must exclude the affiliated relay"
+        );
+        assert!(total >= 3, "both passes must evaluate edges, got {total}");
+        assert_eq!(
+            sample.evaluations, total,
+            "evaluation ids must keep counting across the retry so each id names one evaluation"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn simple_paths_from_and_mid_path_queries_should_cover_fallback_and_disabled_modes() -> anyhow::Result<()> {
+        let me = pubkey_from(&SECRET_0);
+        let relay = pubkey_from(&SECRET_1);
+        let exit = pubkey_from(&SECRET_2);
+        let shared_safe = hopr_api::Address::from([11u8; 20]);
+
+        // Direct `simple_paths_from(&exit, 1, ...)` with all neighbors affiliated falls back when
+        // `fallback_when_exhausted = true` (default) and returns empty when `false`.
+        let graph_soft = ChannelGraph::with_config(
+            me,
+            crate::ChannelGraphConfig {
+                affiliation: crate::AffiliationConfig {
+                    enabled: true,
+                    ..crate::AffiliationConfig::default()
+                },
+                ..crate::ChannelGraphConfig::default()
+            },
+        )
+        .map_err(anyhow::Error::msg)?;
+        graph_soft.add_node(relay);
+        graph_soft.add_node(exit);
+        mark_edge_connected(&graph_soft, &exit, &relay);
+        mark_edge_connected(&graph_soft, &relay, &exit);
+        crate::NodeAffiliationStore::set_node_affiliation(
+            &graph_soft,
+            &exit,
+            crate::NodeAffiliation::default().with_safe(shared_safe),
+        );
+        crate::NodeAffiliationStore::set_node_affiliation(
+            &graph_soft,
+            &relay,
+            crate::NodeAffiliation::default().with_safe(shared_safe),
+        );
+
+        let vf = || {
+            EdgeValueFn::returning(
+                std::num::NonZeroUsize::new(1).unwrap(),
+                TEST_EDGE_PENALTY,
+                TEST_MIN_ACK_RATE,
+                None,
+            )
+        };
+        assert_eq!(
+            graph_soft.simple_paths_from(&exit, 1, None, vf()).len(),
+            1,
+            "direct simple_paths_from should fall back unconstrained when all neighbors are affiliated"
+        );
+        // Unscoped query where neither endpoint is `me` still traverses cleanly.
+        assert_eq!(graph_soft.simple_paths(&relay, &exit, 1, None, vf()).len(), 1);
+
+        // Disabled affiliation skips exclusion on `simple_paths_from` too.
+        let graph_disabled = ChannelGraph::with_config(
+            me,
+            crate::ChannelGraphConfig {
+                affiliation: crate::AffiliationConfig {
+                    enabled: false,
+                    ..crate::AffiliationConfig::default()
+                },
+                ..crate::ChannelGraphConfig::default()
+            },
+        )
+        .map_err(anyhow::Error::msg)?;
+        graph_disabled.add_node(relay);
+        graph_disabled.add_node(exit);
+        mark_edge_connected(&graph_disabled, &exit, &relay);
+        crate::NodeAffiliationStore::set_node_affiliation(
+            &graph_disabled,
+            &exit,
+            crate::NodeAffiliation::default().with_safe(shared_safe),
+        );
+        crate::NodeAffiliationStore::set_node_affiliation(
+            &graph_disabled,
+            &relay,
+            crate::NodeAffiliation::default().with_safe(shared_safe),
+        );
+        assert_eq!(graph_disabled.simple_paths_from(&exit, 1, None, vf()).len(), 1);
+        Ok(())
     }
 }

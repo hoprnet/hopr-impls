@@ -33,8 +33,8 @@ use hopr_api::{
     types::crypto::prelude::{Keypair, OffchainKeypair},
 };
 use hopr_network_graph::{
-    ChannelGraph, ChannelGraphConfig, DEFAULT_EDGE_PENALTY, DEFAULT_MIN_ACK_RATE, FocusRelevance, FocusedLoopback,
-    Observations,
+    AffiliationConfig, ChannelGraph, ChannelGraphConfig, DEFAULT_EDGE_PENALTY, DEFAULT_MIN_ACK_RATE, FocusRelevance,
+    FocusedLoopback, NodeAffiliation, NodeAffiliationStore, Observations,
 };
 
 /// A whole network, as one JSON object.
@@ -173,10 +173,16 @@ impl Net {
     /// Builds a graph from an inline scenario.
     pub fn from_json(json: &str) -> anyhow::Result<Self> {
         let scenario: Scenario = serde_json::from_str(json)?;
-        Self::build(scenario)
+        Self::build(scenario, AffiliationConfig::default())
     }
 
-    fn build(scenario: Scenario) -> anyhow::Result<Self> {
+    /// Builds a graph from an inline scenario with a custom [`AffiliationConfig`].
+    pub fn from_json_with_affiliation(json: &str, affiliation: AffiliationConfig) -> anyhow::Result<Self> {
+        let scenario: Scenario = serde_json::from_str(json)?;
+        Self::build(scenario, affiliation)
+    }
+
+    fn build(scenario: Scenario, affiliation: AffiliationConfig) -> anyhow::Result<Self> {
         let edge_penalty = scenario.edge_penalty.unwrap_or(DEFAULT_EDGE_PENALTY);
         let min_ack_rate = scenario.min_ack_rate.unwrap_or(DEFAULT_MIN_ACK_RATE);
 
@@ -186,6 +192,7 @@ impl Net {
             ChannelGraphConfig {
                 edge_penalty,
                 min_ack_rate,
+                affiliation,
                 ..ChannelGraphConfig::default()
             },
         )
@@ -287,6 +294,30 @@ impl Net {
             self.graph
                 .simple_paths(&self.key(source), &self.key(&self.me), hops + 1, None, value_fn),
         )
+    }
+
+    /// Phase-2 extended forward path prefixes (channel-less final hop to `dest`), scoped with
+    /// `SearchContext::with_exit(dest)` the way `HoprGraphPathSelector` runs it.
+    pub fn extended_forward(&self, dest: &str, hops: usize) -> Routes {
+        let value_fn = EdgeValueFn::forward_without_self_loopback(
+            Self::length(hops),
+            self.edge_penalty,
+            self.min_ack_rate,
+            self.ticket_face_value,
+        );
+        let ctx = hopr_network_graph::correlation::SearchContext::new(
+            hopr_network_graph::correlation::next_selection_id(),
+            "phase2",
+        )
+        .with_exit(self.key(dest));
+        self.to_routes(hopr_network_graph::correlation::with_search_context(ctx, || {
+            self.graph.simple_paths_from(&self.key(&self.me), hops, None, value_fn)
+        }))
+    }
+
+    /// Sets operator/network affiliation metadata on a named node.
+    pub fn set_affiliation(&self, name: &str, affiliation: NodeAffiliation) {
+        self.graph.set_node_affiliation(&self.key(name), affiliation);
     }
 
     /// Loopback probe paths of exactly `hops` intermediate relays, closing back at `me`.

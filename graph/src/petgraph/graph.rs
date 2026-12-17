@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use bimap::BiHashMap;
 use hopr_api::OffchainPublicKey;
@@ -9,7 +12,9 @@ use petgraph::{
 };
 use validator::{Validate, ValidationError, ValidationErrors};
 
-use crate::{LatencyScoringParams, Observations, StarvationParams, errors::ChannelGraphError};
+use crate::{
+    AffiliationConfig, LatencyScoringParams, NodeAffiliation, Observations, StarvationParams, errors::ChannelGraphError,
+};
 
 /// Internal mutable state of a [`ChannelGraph`], protected by a lock.
 ///
@@ -33,6 +38,8 @@ pub(crate) struct InnerGraph {
     /// principle be claimed twice; the entry keeps every claimant rather than the first, which is
     /// what lets resolution keep failing closed on an ambiguous slot instead of guessing.
     pub(crate) slots: std::collections::HashMap<u64, Vec<NodeIndex>>,
+    /// Per-node operator and network affiliation metadata, removed alongside vertices in `remove_node`.
+    pub(crate) affiliations: HashMap<NodeIndex, NodeAffiliation>,
 }
 
 impl InnerGraph {
@@ -125,6 +132,41 @@ impl InnerGraph {
             }
         }
     }
+
+    /// Returns `true` when nodes `a` and `b` share any enabled affiliation signal under `config`.
+    pub(crate) fn nodes_affiliated(&self, a: NodeIndex, b: NodeIndex, config: &AffiliationConfig) -> bool {
+        if !config.enabled {
+            return false;
+        }
+        match (self.affiliations.get(&a), self.affiliations.get(&b)) {
+            (Some(aff_a), Some(aff_b)) => aff_a.shares_affiliation_with(aff_b, config),
+            _ => false,
+        }
+    }
+
+    /// Collects all node indices sharing any enabled affiliation signal with `target`, excluding
+    /// any index listed in `keep` (such as path endpoints or `self.me`).
+    pub(crate) fn affiliated_node_indices(
+        &self,
+        target: NodeIndex,
+        keep: &[NodeIndex],
+        config: &AffiliationConfig,
+    ) -> HashSet<NodeIndex> {
+        if !config.enabled {
+            return HashSet::new();
+        }
+        let Some(target_aff) = self.affiliations.get(&target) else {
+            return HashSet::new();
+        };
+        if target_aff.is_empty() {
+            return HashSet::new();
+        }
+        self.affiliations
+            .iter()
+            .filter(|(idx, aff)| !keep.contains(idx) && aff.shares_affiliation_with(target_aff, config))
+            .map(|(idx, _)| *idx)
+            .collect()
+    }
 }
 
 /// A directed graph representing logical channels between nodes.
@@ -150,6 +192,8 @@ pub struct ChannelGraph {
     pub(crate) loopback_window: std::time::Duration,
     /// Latency curve, no-timing floors, and sliding-minimum window size; handed to every edge this graph creates.
     pub(crate) latency: LatencyScoringParams,
+    /// Policy governing operator and subnet exclusion during exit-aware path traversal.
+    pub(crate) affiliation: AffiliationConfig,
     /// Current single-hop ticket face value, pushed in whenever the price or winning probability
     /// changes. Held once for the whole graph so a change costs one write, not an edge sweep.
     pub(crate) ticket_face_value: Arc<RwLock<Option<hopr_api::graph::traits::Balance>>>,
@@ -209,6 +253,8 @@ pub struct ChannelGraphConfig {
     pub loopback_window: std::time::Duration,
     /// Latency curve, no-timing floors, and sliding-minimum window size for edge scoring.
     pub latency: LatencyScoringParams,
+    /// Policy governing operator and subnet exclusion during exit-aware path traversal.
+    pub affiliation: AffiliationConfig,
 }
 
 impl Validate for ChannelGraphConfig {
@@ -246,6 +292,12 @@ impl Validate for ChannelGraphConfig {
         }
         if let Err(error) = self.latency.validate() {
             errors.add("latency", ValidationError::new("latency").with_message(error.into()));
+        }
+        if let Err(error) = self.affiliation.validate() {
+            errors.add(
+                "affiliation",
+                ValidationError::new("affiliation").with_message(error.into()),
+            );
         }
 
         if errors.is_empty() { Ok(()) } else { Err(errors) }
@@ -330,6 +382,7 @@ impl ChannelGraph {
             starvation: config.starvation,
             loopback_window: config.loopback_window,
             latency: config.latency,
+            affiliation: config.affiliation,
             ticket_face_value: Arc::new(RwLock::new(None)),
             inner: Arc::new(RwLock::new(InnerGraph {
                 graph,
@@ -337,6 +390,7 @@ impl ChannelGraph {
                 edge_index: HashMap::new(),
                 indices,
                 slots,
+                affiliations: HashMap::new(),
             })),
             searches: Arc::new(Default::default()),
             #[cfg(feature = "serde")]
@@ -374,6 +428,125 @@ impl ChannelGraph {
     /// to loopback probe generation, which must reach edges data selection rejects.
     pub fn min_ack_rate(&self) -> f64 {
         self.min_ack_rate
+    }
+
+    /// Returns the configured affiliation exclusion policy.
+    pub fn affiliation_config(&self) -> AffiliationConfig {
+        self.affiliation
+    }
+}
+
+/// Storage and query operations for per-node operator and network affiliation metadata.
+///
+/// Modeled on [`FocusedLoopback`](crate::FocusedLoopback) so callers holding a [`ChannelGraph`] or
+/// [`SharedChannelGraph`](crate::SharedChannelGraph) can attach Safe, Safe owner, and announced IP
+/// metadata without breaking `hopr-api` traits.
+pub trait NodeAffiliationStore {
+    /// Returns the affiliation exclusion policy active on this graph.
+    fn affiliation_config(&self) -> AffiliationConfig;
+
+    /// Records or replaces `node`'s affiliation metadata, adding `node` to the graph if absent.
+    ///
+    /// Passing an empty [`NodeAffiliation`] clears any previously recorded entry.
+    fn set_node_affiliation(&self, node: &OffchainPublicKey, affiliation: NodeAffiliation);
+
+    /// Removes any recorded affiliation metadata for `node`.
+    fn clear_node_affiliation(&self, node: &OffchainPublicKey);
+
+    /// Returns a snapshot of `node`'s recorded affiliation metadata, if present.
+    fn node_affiliation(&self, node: &OffchainPublicKey) -> Option<NodeAffiliation>;
+
+    /// Returns `true` when `candidate` shares any enabled affiliation signal with `exit`.
+    fn is_affiliated_with(&self, candidate: &OffchainPublicKey, exit: &OffchainPublicKey) -> bool;
+
+    /// Returns every node in the graph (excluding `exit` and the local node) affiliated with `exit`.
+    fn affiliated_nodes(&self, exit: &OffchainPublicKey) -> HashSet<OffchainPublicKey>;
+}
+
+impl NodeAffiliationStore for ChannelGraph {
+    fn affiliation_config(&self) -> AffiliationConfig {
+        self.affiliation
+    }
+
+    fn set_node_affiliation(&self, node: &OffchainPublicKey, affiliation: NodeAffiliation) {
+        if affiliation.is_empty() {
+            return self.clear_node_affiliation(node);
+        }
+        let mut inner = self.inner.write();
+        let idx = if let Some(&idx) = inner.indices.get_by_left(node) {
+            idx
+        } else {
+            let idx = inner.graph.add_node(*node);
+            inner.indices.insert(*node, idx);
+            inner.claim_slot(node, idx);
+            idx
+        };
+        inner.affiliations.insert(idx, affiliation);
+    }
+
+    fn clear_node_affiliation(&self, node: &OffchainPublicKey) {
+        let mut inner = self.inner.write();
+        if let Some(&idx) = inner.indices.get_by_left(node) {
+            inner.affiliations.remove(&idx);
+        }
+    }
+
+    fn node_affiliation(&self, node: &OffchainPublicKey) -> Option<NodeAffiliation> {
+        let inner = self.inner.read();
+        let idx = inner.indices.get_by_left(node)?;
+        inner.affiliations.get(idx).cloned()
+    }
+
+    fn is_affiliated_with(&self, candidate: &OffchainPublicKey, exit: &OffchainPublicKey) -> bool {
+        let inner = self.inner.read();
+        let (Some(&cand_idx), Some(&exit_idx)) =
+            (inner.indices.get_by_left(candidate), inner.indices.get_by_left(exit))
+        else {
+            return false;
+        };
+        inner.nodes_affiliated(cand_idx, exit_idx, &self.affiliation)
+    }
+
+    fn affiliated_nodes(&self, exit: &OffchainPublicKey) -> HashSet<OffchainPublicKey> {
+        let inner = self.inner.read();
+        let Some(&exit_idx) = inner.indices.get_by_left(exit) else {
+            return HashSet::new();
+        };
+        let mut keep = vec![exit_idx];
+        if let Some(&me_idx) = inner.indices.get_by_left(&self.me) {
+            keep.push(me_idx);
+        }
+        inner
+            .affiliated_node_indices(exit_idx, &keep, &self.affiliation)
+            .into_iter()
+            .filter_map(|idx| inner.indices.get_by_right(&idx).copied())
+            .collect()
+    }
+}
+
+impl<T: NodeAffiliationStore> NodeAffiliationStore for Arc<T> {
+    fn affiliation_config(&self) -> AffiliationConfig {
+        (**self).affiliation_config()
+    }
+
+    fn set_node_affiliation(&self, node: &OffchainPublicKey, affiliation: NodeAffiliation) {
+        (**self).set_node_affiliation(node, affiliation);
+    }
+
+    fn clear_node_affiliation(&self, node: &OffchainPublicKey) {
+        (**self).clear_node_affiliation(node);
+    }
+
+    fn node_affiliation(&self, node: &OffchainPublicKey) -> Option<NodeAffiliation> {
+        (**self).node_affiliation(node)
+    }
+
+    fn is_affiliated_with(&self, candidate: &OffchainPublicKey, exit: &OffchainPublicKey) -> bool {
+        (**self).is_affiliated_with(candidate, exit)
+    }
+
+    fn affiliated_nodes(&self, exit: &OffchainPublicKey) -> HashSet<OffchainPublicKey> {
+        (**self).affiliated_nodes(exit)
     }
 }
 
@@ -457,6 +630,7 @@ impl hopr_api::graph::NetworkGraphWrite for ChannelGraph {
         let mut inner = self.inner.write();
         if let Some((_, idx)) = inner.indices.remove_by_left(key) {
             inner.release_slot(key, idx);
+            inner.affiliations.remove(&idx);
             inner.remove_node_by_index(idx);
         }
     }
@@ -623,6 +797,30 @@ mod tests {
         let graph = ChannelGraph::new(me);
         assert!(graph.contains_node(&me));
         assert_eq!(graph.node_count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_affiliation_should_not_register_unknown_node_but_keep_existing_one() -> anyhow::Result<()> {
+        let me = pubkey_from(&SECRET_0);
+        let known = pubkey_from(&SECRET_1);
+        let unknown = pubkey_from(&SECRET_2);
+        let graph = ChannelGraph::new(me);
+        graph.add_node(known);
+        let safe = hopr_api::Address::from([3u8; 20]);
+        graph.set_node_affiliation(&known, NodeAffiliation::default().with_safe(safe));
+
+        graph.set_node_affiliation(&unknown, NodeAffiliation::default());
+        assert!(!graph.contains_node(&unknown));
+        assert_eq!(None, graph.path_slot(&unknown));
+        assert_eq!(graph.node_count(), 2);
+
+        graph.set_node_affiliation(&known, NodeAffiliation::default());
+        assert!(graph.contains_node(&known));
+        assert_eq!(None, graph.node_affiliation(&known));
+
+        graph.set_node_affiliation(&unknown, NodeAffiliation::default().with_safe(safe));
+        assert!(graph.contains_node(&unknown), "nonempty updates still auto-register");
         Ok(())
     }
 
@@ -1055,6 +1253,112 @@ mod tests {
             ..ChannelGraphConfig::default()
         };
         assert!(ChannelGraph::with_config(pubkey_from(&SECRET_0), config).is_err());
+    }
+
+    #[test]
+    fn graph_should_reject_a_config_with_invalid_affiliation_prefix_lengths() {
+        let config_v4 = ChannelGraphConfig {
+            affiliation: AffiliationConfig {
+                ipv4_prefix_len: Some(33),
+                ..AffiliationConfig::default()
+            },
+            ..ChannelGraphConfig::default()
+        };
+        assert!(ChannelGraph::with_config(pubkey_from(&SECRET_0), config_v4).is_err());
+
+        let config_v6 = ChannelGraphConfig {
+            affiliation: AffiliationConfig {
+                ipv6_prefix_len: Some(0),
+                ..AffiliationConfig::default()
+            },
+            ..ChannelGraphConfig::default()
+        };
+        assert!(ChannelGraph::with_config(pubkey_from(&SECRET_0), config_v6).is_err());
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn config_should_deserialize_affiliation_overrides_and_refuse_unknown_affiliation_fields() -> anyhow::Result<()> {
+        let config: ChannelGraphConfig =
+            serde_json::from_str(r#"{"affiliation": {"ipv4_prefix_len": 24, "fallback_when_exhausted": false}}"#)?;
+        assert_eq!(config.affiliation.ipv4_prefix_len, Some(24));
+        assert_eq!(config.affiliation.ipv6_prefix_len, Some(32));
+        assert!(!config.affiliation.fallback_when_exhausted);
+        assert!(config.affiliation.enforce_distinct_relays);
+
+        assert!(serde_json::from_str::<ChannelGraphConfig>(r#"{"affiliation": {"unknown_toggle": true}}"#).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn affiliation_store_should_handle_upserts_empty_clears_missing_nodes_and_disabled_config() -> anyhow::Result<()> {
+        let me = pubkey_from(&SECRET_0);
+        let peer = pubkey_from(&SECRET_1);
+        let exit = pubkey_from(&SECRET_2);
+        let missing = pubkey_from(&SECRET_3);
+        let safe = hopr_api::Address::from([9u8; 20]);
+
+        let default_graph = Arc::new(ChannelGraph::new(me));
+        assert_eq!(default_graph.affiliation_config(), AffiliationConfig::default());
+        assert!(!default_graph.affiliation_config().enabled);
+        assert_eq!(
+            NodeAffiliationStore::affiliation_config(&default_graph),
+            AffiliationConfig::default()
+        );
+
+        let enabled_cfg = AffiliationConfig {
+            enabled: true,
+            ..AffiliationConfig::default()
+        };
+        let graph = Arc::new(
+            ChannelGraph::with_config(
+                me,
+                ChannelGraphConfig {
+                    affiliation: enabled_cfg,
+                    ..ChannelGraphConfig::default()
+                },
+            )
+            .map_err(anyhow::Error::msg)?,
+        );
+        assert_eq!(graph.affiliation_config(), enabled_cfg);
+
+        // Missing nodes return false / empty cleanly.
+        assert!(!graph.is_affiliated_with(&peer, &exit));
+        assert!(graph.affiliated_nodes(&missing).is_empty());
+
+        // `set_node_affiliation` auto-adds absent nodes and clears when passed an empty affiliation.
+        graph.set_node_affiliation(&peer, NodeAffiliation::default().with_safe(safe));
+        graph.set_node_affiliation(&exit, NodeAffiliation::default().with_safe(safe));
+        assert!(graph.contains_node(&peer));
+        assert!(graph.is_affiliated_with(&peer, &exit));
+        assert_eq!(graph.affiliated_nodes(&exit), HashSet::from([peer]));
+
+        graph.set_node_affiliation(&peer, NodeAffiliation::default());
+        assert!(graph.node_affiliation(&peer).is_none());
+        assert!(graph.affiliated_nodes(&exit).is_empty());
+
+        // Clearing an unadded node is a no-op; an exit with no affiliation yields empty set.
+        graph.clear_node_affiliation(&missing);
+        graph.clear_node_affiliation(&exit);
+        assert!(graph.affiliated_nodes(&exit).is_empty());
+
+        // Disabled config short-circuits affiliation queries.
+        let disabled_graph = ChannelGraph::with_config(
+            me,
+            ChannelGraphConfig {
+                affiliation: AffiliationConfig {
+                    enabled: false,
+                    ..AffiliationConfig::default()
+                },
+                ..ChannelGraphConfig::default()
+            },
+        )
+        .map_err(anyhow::Error::msg)?;
+        disabled_graph.set_node_affiliation(&peer, NodeAffiliation::default().with_safe(safe));
+        disabled_graph.set_node_affiliation(&exit, NodeAffiliation::default().with_safe(safe));
+        assert!(!disabled_graph.is_affiliated_with(&peer, &exit));
+        assert!(disabled_graph.affiliated_nodes(&exit).is_empty());
+        Ok(())
     }
 
     #[test]
