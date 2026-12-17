@@ -219,6 +219,7 @@ where
             }
         },
     );
+    diagnostics.borrow_mut().evaluations = evaluation.get();
 
     raw_paths
         .into_iter()
