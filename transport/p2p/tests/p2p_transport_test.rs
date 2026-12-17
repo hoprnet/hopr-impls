@@ -9,7 +9,7 @@
 
 use std::{
     collections::HashMap,
-    net::{Ipv4Addr, SocketAddrV4, TcpListener},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, TcpListener, UdpSocket},
     str::FromStr,
 };
 
@@ -478,4 +478,157 @@ async fn p2p_only_communication_quic() -> anyhow::Result<()> {
     );
 
     Ok(())
+}
+
+/// The libp2p transport an IPv6 test peer listens on.
+#[derive(Clone, Copy, Debug)]
+enum Ipv6Transport {
+    Quic,
+    Tcp,
+}
+
+/// An IPv6 address on no local interface.
+const NON_LOCAL_IPV6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+
+/// Whether `[::1]` can be bound. IPv6 tests pass without checking anything when it cannot, and
+/// say so on stderr.
+fn ipv6_loopback_available() -> bool {
+    let available = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).is_ok();
+    if !available {
+        eprintln!("[::1] cannot be bound, skipping the IPv6 test");
+    }
+    available
+}
+
+/// A free `transport` port on `ip`.
+fn free_ipv6_port(ip: Ipv6Addr, transport: Ipv6Transport) -> anyhow::Result<u16> {
+    let address = (ip, 0);
+    let bound = match transport {
+        Ipv6Transport::Quic => UdpSocket::bind(address).and_then(|socket| socket.local_addr()),
+        Ipv6Transport::Tcp => TcpListener::bind(address).and_then(|listener| listener.local_addr()),
+    };
+    Ok(bound
+        .with_context(|| format!("no free {transport:?} port on {ip}"))?
+        .port())
+}
+
+fn ipv6_addr(ip: Ipv6Addr, transport: Ipv6Transport, port: u16) -> anyhow::Result<Multiaddr> {
+    let suffix = match transport {
+        Ipv6Transport::Quic => format!("udp/{port}/quic-v1"),
+        Ipv6Transport::Tcp => format!("tcp/{port}"),
+    };
+    Multiaddr::from_str(&format!("/ip6/{ip}/{suffix}")).context("invalid IPv6 multiaddress")
+}
+
+/// Checks that a dialer on `[::1]` delivers a frame to a peer configured with `listener_address`
+/// and announced at `dial_at`.
+async fn assert_frame_delivered_over_ipv6(
+    transport: Ipv6Transport,
+    listener_address: Multiaddr,
+    dial_at: Multiaddr,
+) -> anyhow::Result<()> {
+    let (listener_peer, _listener_discovery, listener, listener_process) =
+        build_node(&OffchainKeypair::random(), vec![listener_address]).await?;
+    let (dialer_peer, dialer_discovery, dialer, dialer_process) = build_node(
+        &OffchainKeypair::random(),
+        vec![ipv6_addr(Ipv6Addr::LOCALHOST, transport, 0)?],
+    )
+    .await?;
+
+    let _listener_task = SelfClosingJoinHandle::new(listener_process());
+    let _dialer_task = SelfClosingJoinHandle::new(dialer_process());
+    let (_, mut received) = spawn_stream_protocol(listener, 1)?;
+
+    dialer_discovery
+        .unbounded_send(PeerDiscovery::Announce(listener_peer, vec![dial_at]))
+        .context("failed to send announcement")?;
+
+    let mut stream = timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match dialer.clone().open(listener_peer).await {
+                Ok(stream) => break stream,
+                Err(_) => sleep(std::time::Duration::from_millis(50)).await,
+            }
+        }
+    })
+    .await
+    .with_context(|| format!("the peer did not become dialable over IPv6 {transport:?}"))?;
+
+    let payload = Bytes::from_static(b"delivered over ipv6");
+    let mut frame = Vec::with_capacity(4 + payload.len());
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&payload);
+    stream
+        .write_all(&frame)
+        .await
+        .with_context(|| format!("failed to write over IPv6 {transport:?}"))?;
+    stream
+        .flush()
+        .await
+        .with_context(|| format!("failed to flush over IPv6 {transport:?}"))?;
+
+    let (sender, delivered) = timeout(std::time::Duration::from_secs(5), received.next())
+        .await
+        .with_context(|| format!("receive over IPv6 {transport:?} timed out"))?
+        .with_context(|| format!("receive channel closed over IPv6 {transport:?}"))?;
+    assert_eq!(
+        sender, dialer_peer,
+        "frame over IPv6 {transport:?} came from another peer"
+    );
+    assert_eq!(delivered, payload, "frame over IPv6 {transport:?} changed in transit");
+
+    Ok(())
+}
+
+async fn peer_is_reachable_at_its_announced_ipv6_loopback_address(transport: Ipv6Transport) -> anyhow::Result<()> {
+    if !ipv6_loopback_available() {
+        return Ok(());
+    }
+
+    let port = free_ipv6_port(Ipv6Addr::LOCALHOST, transport)?;
+    let address = ipv6_addr(Ipv6Addr::LOCALHOST, transport, port)?;
+    assert_frame_delivered_over_ipv6(transport, address.clone(), address).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_is_reachable_at_its_announced_ipv6_loopback_address_over_quic() -> anyhow::Result<()> {
+    peer_is_reachable_at_its_announced_ipv6_loopback_address(Ipv6Transport::Quic).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_is_reachable_at_its_announced_ipv6_loopback_address_over_tcp() -> anyhow::Result<()> {
+    peer_is_reachable_at_its_announced_ipv6_loopback_address(Ipv6Transport::Tcp).await
+}
+
+/// A peer configured with a non-local IPv6 address falls back to `[::]` and stays reachable via
+/// `[::1]`.
+async fn peer_with_a_non_local_ipv6_address_falls_back_and_stays_reachable(
+    transport: Ipv6Transport,
+) -> anyhow::Result<()> {
+    if !ipv6_loopback_available() {
+        return Ok(());
+    }
+    if free_ipv6_port(NON_LOCAL_IPV6, transport).is_ok() {
+        eprintln!("{NON_LOCAL_IPV6} can be bound here, so nothing falls back; skipping");
+        return Ok(());
+    }
+
+    // Free on `[::]` means free on `[::1]` too.
+    let port = free_ipv6_port(Ipv6Addr::UNSPECIFIED, transport)?;
+    assert_frame_delivered_over_ipv6(
+        transport,
+        ipv6_addr(NON_LOCAL_IPV6, transport, port)?,
+        ipv6_addr(Ipv6Addr::LOCALHOST, transport, port)?,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_with_a_non_local_ipv6_address_falls_back_and_stays_reachable_over_quic() -> anyhow::Result<()> {
+    peer_with_a_non_local_ipv6_address_falls_back_and_stays_reachable(Ipv6Transport::Quic).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_with_a_non_local_ipv6_address_falls_back_and_stays_reachable_over_tcp() -> anyhow::Result<()> {
+    peer_with_a_non_local_ipv6_address_falls_back_and_stays_reachable(Ipv6Transport::Tcp).await
 }

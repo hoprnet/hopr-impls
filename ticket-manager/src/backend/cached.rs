@@ -1,4 +1,7 @@
-use std::ops::{AddAssign, SubAssign};
+use std::{
+    ops::{AddAssign, SubAssign},
+    sync::Arc,
+};
 
 use hopr_api::chain::{HoprBalance, RedeemableTicket};
 
@@ -23,6 +26,9 @@ pub struct ValueCachedQueue<Q> {
     // (invariant maintained by the ticket manager); this avoids calling peek() when
     // the current epoch is needed, which would otherwise require I/O on the redb backend.
     current_epoch: Option<u32>,
+    // Copy of `cached_unrealized_value` that readers can take without locking the queue.
+    // It is refreshed by `publish` after every mutation of the cache.
+    published_value: Arc<parking_lot::Mutex<HoprBalance>>,
 }
 
 impl<Q: TicketQueue> ValueCachedQueue<Q> {
@@ -39,11 +45,27 @@ impl<Q: TicketQueue> ValueCachedQueue<Q> {
                 .add_assign(ticket.verified_ticket().amount);
         });
 
-        Ok(Self {
+        let this = Self {
             queue,
             value_cache,
             current_epoch,
-        })
+            published_value: Arc::default(),
+        };
+        this.publish();
+        Ok(this)
+    }
+
+    /// Returns the shared cell that always holds the current
+    /// [`cached_unrealized_value`](Self::cached_unrealized_value).
+    ///
+    /// Reading the cell does not require access to the queue, so it never waits for queue I/O.
+    pub(crate) fn published_value(&self) -> Arc<parking_lot::Mutex<HoprBalance>> {
+        self.published_value.clone()
+    }
+
+    /// Copies the cached unrealized value into the shared cell. Called after every change to the cache.
+    fn publish(&self) {
+        *self.published_value.lock() = self.cached_unrealized_value();
     }
 
     /// Returns the total unrealized value of tickets in the queue without any I/O.
@@ -81,6 +103,7 @@ impl<Q: TicketQueue> TicketQueue for ValueCachedQueue<Q> {
             .entry(epoch)
             .or_default()
             .add_assign(ticket.verified_ticket().amount);
+        self.publish();
         self.queue.push(ticket)
     }
 
@@ -92,9 +115,12 @@ impl<Q: TicketQueue> TicketQueue for ValueCachedQueue<Q> {
                 .entry(ticket.verified_ticket().channel_epoch)
                 .or_default()
                 .sub_assign(ticket.verified_ticket().amount);
+            // Publish before the fallible peek(), so the cell follows the cache even when peek() fails.
+            self.publish();
             // Keep current_epoch consistent with what remains in the queue after the pop.
             // If the queue still has tickets, they share the same epoch; if empty, reset to None.
             self.current_epoch = self.queue.peek()?.map(|t| t.verified_ticket().channel_epoch);
+            self.publish();
         }
         Ok(ticket)
     }
@@ -181,6 +207,42 @@ pub mod tests {
         Ok(())
     }
 
+    /// The shared cell must always equal `cached_unrealized_value` after push, pop and drain.
+    #[test]
+    fn published_value_follows_cached_unrealized_value() -> anyhow::Result<()> {
+        let all = generate_tickets()?;
+        let tickets: Vec<_> = all
+            .into_iter()
+            .filter(|t| t.verified_ticket().channel_epoch == 2)
+            .collect();
+
+        let mut queue = ValueCachedQueue::new(memory::MemoryTicketQueue::default())?;
+        let cell = queue.published_value();
+        assert_eq!(HoprBalance::default(), *cell.lock());
+
+        for t in &tickets {
+            queue.push(*t)?;
+            assert_eq!(queue.cached_unrealized_value(), *cell.lock());
+        }
+        assert_ne!(HoprBalance::default(), *cell.lock());
+
+        queue.pop()?;
+        assert_eq!(queue.cached_unrealized_value(), *cell.lock());
+
+        queue.drain()?;
+        assert_eq!(HoprBalance::default(), *cell.lock());
+        assert_eq!(queue.cached_unrealized_value(), *cell.lock());
+
+        // A queue created over existing tickets starts with a correct cell
+        let mut inner = memory::MemoryTicketQueue::default();
+        fill_queue(&mut inner, tickets.iter().copied())?;
+        let queue = ValueCachedQueue::new(inner)?;
+        assert_ne!(HoprBalance::default(), queue.cached_unrealized_value());
+        assert_eq!(queue.cached_unrealized_value(), *queue.published_value().lock());
+
+        Ok(())
+    }
+
     /// Regression guard: `cached_unrealized_value` must never call the underlying
     /// queue's `peek()`. A cache miss on the redb backend opens a read transaction;
     /// calling it per packet would block the Rayon crypto worker on I/O.
@@ -262,6 +324,77 @@ pub mod tests {
             0,
             "peek called during cached_unrealized_value"
         );
+
+        Ok(())
+    }
+
+    /// A `peek()` that fails after a pop must not leave the cell behind the cache.
+    #[test]
+    fn published_value_follows_the_cache_when_peek_fails_after_a_pop() -> anyhow::Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        use hopr_api::chain::RedeemableTicket;
+
+        /// Wraps `MemoryTicketQueue`; `peek()` fails while `fail_peek` is set.
+        struct FailingPeek {
+            inner: memory::MemoryTicketQueue,
+            fail_peek: Arc<AtomicBool>,
+        }
+
+        impl TicketQueue for FailingPeek {
+            type Error = std::io::Error;
+
+            fn len(&self) -> Result<usize, Self::Error> {
+                Ok(self.inner.len().unwrap_or_else(|e| match e {}))
+            }
+
+            fn push(&mut self, t: RedeemableTicket) -> Result<(), Self::Error> {
+                self.inner.push(t).unwrap_or_else(|e| match e {});
+                Ok(())
+            }
+
+            fn pop(&mut self) -> Result<Option<RedeemableTicket>, Self::Error> {
+                Ok(self.inner.pop().unwrap_or_else(|e| match e {}))
+            }
+
+            fn peek(&self) -> Result<Option<RedeemableTicket>, Self::Error> {
+                if self.fail_peek.load(Ordering::Relaxed) {
+                    return Err(std::io::Error::other("peek failed"));
+                }
+                Ok(self.inner.peek().unwrap_or_else(|e| match e {}))
+            }
+
+            fn iter_unordered(
+                &self,
+            ) -> Result<impl Iterator<Item = Result<RedeemableTicket, Self::Error>>, Self::Error> {
+                Ok(self
+                    .inner
+                    .iter_unordered()
+                    .unwrap_or_else(|e| match e {})
+                    .map(|t| Ok::<_, std::io::Error>(t.unwrap_or_else(|e| match e {}))))
+            }
+        }
+
+        let fail_peek = Arc::new(AtomicBool::new(false));
+        let mut queue = ValueCachedQueue::new(FailingPeek {
+            inner: memory::MemoryTicketQueue::default(),
+            fail_peek: fail_peek.clone(),
+        })?;
+        let tickets: Vec<_> = generate_tickets()?
+            .into_iter()
+            .filter(|t| t.verified_ticket().channel_epoch == 2)
+            .collect();
+        fill_queue(&mut queue, tickets.into_iter())?;
+        let cell = queue.published_value();
+        let before = *cell.lock();
+
+        fail_peek.store(true, Ordering::Relaxed);
+        assert!(queue.pop().is_err(), "the pop must report the failed peek");
+        assert_ne!(before, queue.cached_unrealized_value(), "the pop must reduce the cache");
+        assert_eq!(queue.cached_unrealized_value(), *cell.lock());
 
         Ok(())
     }

@@ -1,7 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
-    hash::RandomState,
     sync::Arc,
     time::Instant,
 };
@@ -14,11 +13,14 @@ use hopr_api::{
     },
     types::internal::routing::PathId,
 };
-use petgraph::{graph::NodeIndex, visit::EdgeRef};
+use petgraph::{
+    graph::NodeIndex,
+    visit::{EdgeRef, NodeIndexable},
+};
 
 use crate::{
     ChannelGraph,
-    algorithm::{BranchDecision, all_simple_paths_multi_observed},
+    algorithm::{BranchDecision, EdgeOrder, TargetSet, find_exact_length_paths},
     diagnostics::SearchRecord,
     graph::InnerGraph,
     petgraph::path_id,
@@ -51,55 +53,76 @@ pub(crate) enum StarvedEdges {
     Walk,
 }
 
-/// Core path-finding routine that runs `all_simple_paths_multi_where` on the
-/// inner petgraph.
+/// Core path-finding routine that runs [`find_exact_length_paths`] on the inner petgraph.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn find_paths<C>(
     inner: &InnerGraph,
     source: NodeIndex,
-    destinations: &HashSet<NodeIndex>,
+    destinations: TargetSet<'_>,
+    allowed_nodes: Option<&[bool]>,
     length: usize,
     take_count: Option<usize>,
     initial_value: C,
     min_value: Option<C>,
     value_fn: SharedValueFn<C>,
     starved: StarvedEdges,
+    edge_penalty: f64,
     search: &mut SearchRecord,
 ) -> Vec<(Vec<OffchainPublicKey>, PathId, C)>
 where
     C: Clone + PartialOrd,
 {
-    if length == 0 {
+    // A path of `length` edges spans `length + 1` nodes including the source, all of which must fit in a `PathId`.
+    // Bail out before the DFS rather than collect paths that the conversion below would discard.
+    if length == 0 || length >= PathId::default().len() {
         return Default::default();
     }
 
-    let intermediates = length - 1;
+    let now = Instant::now();
 
     let selection_id = search.selection_id;
     let search_id = search.search_id;
     let phase = search.phase;
     let diagnostics = RefCell::new(search);
     let evaluation = Cell::new(0u64);
-    let paths = all_simple_paths_multi_observed::<Vec<_>, _, RandomState, _, _, _, _>(
+    let edge_order = match starved {
+        StarvedEdges::Walk => EdgeOrder::Uniform,
+        StarvedEdges::Exclude => EdgeOrder::Weighted(move |w: &crate::Observations| {
+            let base = w.score_at(now).unwrap_or(edge_penalty);
+            let health = w.health().unwrap_or(1.0);
+            let s = (base * health).max(1e-3);
+            s * s
+        }),
+    };
+    let raw_paths = find_exact_length_paths(
         &inner.graph,
+        &inner.weights,
+        |from, to| inner.find_edge(from, to),
         source,
         destinations,
         None,
-        intermediates,
-        Some(intermediates),
+        allowed_nodes,
+        length,
+        take_count,
         initial_value,
         min_value,
         |c, w, i, from, to| {
             evaluation.set(evaluation.get().saturating_add(1));
-            let edge_evaluation_id = evaluation.get();
-            let span = tracing::trace_span!("graph.edge_value", selection_id, search_id, phase, edge_evaluation_id,
-                edge_index=i, source=%inner.graph[from], destination=%inner.graph[to]);
-            let _entered = span.enter();
-            value_fn(c, w, i)
+            if tracing::enabled!(tracing::Level::TRACE) {
+                let edge_evaluation_id = evaluation.get();
+                let span = tracing::trace_span!("graph.edge_value", selection_id, search_id, phase, edge_evaluation_id,
+                    edge_index=i, source=%inner.graph[from], destination=%inner.graph[to]);
+                let _entered = span.enter();
+                value_fn(c, w, i)
+            } else {
+                value_fn(c, w, i)
+            }
         },
         // A starved edge is what probing must still reach, so only routing leaves it out.
-        move |w| starved == StarvedEdges::Walk || !w.is_starved(),
-        |visited, edge, reason| {
+        move |w| starved == StarvedEdges::Walk || !w.is_starved_at(now),
+        |_, _| true,
+        edge_order,
+        |visited, edge_src, edge_dst, edge_weight, reason| {
             let mut search = diagnostics.borrow_mut();
             match reason {
                 BranchDecision::Cycle => search.cycles_skipped += 1,
@@ -119,7 +142,7 @@ where
                     || (reason == BranchDecision::BelowMinimum && search.rejected_reason != rejection))
             {
                 let mut prefix = [0; 5];
-                for (i, index) in visited.iter().copied().chain(Some(edge.target())).take(5).enumerate() {
+                for (i, index) in visited.iter().copied().chain(Some(edge_dst)).take(5).enumerate() {
                     prefix[i] = path_id::encode(&inner.graph[index]);
                 }
                 search.rejected_prefix = Some(prefix);
@@ -127,7 +150,7 @@ where
                     visited
                         .iter()
                         .copied()
-                        .chain(Some(edge.target()))
+                        .chain(Some(edge_dst))
                         .take(5)
                         .map(|index| inner.graph[index].to_string())
                         .collect(),
@@ -135,12 +158,7 @@ where
                 search.rejected_reason = rejection;
                 search.rejected_evaluation_id = (reason == BranchDecision::BelowMinimum).then(|| evaluation.get());
                 search.rejected_prefix_truncated = visited.len() + 1 > prefix.len();
-                search.rejected_edge = Some(super::diagnostics::present(
-                    inner,
-                    edge.source(),
-                    edge.target(),
-                    edge.weight(),
-                ));
+                search.rejected_edge = Some(super::diagnostics::present(inner, edge_src, edge_dst, edge_weight));
             }
             search.rejected_examples_omitted = search
                 .below_minimum
@@ -149,9 +167,9 @@ where
                 .saturating_sub(u64::from(search.rejected_edge.is_some()));
             // Branch observations are emitted only when TRACE survives static/runtime filters.
             if tracing::enabled!(tracing::Level::TRACE) {
-                let observation = super::diagnostics::present(inner, edge.source(), edge.target(), edge.weight());
+                let observation = super::diagnostics::present(inner, edge_src, edge_dst, edge_weight);
                 let mut prefix = [0; 5];
-                for (i, index) in visited.iter().copied().chain(Some(edge.target())).take(5).enumerate() {
+                for (i, index) in visited.iter().copied().chain(Some(edge_dst)).take(5).enumerate() {
                     prefix[i] = path_id::encode(&inner.graph[index]);
                 }
                 tracing::trace!(
@@ -169,50 +187,44 @@ where
                 );
             }
         },
-    )
-    .filter_map(|(node_indices, final_cost)| {
-        // Build the PathId along the path. Slots are key-derived via `path_id::encode`, so no
-        // slot can collide with the reserved padding value `0` (RFC-0010 §4.3.3). The length comes
-        // from the type rather than being restated here.
-        let mut path_id: PathId = Default::default();
-        for (i, &node_idx) in node_indices.iter().enumerate() {
-            if i >= path_id.len() {
+    );
+
+    raw_paths
+        .into_iter()
+        .filter_map(|(node_indices, final_cost)| {
+            // Build the PathId along the path. Slots are key-derived via `path_id::encode`, so no
+            // slot can collide with the reserved padding value `0` (RFC-0010 §4.3.3). The length comes
+            // from the type rather than being restated here.
+            let mut path_id: PathId = Default::default();
+            for (i, &node_idx) in node_indices.iter().enumerate() {
+                if i >= path_id.len() {
+                    return None;
+                }
+                // Slots are key-derived, so a node removed mid-flight can never be confused with
+                // whichever node petgraph moves into its index.
+                path_id[i] = path_id::encode(&inner.graph[node_idx]);
+            }
+
+            // Convert node indices to public keys; strip `source` (first element).
+            // path_id retains all indices including source for stable caching.
+            let nodes: Vec<OffchainPublicKey> = node_indices.iter().skip(1).map(|&v| inner.graph[v]).collect();
+            // After stripping source: intermediates + destination = length nodes.
+            // `simple_paths` additionally pops the destination; the others return as-is.
+            if nodes.len() != length {
                 return None;
             }
-            // Slots are key-derived, so a node removed mid-flight can never be confused with
-            // whichever node petgraph moves into its index.
-            path_id[i] = path_id::encode(inner.indices.get_by_right(&node_idx)?);
-        }
-
-        // Convert node indices to public keys; strip `source` (first element).
-        // path_id retains all indices including source for stable caching.
-        let nodes = node_indices
-            .into_iter()
-            .skip(1)
-            .filter_map(|v| inner.indices.get_by_right(&v).copied())
-            .collect::<Vec<_>>();
-        // After stripping source: intermediates + destination = length nodes.
-        // `simple_paths` additionally pops the destination; the others return as-is.
-        if nodes.len() != length {
-            return None;
-        }
-        tracing::trace!(
-            event = "graph_candidate",
-            selection_id,
-            search_id,
-            phase,
-            ?path_id,
-            ?nodes,
-            "graph traversal candidate returned to selector"
-        );
-        Some((nodes, path_id, final_cost))
-    });
-
-    if let Some(take_count) = take_count {
-        paths.take(take_count).collect::<Vec<_>>()
-    } else {
-        paths.collect::<Vec<_>>()
-    }
+            tracing::trace!(
+                event = "graph_candidate",
+                selection_id,
+                search_id,
+                phase,
+                ?path_id,
+                ?nodes,
+                "graph traversal candidate returned to selector"
+            );
+            Some((nodes, path_id, final_cost))
+        })
+        .collect()
 }
 
 impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
@@ -257,20 +269,22 @@ impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
                 search.outcome = "destination_missing";
                 return Default::default();
             };
-            let end = HashSet::from_iter([*end]);
+            let end_idx = *end;
 
             // find_paths returns [intermediates…, destination]; pop destination since caller
             // supplies it as an explicit input argument and it must not repeat in the path body.
             find_paths(
                 &inner,
                 *start,
-                &end,
+                TargetSet::Single(end_idx),
+                None,
                 length,
                 take_count,
                 value_fn.initial_value(),
                 value_fn.min_value(),
                 value_fn.into_value_fn(),
                 StarvedEdges::Exclude,
+                self.edge_penalty,
                 &mut search,
             )
             .into_iter()
@@ -280,36 +294,15 @@ impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
             })
             .collect()
         })();
-        search.returned_path = paths.first().map(|p| p.1);
-        search.returned_path_nodes = paths.first().map(|p| {
-            std::iter::once(search.source.clone())
-                .chain(p.0.iter().map(ToString::to_string))
-                .take(5)
-                .collect()
-        });
-        if let Some(nodes) = &mut search.returned_path_nodes
-            && nodes.len() < 5
-        {
-            nodes.push(destination.to_string());
-        }
-        search.returned_paths_omitted = paths.len().saturating_sub(1);
-        if take_count == Some(0) && search.outcome == "no_eligible_paths" {
-            search.outcome = "zero_limit";
-        }
-        let elapsed = started.elapsed();
-        let elapsed_us = elapsed.as_micros().min(u64::MAX as u128) as u64;
-        let reason = if paths.is_empty() { search.outcome } else { "completed" };
-        span.record("returned_count", paths.len() as u64)
-            .record("elapsed_us", elapsed_us)
-            .record("reason", reason);
-        tracing::trace!(
-            event = "graph_traversal_completed",
-            returned_count = paths.len(),
-            elapsed_us,
-            reason,
-            "graph traversal completed"
+        self.finish_search(
+            search,
+            started,
+            Some(&span),
+            paths.len(),
+            paths.first().map(|p| (p.0.as_slice(), p.1)),
+            Some(destination),
+            take_count,
         );
-        self.searches.record(search, paths.len(), elapsed);
         paths
     }
 
@@ -347,46 +340,30 @@ impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
                 return Default::default();
             };
 
-            let destinations: HashSet<NodeIndex> = inner.graph.node_indices().filter(|idx| idx != start).collect();
-
             find_paths(
                 &inner,
                 *start,
-                &destinations,
+                TargetSet::AnyExcept(*start),
+                None,
                 length,
                 take_count,
                 value_fn.initial_value(),
                 value_fn.min_value(),
                 value_fn.into_value_fn(),
                 StarvedEdges::Exclude,
+                self.edge_penalty,
                 &mut search,
             )
         })();
-        search.returned_path = paths.first().map(|p| p.1);
-        search.returned_path_nodes = paths.first().map(|p| {
-            std::iter::once(search.source.clone())
-                .chain(p.0.iter().map(ToString::to_string))
-                .take(5)
-                .collect()
-        });
-        search.returned_paths_omitted = paths.len().saturating_sub(1);
-        if take_count == Some(0) && search.outcome == "no_eligible_paths" {
-            search.outcome = "zero_limit";
-        }
-        let elapsed = started.elapsed();
-        let elapsed_us = elapsed.as_micros().min(u64::MAX as u128) as u64;
-        let reason = if paths.is_empty() { search.outcome } else { "completed" };
-        span.record("returned_count", paths.len() as u64)
-            .record("elapsed_us", elapsed_us)
-            .record("reason", reason);
-        tracing::trace!(
-            event = "graph_traversal_completed",
-            returned_count = paths.len(),
-            elapsed_us,
-            reason,
-            "graph traversal completed"
+        self.finish_search(
+            search,
+            started,
+            Some(&span),
+            paths.len(),
+            paths.first().map(|p| (p.0.as_slice(), p.1)),
+            None,
+            take_count,
         );
-        self.searches.record(search, paths.len(), elapsed);
         paths
     }
 
@@ -424,7 +401,7 @@ impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
                     // a probe whose closing edge is absent, so requiring the incoming edge here is what
                     // keeps the probe attributable. A successful neighbor probe upserts both
                     // directions, so this excludes nothing that has actually been reached.
-                    let connected_neighbors = closing_neighbors(&inner, *me_idx);
+                    let connected_neighbors = closing_neighbors_mask(&inner, *me_idx);
 
                     // Deliberately more permissive than data path selection: probes still walk starved edges
                     // so they can be seen to recover. RFC-0010 §4.2.1.4 wants
@@ -443,13 +420,15 @@ impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
                     return find_paths(
                         &inner,
                         *me_idx,
-                        &connected_neighbors,
+                        TargetSet::Mask(&connected_neighbors),
+                        None,
                         hops,
                         take_count,
                         value_fn.initial_value(),
                         value_fn.min_value(),
                         value_fn.into_value_fn(),
                         StarvedEdges::Walk,
+                        self.edge_penalty,
                         &mut search,
                     )
                     .into_iter()
@@ -490,36 +469,72 @@ impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
             };
             vec![]
         })();
-        search.returned_path = paths.first().map(|p| p.1);
-        search.returned_path_nodes = paths.first().map(|p| {
-            std::iter::once(search.source.clone())
-                .chain(p.0.iter().map(ToString::to_string))
-                .take(5)
-                .collect()
-        });
-        search.returned_paths_omitted = paths.len().saturating_sub(1);
-        if take_count == Some(0) && search.outcome == "no_eligible_paths" {
-            search.outcome = "zero_limit";
-        }
-        let elapsed = started.elapsed();
-        let elapsed_us = elapsed.as_micros().min(u64::MAX as u128) as u64;
-        let reason = if paths.is_empty() { search.outcome } else { "completed" };
-        span.record("returned_count", paths.len() as u64)
-            .record("elapsed_us", elapsed_us)
-            .record("reason", reason);
-        tracing::trace!(
-            event = "graph_traversal_completed",
-            returned_count = paths.len(),
-            elapsed_us,
-            reason,
-            "graph traversal completed"
+        self.finish_search(
+            search,
+            started,
+            Some(&span),
+            paths.len(),
+            paths.first().map(|p| (p.0.as_slice(), p.1)),
+            None,
+            take_count,
         );
-        self.searches.record(search, paths.len(), elapsed);
         paths
     }
 }
 
 impl ChannelGraph {
+    /// Finalizes a traversal's [`SearchRecord`], updates its tracing span if one was entered, and
+    /// records the completed search into the diagnostics journal.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_search(
+        &self,
+        mut search: SearchRecord,
+        started: Instant,
+        span: Option<&tracing::Span>,
+        returned_count: usize,
+        first_path: Option<(&[OffchainPublicKey], PathId)>,
+        append_destination: Option<&OffchainPublicKey>,
+        take_count: Option<usize>,
+    ) {
+        search.returned_path = first_path.map(|(_, path_id)| path_id);
+        search.returned_path_nodes = first_path.map(|(nodes, _)| {
+            std::iter::once(search.source.clone())
+                .chain(nodes.iter().map(ToString::to_string))
+                .take(5)
+                .collect()
+        });
+        if let Some(dest) = append_destination
+            && let Some(nodes) = &mut search.returned_path_nodes
+            && nodes.len() < 5
+        {
+            nodes.push(dest.to_string());
+        }
+        search.returned_paths_omitted = returned_count.saturating_sub(1);
+        if take_count == Some(0) && search.outcome == "no_eligible_paths" {
+            search.outcome = "zero_limit";
+        }
+        let elapsed = started.elapsed();
+        if let Some(span) = span {
+            let elapsed_us = elapsed.as_micros().min(u64::MAX as u128) as u64;
+            let reason = if returned_count == 0 {
+                search.outcome
+            } else {
+                "completed"
+            };
+            span.record("returned_count", returned_count as u64)
+                .record("elapsed_us", elapsed_us)
+                .record("reason", reason);
+            tracing::trace!(
+                event = "graph_traversal_completed",
+                returned_count,
+                elapsed_us,
+                reason,
+                "graph traversal completed"
+            );
+        }
+        self.searches.record(search, returned_count, elapsed);
+    }
+
     fn begin_search(
         &self,
         kind: &'static str,
@@ -579,22 +594,24 @@ impl ChannelGraph {
     }
 }
 
-/// Nodes that can close a loopback at `me`: those with an edge to `me` not known to be down.
+/// Dense mask of nodes that can close a loopback at `me`: those with an edge to `me` not known to be down.
 ///
 /// The closing edge must exist; its connectivity must merely not be known to be down. Excluding an
 /// unchecked neighbour would stop it being probed, which is what would keep it unchecked.
-fn closing_neighbors(inner: &InnerGraph, me: NodeIndex) -> HashSet<NodeIndex> {
-    inner
-        .graph
-        .neighbors_directed(me, petgraph::Direction::Incoming)
-        .filter(|neighbor| {
-            inner
-                .graph
-                .edges_connecting(*neighbor, me)
-                .next()
-                .is_some_and(|e| e.weight().immediate_qos().and_then(|imm| imm.is_connected()) != Some(false))
-        })
-        .collect()
+fn closing_neighbors_mask(inner: &InnerGraph, me: NodeIndex) -> Vec<bool> {
+    let mut mask = vec![false; inner.graph.node_bound()];
+    for edge in inner.graph.edges_directed(me, petgraph::Direction::Incoming) {
+        if inner
+            .weights
+            .get(edge.id().index())
+            .and_then(|w| w.immediate_qos())
+            .and_then(|imm| imm.is_connected())
+            != Some(false)
+        {
+            mask[edge.source().index()] = true;
+        }
+    }
+    mask
 }
 
 /// Loopback probe generation steered towards chosen exits.
@@ -648,26 +665,42 @@ pub enum FocusRelevance {
     Forward,
 }
 
+/// Unreached sentinel for dense `NodeIndex` BFS distance tables.
+const UNREACHED: u8 = u8::MAX;
+
 /// Edge distances from `sources` along `direction`, up to [`MAX_PATH_EDGES`].
 ///
-/// `avoid` is reached but not expanded, since no path passes through `me`.
+/// Stored as a dense `Vec<u8>` indexed by `NodeIndex::index()` instead of a `HashMap` to avoid
+/// cryptographic hashing during BFS. `avoid` is reached but not expanded, since no path passes
+/// through `me`.
 fn distances(
     inner: &InnerGraph,
     sources: impl IntoIterator<Item = NodeIndex>,
     direction: petgraph::Direction,
     avoid: Option<NodeIndex>,
-) -> HashMap<NodeIndex, usize> {
-    let mut dist: HashMap<NodeIndex, usize> = sources.into_iter().map(|source| (source, 0)).collect();
-    let mut queue: VecDeque<NodeIndex> = dist.keys().copied().collect();
+) -> Vec<u8> {
+    let bound = inner.graph.node_bound();
+    let mut dist = vec![UNREACHED; bound];
+    let mut queue: VecDeque<NodeIndex> = VecDeque::new();
+
+    for source in sources {
+        let idx = source.index();
+        if idx < bound && dist[idx] == UNREACHED {
+            dist[idx] = 0;
+            queue.push_back(source);
+        }
+    }
 
     while let Some(node) = queue.pop_front() {
-        let reached = dist[&node];
-        if reached >= MAX_PATH_EDGES || Some(node) == avoid {
+        let reached = dist[node.index()];
+        if usize::from(reached) >= MAX_PATH_EDGES || Some(node) == avoid {
             continue;
         }
+        let next_dist = reached + 1;
         for next in inner.graph.neighbors_directed(node, direction) {
-            if let std::collections::hash_map::Entry::Vacant(slot) = dist.entry(next) {
-                slot.insert(reached + 1);
+            let slot = &mut dist[next.index()];
+            if *slot == UNREACHED {
+                *slot = next_dist;
                 queue.push_back(next);
             }
         }
@@ -675,94 +708,102 @@ fn distances(
     dist
 }
 
-/// What links the exits to `me`: the edges of their return paths, and the relays of forward paths.
+/// What links the exits to `me`: dense BFS distance tables for return edges and forward relays.
 struct FocusPaths {
-    /// Edges `u → v` on some path from an exit to `me` with at most [`MAX_LOOPBACK_HOPS`] relays.
-    return_edges: HashSet<(NodeIndex, NodeIndex)>,
-    /// Relays on some path from `me` to an exit with at most [`MAX_LOOPBACK_HOPS`] relays.
-    forward_relays: HashSet<NodeIndex>,
+    from_exits: Vec<u8>,
+    to_me: Vec<u8>,
+    from_me: Vec<u8>,
+    to_exits: Vec<u8>,
 }
 
 impl FocusPaths {
-    fn new(inner: &InnerGraph, me: NodeIndex, exits: &HashSet<NodeIndex>) -> Self {
+    fn new(inner: &InnerGraph, me: NodeIndex, exits: &[NodeIndex]) -> Self {
         use petgraph::Direction::{Incoming, Outgoing};
 
         let from_exits = distances(inner, exits.iter().copied(), Outgoing, Some(me));
         let to_me = distances(inner, [me], Incoming, None);
-        let return_edges = from_exits
-            .iter()
-            .filter(|(node, _)| **node != me)
-            .flat_map(|(node, reached)| {
-                let to_me = &to_me;
-                inner
-                    .graph
-                    .neighbors_directed(*node, Outgoing)
-                    .filter(move |next| to_me.get(next).is_some_and(|left| reached + 1 + left <= MAX_PATH_EDGES))
-                    .map(|next| (*node, next))
-            })
-            .collect();
-
         let from_me = distances(inner, [me], Outgoing, None);
         let to_exits = distances(inner, exits.iter().copied(), Incoming, Some(me));
-        let forward_relays = from_me
-            .iter()
-            .filter(|(node, _)| **node != me)
-            .filter(|(node, reached)| to_exits.get(node).is_some_and(|left| *reached + left <= MAX_PATH_EDGES))
-            .map(|(node, _)| *node)
-            .collect();
 
         Self {
-            return_edges,
-            forward_relays,
+            from_exits,
+            to_me,
+            from_me,
+            to_exits,
         }
     }
 
-    /// The paths, plus everything within [`FOCUS_RADIUS`] of them. `me` is kept but never grown from.
-    fn neighborhood(&self, inner: &InnerGraph, me: NodeIndex, exits: &HashSet<NodeIndex>) -> HashSet<NodeIndex> {
-        let mut nodes: HashSet<NodeIndex> = self
-            .forward_relays
-            .iter()
-            .chain(exits)
-            .copied()
-            .chain(self.return_edges.iter().flat_map(|(from, to)| [*from, *to]))
-            .collect();
-        nodes.insert(me);
+    /// Whether directed edge `u -> v` lies on some return path from an exit to `me` of at most
+    /// [`MAX_PATH_EDGES`] edges (`u != me`).
+    #[inline]
+    fn is_return_edge(&self, u: NodeIndex, v: NodeIndex, me: NodeIndex) -> bool {
+        if u == me {
+            return false;
+        }
+        let reached = self.from_exits.get(u.index()).copied().unwrap_or(UNREACHED);
+        let left = self.to_me.get(v.index()).copied().unwrap_or(UNREACHED);
+        reached != UNREACHED && left != UNREACHED && usize::from(reached) + 1 + usize::from(left) <= MAX_PATH_EDGES
+    }
 
-        let mut frontier: Vec<NodeIndex> = nodes.iter().copied().filter(|node| *node != me).collect();
+    /// Dense mask of the paths plus everything within [`FOCUS_RADIUS`] of them. `me` is kept but
+    /// never grown from.
+    fn neighborhood_mask(&self, inner: &InnerGraph, me: NodeIndex, exits: &[NodeIndex]) -> Vec<bool> {
+        let bound = inner.graph.node_bound();
+        let mut in_set = vec![false; bound];
+        let mut frontier: Vec<NodeIndex> = Vec::new();
+
+        let mut add = |node: NodeIndex| {
+            let idx = node.index();
+            if idx < bound && !in_set[idx] {
+                in_set[idx] = true;
+                if node != me {
+                    frontier.push(node);
+                }
+            }
+        };
+
+        add(me);
+        for &exit in exits {
+            add(exit);
+        }
+
+        // Seed forward relays (`from_me[x] + to_exits[x] <= MAX_PATH_EDGES`) and return-path
+        // vertices (`from_exits[x] + to_me[x] <= MAX_PATH_EDGES`). Every endpoint of a return edge
+        // `(u, v)` with `from_exits[u] + 1 + to_me[v] <= MAX_PATH_EDGES` satisfies this bound by
+        // shortest-path triangle inequality, avoiding an O(E) edge-pair HashSet construction.
+        for idx in 0..bound {
+            if idx == me.index() {
+                continue;
+            }
+            let on_forward = self.from_me[idx] != UNREACHED
+                && self.to_exits[idx] != UNREACHED
+                && usize::from(self.from_me[idx]) + usize::from(self.to_exits[idx]) <= MAX_PATH_EDGES;
+            let on_return = self.from_exits[idx] != UNREACHED
+                && self.to_me[idx] != UNREACHED
+                && usize::from(self.from_exits[idx]) + usize::from(self.to_me[idx]) <= MAX_PATH_EDGES;
+            if on_forward || on_return {
+                add(NodeIndex::new(idx));
+            }
+        }
+
         for _ in 0..FOCUS_RADIUS {
-            frontier = frontier
-                .into_iter()
-                .flat_map(|node| {
-                    [petgraph::Direction::Outgoing, petgraph::Direction::Incoming]
-                        .into_iter()
-                        .flat_map(move |direction| inner.graph.neighbors_directed(node, direction))
-                })
-                .filter(|next| *next != me && nodes.insert(*next))
-                .collect();
+            let mut next_frontier = Vec::new();
+            for node in frontier {
+                for direction in [petgraph::Direction::Outgoing, petgraph::Direction::Incoming] {
+                    for next in inner.graph.neighbors_directed(node, direction) {
+                        let idx = next.index();
+                        if next != me && idx < bound && !in_set[idx] {
+                            in_set[idx] = true;
+                            next_frontier.push(next);
+                        }
+                    }
+                }
+            }
+            frontier = next_frontier;
         }
-        nodes
-    }
-}
 
-/// Copy of `inner` holding only `keep`, with the edges between those nodes.
-fn induced(inner: &InnerGraph, keep: &HashSet<NodeIndex>) -> (InnerGraph, HashMap<NodeIndex, NodeIndex>) {
-    use petgraph::visit::{EdgeRef, IntoEdgeReferences};
-
-    let mut sub = InnerGraph::default();
-    let mut renamed = HashMap::new();
-    for old in keep {
-        if let Some(key) = inner.indices.get_by_right(old) {
-            let new = sub.graph.add_node(*key);
-            sub.indices.insert(*key, new);
-            renamed.insert(*old, new);
-        }
+        in_set
     }
-    for edge in inner.graph.edge_references() {
-        if let (Some(source), Some(target)) = (renamed.get(&edge.source()), renamed.get(&edge.target())) {
-            sub.graph.add_edge(*source, *target, *edge.weight());
-        }
-    }
-    (sub, renamed)
 }
 
 impl FocusedLoopback for ChannelGraph {
@@ -790,7 +831,7 @@ impl FocusedLoopback for ChannelGraph {
             let Some(&me) = inner.indices.get_by_left(&self.me) else {
                 return vec![];
             };
-            let exits: HashSet<NodeIndex> = exits
+            let exits: Vec<NodeIndex> = exits
                 .iter()
                 .filter_map(|key| inner.indices.get_by_left(key).copied())
                 .filter(|idx| *idx != me)
@@ -800,10 +841,16 @@ impl FocusedLoopback for ChannelGraph {
             }
 
             let paths = FocusPaths::new(&inner, me, &exits);
-            let (sub, renamed) = induced(&inner, &paths.neighborhood(&inner, me, &exits));
-            let Some(&sub_me) = renamed.get(&me) else {
+            let neighborhood = paths.neighborhood_mask(&inner, me, &exits);
+            let mut focused_closing = closing_neighbors_mask(&inner, me);
+            let mut any_closing = false;
+            for (slot, &in_hood) in focused_closing.iter_mut().zip(&neighborhood) {
+                *slot = *slot && in_hood;
+                any_closing |= *slot;
+            }
+            if !any_closing {
                 return vec![];
-            };
+            }
             // Only loops that can actually be sent may be probed: the same value function as
             // `simple_loopback_to_self` rejects an unfunded edge, except for the closing edge back to `me`
             // which is appended after path-finding.
@@ -814,13 +861,22 @@ impl FocusedLoopback for ChannelGraph {
                 hopr_api::graph::NetworkGraphView::ticket_face_value(self),
             );
 
-            let has_edge = |from: NodeIndex, to: NodeIndex| inner.graph.edges_connecting(from, to).next().is_some();
+            // Sparse index from each predecessor of an exit to the exits it has an edge into, built in
+            // O(sum of deg_in(exit)) so forward-relevance checks are lookups, not per-exit node-sized masks.
+            let mut exits_of_pred: HashMap<NodeIndex, smallvec::SmallVec<[NodeIndex; 2]>> = HashMap::new();
+            for &exit in &exits {
+                for pred in inner.graph.neighbors_directed(exit, petgraph::Direction::Incoming) {
+                    exits_of_pred.entry(pred).or_default().push(exit);
+                }
+            }
             let index_of = |key: &OffchainPublicKey| inner.indices.get_by_left(key).copied();
+            let me_slot = path_id::encode(&self.me);
 
             let mut ranked = find_paths(
-                &sub,
-                sub_me,
-                &closing_neighbors(&sub, sub_me),
+                &inner,
+                me,
+                TargetSet::Mask(&focused_closing),
+                Some(&neighborhood),
                 hops,
                 // Unrelated loops inside the neighborhood come out in no useful order, so the bound applies after
                 // ranking. The cap only limits the work of the search.
@@ -830,39 +886,34 @@ impl FocusedLoopback for ChannelGraph {
                 value_fn.into_value_fn(),
                 // Focused loops probe, so they walk starved edges too: a returning loop is how a relay recovers.
                 StarvedEdges::Walk,
+                self.edge_penalty,
                 &mut search,
             )
             .into_iter()
-            .filter_map(|(mut relays, ..)| {
-                let ids: Vec<NodeIndex> = relays.iter().map(&index_of).collect::<Option<_>>()?;
+            .filter_map(|(mut relays, mut path_id, _)| {
+                let ids: smallvec::SmallVec<[NodeIndex; 4]> = relays.iter().map(&index_of).collect::<Option<_>>()?;
                 if relays.len() != hops || ids.contains(&me) {
                     return None;
                 }
 
                 // A relay with an edge into an exit makes the relays up to it a path to that exit.
                 let forward = ids.iter().enumerate().any(|(at, relay)| {
-                    exits
-                        .iter()
-                        .any(|exit| has_edge(*relay, *exit) && !ids[..=at].contains(exit))
+                    exits_of_pred
+                        .get(relay)
+                        .is_some_and(|reached| reached.iter().any(|exit| !ids[..=at].contains(exit)))
                 });
                 let returning = ids
                     .windows(2)
                     .map(|pair| (pair[0], pair[1]))
                     .chain(ids.last().map(|last| (*last, me)))
-                    .any(|edge| paths.return_edges.contains(&edge));
+                    .any(|(u, v)| paths.is_return_edge(u, v, me));
                 let relevance = match (forward, returning) {
                     (true, _) => FocusRelevance::Forward,
                     (false, true) => FocusRelevance::Return,
                     (false, false) => return None,
                 };
 
-                // Slots are key-derived and the closing `me` follows the last relay, as in
-                // `simple_loopback_to_self`.
-                let mut path_id: PathId = Default::default();
-                for (slot, key) in path_id.iter_mut().zip(std::iter::once(&self.me).chain(&relays)) {
-                    *slot = path_id::encode(key);
-                }
-                *path_id.get_mut(hops + 1)? = path_id::encode(&self.me);
+                *path_id.get_mut(hops + 1)? = me_slot;
                 relays.push(self.me);
                 Some((relays, path_id, relevance))
             })
@@ -875,20 +926,18 @@ impl FocusedLoopback for ChannelGraph {
             }
             ranked
         })();
-        search.returned_path = paths.first().map(|p| p.1);
-        search.returned_path_nodes = paths.first().map(|p| {
-            std::iter::once(search.source.clone())
-                .chain(p.0.iter().map(ToString::to_string))
-                .take(5)
-                .collect()
-        });
-        search.returned_paths_omitted = paths.len().saturating_sub(1);
         if !(MIN_LOOPBACK_HOPS..=MAX_LOOPBACK_HOPS).contains(&hops) {
             search.outcome = "invalid_hops";
-        } else if take_count == Some(0) {
-            search.outcome = "zero_limit";
         }
-        self.searches.record(search, paths.len(), started.elapsed());
+        self.finish_search(
+            search,
+            started,
+            None,
+            paths.len(),
+            paths.first().map(|p| (p.0.as_slice(), p.1)),
+            None,
+            take_count,
+        );
         paths
     }
 }
@@ -956,6 +1005,50 @@ mod tests {
         graph.upsert_edge(src, dest, |obs| {
             obs.record(EdgeWeightType::Connected(false));
         });
+    }
+
+    #[test]
+    fn simple_paths_should_return_empty_without_searching_when_length_exceeds_path_id_slots() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct CountingValueFn(Arc<AtomicUsize>);
+
+        impl ValueFn for CountingValueFn {
+            type Value = f64;
+            type Weight = crate::Observations;
+
+            fn initial_value(&self) -> f64 {
+                1.0
+            }
+
+            fn min_value(&self) -> Option<f64> {
+                None
+            }
+
+            fn into_value_fn(self) -> Arc<dyn Fn(f64, &crate::Observations, usize) -> f64 + Send + Sync> {
+                Arc::new(move |v, _, _| {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                    v
+                })
+            }
+        }
+
+        let keys = [SECRET_0, SECRET_1, SECRET_2, SECRET_3, SECRET_4, SECRET_5].map(|s| pubkey_from(&s));
+        let graph = ChannelGraph::new(keys[0]);
+        for pair in keys.windows(2) {
+            graph.add_node(pair[1]);
+            mark_edge_connected(&graph, &pair[0], &pair[1]);
+        }
+
+        // Five edges need six `PathId` slots including the source, but a `PathId` holds five.
+        let evaluations = Arc::new(AtomicUsize::new(0));
+        let paths = graph.simple_paths(&keys[0], &keys[5], 5, None, CountingValueFn(evaluations.clone()));
+
+        assert!(paths.is_empty());
+        assert_eq!(evaluations.load(Ordering::Relaxed), 0, "the search must not run");
     }
 
     #[test]

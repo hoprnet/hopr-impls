@@ -45,28 +45,32 @@ impl GraphStateRead for ChannelGraph {
         if let Some(me) = me {
             for edge in inner.graph.edges_directed(me, Direction::Outgoing) {
                 state.outgoing_edges += 1;
-                retain(
-                    &mut state.local_edges,
-                    present(&inner, edge.source(), edge.target(), edge.weight()),
-                    MAX_LOCAL_GRAPH_EDGES,
-                    self.min_ack_rate,
-                    face,
-                );
-            }
-            for edge in inner.graph.edges_directed(me, Direction::Incoming) {
-                state.incoming_edges += 1;
-                // A self-loop appears in both directional counts but only once in the sample.
-                if edge.source() != me {
+                if let Some(weight) = inner.weights.get(edge.id().index()) {
                     retain(
                         &mut state.local_edges,
-                        present(&inner, edge.source(), edge.target(), edge.weight()),
+                        present(&inner, edge.source(), edge.target(), weight),
                         MAX_LOCAL_GRAPH_EDGES,
                         self.min_ack_rate,
                         face,
                     );
                 }
             }
-            let self_loop = usize::from(inner.graph.contains_edge(me, me));
+            for edge in inner.graph.edges_directed(me, Direction::Incoming) {
+                state.incoming_edges += 1;
+                // A self-loop appears in both directional counts but only once in the sample.
+                if edge.source() != me
+                    && let Some(weight) = inner.weights.get(edge.id().index())
+                {
+                    retain(
+                        &mut state.local_edges,
+                        present(&inner, edge.source(), edge.target(), weight),
+                        MAX_LOCAL_GRAPH_EDGES,
+                        self.min_ack_rate,
+                        face,
+                    );
+                }
+            }
+            let self_loop = usize::from(inner.find_edge(me, me).is_some());
             state.local_edges_omitted =
                 state.incoming_edges + state.outgoing_edges - self_loop - state.local_edges.len();
         }
@@ -119,9 +123,10 @@ fn path_edge(inner: &InnerGraph, source: u64, destination: u64) -> GraphEdge {
     let src = resolve(source);
     let dst = resolve(destination);
     if let (Ok(src), Ok(dst)) = (src, dst)
-        && let Some(edge) = inner.graph.find_edge(src, dst)
+        && let Some(edge) = inner.find_edge(src, dst)
+        && let Some(weight) = inner.edge_weight(edge)
     {
-        return present(inner, src, dst, &inner.graph[edge]);
+        return present(inner, src, dst, weight);
     }
     GraphEdge {
         source_slot: source,
@@ -142,27 +147,32 @@ fn path_edge(inner: &InnerGraph, source: u64, destination: u64) -> GraphEdge {
 pub(crate) fn present(inner: &InnerGraph, source: NodeIndex, destination: NodeIndex, obs: &Observations) -> GraphEdge {
     let source = inner.graph[source];
     let destination = inner.graph[destination];
-    let immediate = obs.immediate_qos();
-    let intermediate = obs.intermediate_qos();
-    let millis = |d: std::time::Duration| d.as_millis().min(u64::MAX as u128) as u64;
     GraphEdge {
         source_slot: path_id::encode(&source),
         destination_slot: path_id::encode(&destination),
         source: Some(source),
         destination: Some(destination),
         status: GraphEdgeStatus::Present,
-        observation: Some(GraphObservation {
-            balance: intermediate.and_then(|q| q.balance()).map(|v| v.to_string()),
-            is_connected: immediate.and_then(|q| q.is_connected()),
-            ack_rate: immediate.and_then(|q| q.ack_rate()),
-            immediate_probe_rate: immediate.and_then(|q| q.average_probe_rate()),
-            intermediate_probe_rate: intermediate.and_then(|q| q.average_probe_rate()),
-            immediate_latency_ms: immediate.and_then(|q| q.average_latency()).map(millis),
-            intermediate_latency_ms: intermediate.and_then(|q| q.average_latency()).map(millis),
-            score: obs.score(),
-            health: obs.health(),
-            updated_at_ms: millis(obs.last_update()),
-        }),
+        observation: Some(observe(obs)),
+    }
+}
+
+/// The diagnostic row of one edge's observations; an unobserved value stays `None`.
+pub(crate) fn observe(obs: &Observations) -> GraphObservation {
+    let immediate = obs.immediate_qos();
+    let intermediate = obs.intermediate_qos();
+    let millis = |d: std::time::Duration| d.as_millis().min(u64::MAX as u128) as u64;
+    GraphObservation {
+        balance: intermediate.and_then(|q| q.balance()).map(|v| v.to_string()),
+        is_connected: immediate.and_then(|q| q.is_connected()),
+        ack_rate: immediate.and_then(|q| q.ack_rate()),
+        immediate_probe_rate: immediate.and_then(|q| q.average_probe_rate()),
+        intermediate_probe_rate: intermediate.and_then(|q| q.average_probe_rate()),
+        immediate_latency_ms: immediate.and_then(|q| q.average_latency()).map(millis),
+        intermediate_latency_ms: intermediate.and_then(|q| q.average_latency()).map(millis),
+        score: obs.score(),
+        health: obs.health(),
+        updated_at_ms: millis(obs.last_update()),
     }
 }
 

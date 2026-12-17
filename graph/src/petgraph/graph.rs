@@ -1,17 +1,29 @@
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use bimap::BiHashMap;
 use hopr_api::OffchainPublicKey;
 use parking_lot::RwLock;
-use petgraph::{graph::NodeIndex, stable_graph::StableDiGraph};
+use petgraph::{
+    graph::{EdgeIndex, NodeIndex},
+    stable_graph::StableDiGraph,
+};
 use validator::{Validate, ValidationError, ValidationErrors};
 
-use crate::{Observations, StarvationParams, errors::ChannelGraphError};
+use crate::{LatencyScoringParams, Observations, StarvationParams, errors::ChannelGraphError};
 
 /// Internal mutable state of a [`ChannelGraph`], protected by a lock.
+///
+/// Edge topology (`StableDiGraph<OffchainPublicKey, ()>`, ~20 B/edge) is stored separately from
+/// `weights: Vec<Observations>` (indexed by `EdgeIndex::index()`) so topology-only walks (BFS,
+/// `find_edge`, reachability pruning) stay cache-resident instead of striding across kilobyte-sized
+/// observation structs.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct InnerGraph {
-    pub(crate) graph: StableDiGraph<OffchainPublicKey, Observations>,
+    pub(crate) graph: StableDiGraph<OffchainPublicKey, ()>,
+    pub(crate) weights: Vec<Observations>,
+    /// O(1) endpoint-pair to edge index lookup, avoiding O(deg_out) linked-list walks on
+    /// `edge`, `has_edge`, `upsert_edge`, and telemetry attribution.
+    pub(crate) edge_index: HashMap<(NodeIndex, NodeIndex), EdgeIndex>,
     pub(crate) indices: BiHashMap<OffchainPublicKey, NodeIndex>,
     /// Reverse of [`path_id::encode`](crate::petgraph::path_id::encode), maintained beside `indices`.
     ///
@@ -24,6 +36,62 @@ pub(crate) struct InnerGraph {
 }
 
 impl InnerGraph {
+    /// O(1) edge lookup by endpoint indices.
+    #[inline]
+    pub(crate) fn find_edge(&self, src: NodeIndex, dst: NodeIndex) -> Option<EdgeIndex> {
+        self.edge_index.get(&(src, dst)).copied()
+    }
+
+    /// Returns the weight of a live edge, or `None` if the edge index is absent.
+    #[inline]
+    pub(crate) fn edge_weight(&self, edge: EdgeIndex) -> Option<&Observations> {
+        self.graph.edge_weight(edge)?;
+        self.weights.get(edge.index())
+    }
+
+    /// Returns a mutable reference to the weight of a live edge, or `None` if absent.
+    #[inline]
+    pub(crate) fn edge_weight_mut(&mut self, edge: EdgeIndex) -> Option<&mut Observations> {
+        self.graph.edge_weight(edge)?;
+        self.weights.get_mut(edge.index())
+    }
+
+    /// Inserts a directed edge with its initial observations, storing weights in the parallel table.
+    pub(crate) fn add_edge_with_weight(&mut self, src: NodeIndex, dst: NodeIndex, weight: Observations) -> EdgeIndex {
+        let edge_idx = self.graph.add_edge(src, dst, ());
+        let idx = edge_idx.index();
+        if idx >= self.weights.len() {
+            self.weights.resize(idx + 1, Observations::default());
+        }
+        self.weights[idx] = weight;
+        self.edge_index.insert((src, dst), edge_idx);
+        edge_idx
+    }
+
+    /// Removes a directed edge from both the topology graph and the O(1) endpoint index.
+    pub(crate) fn remove_edge_between(&mut self, src: NodeIndex, dst: NodeIndex) {
+        if let Some(edge_idx) = self.edge_index.remove(&(src, dst)) {
+            self.graph.remove_edge(edge_idx);
+        }
+    }
+
+    /// Removes a node and all of its incident edges from both the topology graph and the O(1)
+    /// endpoint index.
+    pub(crate) fn remove_node_by_index(&mut self, idx: NodeIndex) {
+        use petgraph::visit::EdgeRef;
+
+        let incident: Vec<(NodeIndex, NodeIndex)> = self
+            .graph
+            .edges_directed(idx, petgraph::Direction::Outgoing)
+            .chain(self.graph.edges_directed(idx, petgraph::Direction::Incoming))
+            .map(|e| (e.source(), e.target()))
+            .collect();
+        for pair in incident {
+            self.edge_index.remove(&pair);
+        }
+        self.graph.remove_node(idx);
+    }
+
     /// Records a node's health on every edge into it; `1.0` clears it. An edge added later starts
     /// unjudged until the owner records again.
     pub(crate) fn set_node_health(&mut self, idx: NodeIndex, health: f64) {
@@ -33,7 +101,7 @@ impl InnerGraph {
             .neighbors_directed(idx, petgraph::Direction::Incoming)
             .detach();
         while let Some((edge, _)) = incoming.next(&self.graph) {
-            if let Some(observations) = self.graph.edge_weight_mut(edge) {
+            if let Some(observations) = self.weights.get_mut(edge.index()) {
                 observations.set_health(health);
             }
         }
@@ -80,6 +148,8 @@ pub struct ChannelGraph {
     pub(crate) starvation: StarvationParams,
     /// How long the loops over an edge are counted; handed to every edge this graph creates.
     pub(crate) loopback_window: std::time::Duration,
+    /// Latency curve, no-timing floors, and sliding-minimum window size; handed to every edge this graph creates.
+    pub(crate) latency: LatencyScoringParams,
     /// Current single-hop ticket face value, pushed in whenever the price or winning probability
     /// changes. Held once for the whole graph so a change costs one write, not an edge sweep.
     pub(crate) ticket_face_value: Arc<RwLock<Option<hopr_api::graph::traits::Balance>>>,
@@ -137,11 +207,13 @@ pub struct ChannelGraphConfig {
     #[default(crate::LOOPBACK_WINDOW)]
     #[cfg_attr(feature = "serde", serde(with = "humantime_serde"))]
     pub loopback_window: std::time::Duration,
+    /// Latency curve, no-timing floors, and sliding-minimum window size for edge scoring.
+    pub latency: LatencyScoringParams,
 }
 
 impl Validate for ChannelGraphConfig {
-    /// Rejects an edge parameter outside `[0, 1]`, a starvation policy or a loopback window that would silently
-    /// break the graph.
+    /// Rejects an edge parameter outside `[0, 1]`, a starvation policy, latency scoring parameters,
+    /// or a loopback window that would silently break the graph.
     ///
     /// The probe RTT bound is not checked.
     fn validate(&self) -> Result<(), ValidationErrors> {
@@ -171,6 +243,9 @@ impl Validate for ChannelGraphConfig {
                 "loopback_window",
                 ValidationError::new("loopback_window").with_message(error.into()),
             );
+        }
+        if let Err(error) = self.latency.validate() {
+            errors.add("latency", ValidationError::new("latency").with_message(error.into()));
         }
 
         if errors.is_empty() { Ok(()) } else { Err(errors) }
@@ -254,8 +329,15 @@ impl ChannelGraph {
             max_plausible_loopback_rtt: config.max_plausible_loopback_rtt,
             starvation: config.starvation,
             loopback_window: config.loopback_window,
+            latency: config.latency,
             ticket_face_value: Arc::new(RwLock::new(None)),
-            inner: Arc::new(RwLock::new(InnerGraph { graph, indices, slots })),
+            inner: Arc::new(RwLock::new(InnerGraph {
+                graph,
+                weights: Vec::new(),
+                edge_index: HashMap::new(),
+                indices,
+                slots,
+            })),
             searches: Arc::new(Default::default()),
             #[cfg(feature = "serde")]
             dump_previous_empty: Arc::new(Default::default()),
@@ -304,8 +386,6 @@ impl hopr_api::graph::NetworkGraphView for ChannelGraph {
     }
 
     fn node_count(&self) -> usize {
-        // The key mapping, not the vertex count: a removed node stays behind as an isolated vertex
-        // so its slot is never reissued (see `remove_node`), and those must not be counted.
         self.inner.read().indices.len()
     }
 
@@ -327,15 +407,15 @@ impl hopr_api::graph::NetworkGraphView for ChannelGraph {
         let (Some(src_idx), Some(dest_idx)) = (inner.indices.get_by_left(src), inner.indices.get_by_left(dest)) else {
             return false;
         };
-        inner.graph.contains_edge(*src_idx, *dest_idx)
+        inner.find_edge(*src_idx, *dest_idx).is_some()
     }
 
     fn edge(&self, src: &Self::NodeId, dest: &Self::NodeId) -> Option<Self::Observed> {
         let inner = self.inner.read();
         let src_idx = inner.indices.get_by_left(src)?;
         let dest_idx = inner.indices.get_by_left(dest)?;
-        let edge_idx = inner.graph.find_edge(*src_idx, *dest_idx)?;
-        inner.graph.edge_weight(edge_idx).copied()
+        let edge_idx = inner.find_edge(*src_idx, *dest_idx)?;
+        inner.edge_weight(edge_idx).copied()
     }
 
     fn identity(&self) -> &OffchainPublicKey {
@@ -368,39 +448,16 @@ impl hopr_api::graph::NetworkGraphWrite for ChannelGraph {
         }
     }
 
-    /// Removes a node, retiring its slot rather than freeing it.
+    /// Removes a node and all of its incident edges, releasing its slot claim.
     ///
-    /// A [`StableDiGraph`] keeps every other node's index where it is, but it also keeps a free
-    /// list, so a genuinely removed node's index is handed to the next node added. Both halves
-    /// matter here: a [`PathId`](hopr_api::types::internal::routing::PathId) names nodes by slot,
-    /// and SURB telemetry resolves slots when a round-trip is minted but reports them an interval
-    /// later. A slot that came to mean a different node in between would credit edges the
-    /// round-trip never traversed, and would look entirely ordinary while doing it -- the legs
-    /// would join and the edges would exist.
-    ///
-    /// So the node is emptied instead of deleted: every incident edge goes, and it is dropped from
-    /// the key mapping, which is what every lookup and every traversal reads. What is left behind
-    /// is an isolated, unreachable vertex whose only job is to hold its index out of circulation.
-    /// A stale id that lands on it finds no edges and the report is discarded, which is the correct
-    /// outcome for evidence about a node that is gone.
+    /// [`PathId`](hopr_api::types::internal::routing::PathId) slots are key-derived
+    /// (`path_id::encode`), not petgraph indices, so removing the vertex cannot cause slot
+    /// aliasing when petgraph reuses the vacated `NodeIndex`.
     fn remove_node(&self, key: &OffchainPublicKey) {
         let mut inner = self.inner.write();
         if let Some((_, idx)) = inner.indices.remove_by_left(key) {
             inner.release_slot(key, idx);
-            let incident: Vec<_> = {
-                use petgraph::visit::EdgeRef;
-
-                inner
-                    .graph
-                    .edges_directed(idx, petgraph::Direction::Outgoing)
-                    .chain(inner.graph.edges_directed(idx, petgraph::Direction::Incoming))
-                    .map(|e| e.id())
-                    .collect()
-            };
-
-            for edge in incident {
-                inner.graph.remove_edge(edge);
-            }
+            inner.remove_node_by_index(idx);
         }
     }
 
@@ -417,11 +474,11 @@ impl hopr_api::graph::NetworkGraphWrite for ChannelGraph {
             .copied()
             .ok_or(ChannelGraphError::PublicKeyNodeNotFound(*dest))?;
 
-        if inner.graph.find_edge(src_idx, dest_idx).is_none() {
-            inner.graph.add_edge(
+        if inner.find_edge(src_idx, dest_idx).is_none() {
+            inner.add_edge_with_weight(
                 src_idx,
                 dest_idx,
-                Observations::with_loopback_params(self.starvation, self.loopback_window),
+                Observations::with_params(self.starvation, self.loopback_window, self.latency),
             );
         }
 
@@ -433,9 +490,8 @@ impl hopr_api::graph::NetworkGraphWrite for ChannelGraph {
         if let (Some(src_idx), Some(dest_idx)) = (
             inner.indices.get_by_left(src).copied(),
             inner.indices.get_by_left(dest).copied(),
-        ) && let Some(edge_idx) = inner.graph.find_edge(src_idx, dest_idx)
-        {
-            inner.graph.remove_edge(edge_idx);
+        ) {
+            inner.remove_edge_between(src_idx, dest_idx);
         }
     }
 
@@ -471,15 +527,15 @@ impl hopr_api::graph::NetworkGraphWrite for ChannelGraph {
             idx
         };
 
-        let edge_idx = inner.graph.find_edge(src_idx, dest_idx).unwrap_or_else(|| {
-            inner.graph.add_edge(
+        let edge_idx = inner.find_edge(src_idx, dest_idx).unwrap_or_else(|| {
+            inner.add_edge_with_weight(
                 src_idx,
                 dest_idx,
-                Observations::with_loopback_params(self.starvation, self.loopback_window),
+                Observations::with_params(self.starvation, self.loopback_window, self.latency),
             )
         });
 
-        if let Some(weight) = inner.graph.edge_weight_mut(edge_idx) {
+        if let Some(weight) = inner.edge_weight_mut(edge_idx) {
             f(weight);
             tracing::trace!(%src, %dest, ?weight, "updated edge weight with an observation");
         }
@@ -499,7 +555,7 @@ impl hopr_api::graph::NetworkGraphConnectivity for ChannelGraph {
                 let (src_idx, dst_idx) = inner.graph.edge_endpoints(ei)?;
                 let src = inner.graph.node_weight(src_idx)?;
                 let dst = inner.graph.node_weight(dst_idx)?;
-                let obs = inner.graph.edge_weight(ei)?;
+                let obs = inner.edge_weight(ei)?;
                 Some((*src, *dst, *obs))
             })
             .collect()
@@ -527,7 +583,7 @@ impl hopr_api::graph::NetworkGraphConnectivity for ChannelGraph {
                 }
                 let src = inner.graph.node_weight(src_idx)?;
                 let dst = inner.graph.node_weight(dst_idx)?;
-                let obs = inner.graph.edge_weight(ei)?;
+                let obs = inner.edge_weight(ei)?;
                 Some((*src, *dst, *obs))
             })
             .collect()
@@ -1238,6 +1294,100 @@ mod tests {
 
         let edges = graph.connected_edges();
         assert_eq!(edges.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_latency_scoring_params_should_apply_to_graph_edges_and_validate() -> anyhow::Result<()> {
+        let me = pubkey_from(&SECRET_0);
+        let a = pubkey_from(&SECRET_1);
+        let b = pubkey_from(&SECRET_2);
+
+        // Validation rejects invalid latency parameters.
+        for bad in [
+            LatencyScoringParams {
+                half_score_ms: 0.0,
+                ..LatencyScoringParams::default()
+            },
+            LatencyScoringParams {
+                half_score_ms: f64::NAN,
+                ..LatencyScoringParams::default()
+            },
+            LatencyScoringParams {
+                unmeasured_latency_score: 1.5,
+                ..LatencyScoringParams::default()
+            },
+            LatencyScoringParams {
+                intermediate_latency_window: 0,
+                ..LatencyScoringParams::default()
+            },
+            LatencyScoringParams {
+                intermediate_latency_window: crate::MAX_INTERMEDIATE_LATENCY_WINDOW + 1,
+                ..LatencyScoringParams::default()
+            },
+        ] {
+            let cfg = ChannelGraphConfig {
+                latency: bad,
+                ..ChannelGraphConfig::default()
+            };
+            assert!(
+                ChannelGraph::with_config(me, cfg).is_err(),
+                "invalid latency params must be rejected: {bad:?}"
+            );
+        }
+
+        // Custom parameters drive half-score, unmeasured score, and window size.
+        let cfg = ChannelGraphConfig {
+            latency: LatencyScoringParams {
+                half_score_ms: 50.0,
+                unmeasured_latency_score: 0.3,
+                intermediate_latency_window: 2,
+            },
+            ..ChannelGraphConfig::default()
+        };
+        let graph = ChannelGraph::with_config(me, cfg).map_err(anyhow::Error::msg)?;
+
+        // 1. Half-score at 50 ms gives 0.5 on a 100%-successful immediate probe.
+        graph.upsert_edge(&me, &a, |obs| {
+            obs.record(EdgeWeightType::Immediate(Ok(std::time::Duration::from_millis(50))));
+        });
+        let imm_score = graph.edge(&me, &a).and_then(|o| o.score()).unwrap();
+        assert!(
+            (imm_score - 0.5).abs() < 1e-9,
+            "expected 0.5 at half_score_ms, got {imm_score}"
+        );
+
+        // 2. Unmeasured intermediate SURB-only edge uses configured unmeasured_latency_score (0.3).
+        graph.upsert_edge(&a, &b, |obs| {
+            obs.record(EdgeWeightType::SurbRoundTrips {
+                expected: 10,
+                observed: 10,
+            });
+        });
+        let surb_score = graph.edge(&a, &b).and_then(|o| o.score()).unwrap();
+        assert!(
+            (surb_score - 0.3).abs() < 1e-9,
+            "expected configured unmeasured_latency_score=0.3, got {surb_score}"
+        );
+
+        // 3. Sliding minimum window of size 2 evicts the 10 ms sample after two 80 ms samples.
+        graph.upsert_edge(&b, &a, |obs| {
+            obs.record(EdgeWeightType::Intermediate(Ok(std::time::Duration::from_millis(10))));
+            obs.record(EdgeWeightType::Intermediate(Ok(std::time::Duration::from_millis(80))));
+        });
+        let min_while_retained = graph
+            .edge(&b, &a)
+            .and_then(|o| o.intermediate_qos().and_then(|q| q.average_latency()));
+        assert_eq!(min_while_retained, Some(std::time::Duration::from_millis(10)));
+
+        graph.upsert_edge(&b, &a, |obs| {
+            obs.record(EdgeWeightType::Intermediate(Ok(std::time::Duration::from_millis(80))));
+        });
+        let min_after_eviction = graph
+            .edge(&b, &a)
+            .and_then(|o| o.intermediate_qos().and_then(|q| q.average_latency()));
+        assert_eq!(min_after_eviction, Some(std::time::Duration::from_millis(80)));
+
         Ok(())
     }
 }

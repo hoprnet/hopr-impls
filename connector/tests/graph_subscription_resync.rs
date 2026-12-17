@@ -236,6 +236,16 @@ impl<T: BlokliSubscriptionClient + Send + Sync> BlokliSubscriptionClient for Scr
         self.inner.subscribe_ticket_params()
     }
 
+    fn subscribe_safe_hopr_approval(
+        &self,
+        safe_address: blokli_client::api::ChainAddress,
+    ) -> Result<
+        impl futures::Stream<Item = Result<types::SafeHoprApproval, BlokliClientError>> + Send + 'static,
+        BlokliClientError,
+    > {
+        self.inner.subscribe_safe_hopr_approval(safe_address)
+    }
+
     fn subscribe_health(
         &self,
     ) -> Result<impl futures::Stream<Item = Result<types::ReadinessState, BlokliClientError>> + Send, BlokliClientError>
