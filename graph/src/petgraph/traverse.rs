@@ -409,7 +409,7 @@ impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
                 found = find_paths(
                     &inner,
                     *start,
-                    &end,
+                    TargetSet::Single(end_idx),
                     ExclusionFilter::default(),
                     None,
                     length,
@@ -570,7 +570,7 @@ impl hopr_api::graph::NetworkGraphTraverse for ChannelGraph {
                 found = find_paths(
                     &inner,
                     *start,
-                    &destinations,
+                    TargetSet::AnyExcept(*start),
                     ExclusionFilter::default(),
                     None,
                     length,
