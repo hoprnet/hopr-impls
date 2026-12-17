@@ -151,6 +151,7 @@ pub mod tests {
     use hopr_api::chain::HoprBalance;
 
     use crate::{
+        TicketQueue,
         backend::{cached::ValueCachedQueue, memory},
         traits::tests::*,
     };

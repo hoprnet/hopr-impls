@@ -409,6 +409,7 @@ mod tests {
     }
 
     /// The stake read on the packet decode path must not wait for a slow ticket queue write.
+    #[cfg(feature = "manager")]
     #[test]
     fn ticket_factory_remaining_incoming_channel_stake_should_not_block_on_slow_push() -> anyhow::Result<()> {
         use std::{
