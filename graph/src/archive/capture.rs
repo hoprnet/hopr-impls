@@ -50,7 +50,10 @@ impl ChannelGraph {
         let picked: Vec<(NodeIndex, NodeIndex, Observations)> = inner
             .graph
             .edge_references()
-            .map(|edge| (edge.source(), edge.target(), *edge.weight()))
+            .filter_map(|edge| {
+                let obs = inner.edge_weight(edge.id())?;
+                Some((edge.source(), edge.target(), *obs))
+            })
             .collect();
         // The nodes the graph has, not its vertices: `remove_node` leaves an emptied vertex behind to hold its
         // slot, and a key that is added again gets a new vertex.
