@@ -10,7 +10,7 @@ use hopr_utils::statistics::ExponentialMovingAverage;
 pub const PROBE_SUCCESS_AVERAGING_WINDOW: usize = 5;
 
 /// A representation of a individual neighbor link measurement
-#[derive(Debug, Copy, Clone, Default, PartialEq)]
+#[derive(Debug, Copy, Clone, PartialEq)]
 pub struct TransportLinkMeasurement {
     /// `None` until a probe has succeeded. The average cannot express "no samples yet" on its own —
     /// an untouched EMA reads `0.0`, which is also a legitimate measured latency — so absence is
@@ -20,16 +20,27 @@ pub struct TransportLinkMeasurement {
     /// Recorded probe outcomes, successful or not. The EMA cannot express "no samples yet":
     /// an all-failed stream holds exactly `0.0`, the same as its initial value.
     samples: u64,
-    /// Latency curve parameters inherited from the graph's `ChannelGraphConfig`.
-    latency: LatencyScoringParams,
+    /// Latency curve half-score (ms) inherited from the graph's `ChannelGraphConfig`.
+    half_score_ms: f64,
+    /// Score for a link with delivery evidence but no timing, inherited from the graph's `ChannelGraphConfig`.
+    unmeasured_latency_score: f64,
+}
+
+impl Default for TransportLinkMeasurement {
+    fn default() -> Self {
+        Self::with_latency(LatencyScoringParams::default())
+    }
 }
 
 impl TransportLinkMeasurement {
     /// Creates an empty measurement stream using custom latency scoring parameters.
     pub(super) fn with_latency(latency: LatencyScoringParams) -> Self {
         Self {
-            latency,
-            ..Self::default()
+            latency_average: None,
+            probe_success_rate: ExponentialMovingAverage::default(),
+            samples: 0,
+            half_score_ms: latency.half_score_ms,
+            unmeasured_latency_score: latency.unmeasured_latency_score,
         }
     }
 
@@ -86,11 +97,18 @@ impl EdgeLinkObservable for TransportLinkMeasurement {
     /// `None` until a probe has been recorded; `Some(0.0)` once measured and found unusable.
     fn score(&self) -> Option<f64> {
         self.average_probe_rate().map(|rate| {
-            rate * self
-                .average_latency()
-                .map_or(self.latency.unmeasured_latency_score, |d| self.latency.latency_score(d))
+            rate * self.average_latency().map_or(self.unmeasured_latency_score, |d| {
+                latency_score_with_half(d, self.half_score_ms)
+            })
         })
     }
+}
+
+#[inline]
+pub(super) fn latency_score_with_half(latency: std::time::Duration, half_score_ms: f64) -> f64 {
+    let ms = latency.as_secs_f64() * 1000.0;
+    // `half / (half + ms)`: the `1 / (1 + ms / half)` form overflows to 0 for a tiny `half_score_ms`.
+    half_score_ms / (half_score_ms + ms.max(0.0))
 }
 
 /// Default half-score latency in milliseconds for the smooth continuous latency curve
@@ -171,23 +189,49 @@ impl LatencyScoringParams {
         }
         Ok(())
     }
+}
 
-    /// Maps a *measured* latency to its score multiplier in `(0, 1]`.
-    ///
-    /// Takes a `Duration` rather than an `Option` deliberately. What the absence of a latency costs
-    /// is the caller's decision: an edge with delivery evidence but no timing falls back to immediate
-    /// latency or `unmeasured_latency_score`.
-    pub(super) fn latency_score(&self, latency: std::time::Duration) -> f64 {
-        let ms = latency.as_secs_f64() * 1000.0;
-        // `half / (half + ms)`: the `1 / (1 + ms / half)` form overflows to 0 for a tiny `half_score_ms`.
-        self.half_score_ms / (self.half_score_ms + ms.max(0.0))
+/// Compact per-edge copy of [`LatencyScoringParams`] keeping exact `f64` scalars with a `u8` window.
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub(super) struct CompactLatencyParams {
+    pub(super) half_score_ms: f64,
+    pub(super) unmeasured_latency_score: f64,
+    pub(super) intermediate_latency_window: u8,
+}
+
+impl From<LatencyScoringParams> for CompactLatencyParams {
+    fn from(p: LatencyScoringParams) -> Self {
+        Self {
+            half_score_ms: p.half_score_ms,
+            unmeasured_latency_score: p.unmeasured_latency_score,
+            intermediate_latency_window: p.intermediate_latency_window.clamp(1, MAX_INTERMEDIATE_LATENCY_WINDOW) as u8,
+        }
+    }
+}
+
+impl Default for CompactLatencyParams {
+    fn default() -> Self {
+        Self::from(LatencyScoringParams::default())
+    }
+}
+
+impl CompactLatencyParams {
+    pub(super) fn expand(self) -> LatencyScoringParams {
+        LatencyScoringParams {
+            half_score_ms: self.half_score_ms,
+            unmeasured_latency_score: self.unmeasured_latency_score,
+            intermediate_latency_window: usize::from(self.intermediate_latency_window),
+        }
     }
 }
 
 /// Fixed-capacity sliding window keeping the minimum residual latency of the last few loopback probes.
+///
+/// Stores milliseconds as `f32` (24-bit mantissa: sub-microsecond resolution up to 8 s, ~1 ms at
+/// 16,000 s) to halve the per-edge memory footprint while remaining fixed-size and `Copy`.
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub(super) struct MinLatencyWindow {
-    samples_ms: [f64; MAX_INTERMEDIATE_LATENCY_WINDOW],
+    samples_ms: [f32; MAX_INTERMEDIATE_LATENCY_WINDOW],
     window_len: u8,
     count: u8,
     next: u8,
@@ -209,9 +253,13 @@ impl MinLatencyWindow {
         }
     }
 
+    pub(super) fn window_len(&self) -> usize {
+        usize::from(self.window_len.max(1))
+    }
+
     pub(super) fn record(&mut self, latency: std::time::Duration) {
         let cap = self.window_len.max(1);
-        self.samples_ms[usize::from(self.next)] = latency.as_secs_f64() * 1000.0;
+        self.samples_ms[usize::from(self.next)] = (latency.as_secs_f64() * 1000.0) as f32;
         self.next = (self.next + 1) % cap;
         self.count = self.count.saturating_add(1).min(cap);
     }
@@ -223,10 +271,10 @@ impl MinLatencyWindow {
         let min_ms = self.samples_ms[..usize::from(self.count)]
             .iter()
             .copied()
-            .fold(f64::INFINITY, f64::min);
+            .fold(f32::INFINITY, f32::min);
         min_ms
             .is_finite()
-            .then(|| std::time::Duration::from_secs_f64(min_ms.max(0.0) / 1000.0))
+            .then(|| std::time::Duration::from_secs_f64(f64::from(min_ms.max(0.0)) / 1000.0))
     }
 }
 
@@ -241,7 +289,7 @@ mod tests {
             ..LatencyScoringParams::default()
         };
         assert!(params.validate().is_ok());
-        let score = params.latency_score(std::time::Duration::from_millis(10));
+        let score = latency_score_with_half(std::time::Duration::from_millis(10), params.half_score_ms);
         assert!(
             score > 0.0,
             "a representable score must not collapse to zero, got {score}"

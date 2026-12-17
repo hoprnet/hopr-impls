@@ -82,6 +82,11 @@ name    = "traverse_bench"
 
 [[bench]]
 harness           = false
+name              = "graph_ops_bench"
+required-features = ["petgraph"]
+
+[[bench]]
+harness           = false
 name              = "archive_bench"
 required-features = ["serde"]
 

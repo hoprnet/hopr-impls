@@ -97,9 +97,13 @@ impl StarvationParams {
 }
 
 /// One bucket of loopback outcomes over an edge, tagged with which bucket of time it is.
+///
+/// `slot` fits in `u32` (136+ years at the 1 s minimum bucket width). Counts are `u32`: a `u16` bucket
+/// saturates within one 5 minute bucket at about 220 loops per second, and neither halving nor dropping
+/// outcomes at saturation keeps the rate exact for every order of returns and timeouts.
 #[derive(Debug, Copy, Clone, Default, PartialEq)]
 struct LoopbackBucket {
-    slot: u64,
+    slot: u32,
     sent: u32,
     returned: u32,
 }
@@ -114,11 +118,13 @@ struct LoopbackBucket {
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub(super) struct LoopbackWindow {
     epoch: std::time::Instant,
-    /// Span of one bucket: the window over [`LOOPBACK_BUCKETS`].
-    pub(super) bucket_width: std::time::Duration,
+    /// Span of one bucket in nanoseconds: the window over [`LOOPBACK_BUCKETS`].
+    bucket_width_ns: u64,
     buckets: [LoopbackBucket; LOOPBACK_BUCKETS],
     /// Loops lost in a row since the latest one that came back.
     pub(super) lost_run: u32,
+    /// `false` until at least one loopback has been recorded; lets `counts_at` short-circuit in O(1).
+    has_records: bool,
 }
 
 impl LoopbackWindow {
@@ -128,14 +134,21 @@ impl LoopbackWindow {
 
     /// A window that counts outcomes for `window` instead of [`LOOPBACK_WINDOW`].
     ///
-    /// `window` must pass [`validate_loopback_window`], or the bucket width is zero.
+    /// `window` must pass [`validate_loopback_window`], or the bucket width is clamped to 1 ns.
     pub(super) fn with_window(epoch: std::time::Instant, window: std::time::Duration) -> Self {
+        let width = window / LOOPBACK_BUCKETS as u32;
         Self {
             epoch,
-            bucket_width: window / LOOPBACK_BUCKETS as u32,
+            bucket_width_ns: u64::try_from(width.as_nanos()).unwrap_or(u64::MAX).max(1),
             buckets: [LoopbackBucket::default(); LOOPBACK_BUCKETS],
             lost_run: 0,
+            has_records: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn bucket_width(&self) -> std::time::Duration {
+        std::time::Duration::from_nanos(self.bucket_width_ns)
     }
 
     /// Whether the loops lost in a row since the latest one that came back are more than the edge's return
@@ -155,14 +168,20 @@ impl LoopbackWindow {
         (1.0 - rate).powi(run) < LOST_RUN_SIGNIFICANCE
     }
 
-    fn slot_of(&self, now: std::time::Instant) -> u64 {
-        let slot = now.saturating_duration_since(self.epoch).as_nanos() / self.bucket_width.as_nanos();
-        u64::try_from(slot).unwrap_or(u64::MAX)
+    fn slot_of(&self, now: std::time::Instant) -> u32 {
+        let elapsed_ns = now.saturating_duration_since(self.epoch).as_nanos();
+        let slot = if elapsed_ns <= u64::MAX as u128 {
+            (elapsed_ns as u64) / self.bucket_width_ns
+        } else {
+            u64::try_from(elapsed_ns / u128::from(self.bucket_width_ns)).unwrap_or(u64::MAX)
+        };
+        u32::try_from(slot).unwrap_or(u32::MAX)
     }
 
     pub(super) fn record_at(&mut self, returned: bool, now: std::time::Instant) {
+        self.has_records = true;
         let slot = self.slot_of(now);
-        let bucket = &mut self.buckets[(slot % LOOPBACK_BUCKETS as u64) as usize];
+        let bucket = &mut self.buckets[(slot as usize) % LOOPBACK_BUCKETS];
         // The bucket belongs to an earlier lap of the ring: its outcomes are out of the window.
         if bucket.slot != slot {
             *bucket = LoopbackBucket {
@@ -170,6 +189,7 @@ impl LoopbackWindow {
                 ..LoopbackBucket::default()
             };
         }
+        // u32 holds over 4 billion loops per bucket, beyond what a loop generator can send in one.
         bucket.sent = bucket.sent.saturating_add(1);
         if returned {
             bucket.returned = bucket.returned.saturating_add(1);
@@ -179,11 +199,15 @@ impl LoopbackWindow {
 
     /// Loops that crossed the edge in the window, and how many of them returned.
     fn counts_at(&self, now: std::time::Instant) -> (u32, u32) {
-        let current = self.slot_of(now);
+        if !self.has_records {
+            return (0, 0);
+        }
+        let current = u64::from(self.slot_of(now));
         self.buckets
             .iter()
             .filter(|bucket| {
-                bucket.sent > 0 && bucket.slot <= current && bucket.slot + LOOPBACK_BUCKETS as u64 > current
+                let slot = u64::from(bucket.slot);
+                bucket.sent > 0 && slot <= current && slot + LOOPBACK_BUCKETS as u64 > current
             })
             .fold((0u32, 0u32), |(sent, returned), bucket| {
                 (
@@ -216,10 +240,67 @@ impl LoopbackWindow {
     /// Start of the bucket `ahead` buckets after the one holding `now`: the instants at which the
     /// oldest bucket in the window expires.
     pub(super) fn slot_start_at(&self, now: std::time::Instant, ahead: u64) -> Option<std::time::Instant> {
-        let slot = self.slot_of(now).saturating_add(ahead);
-        let nanos = u128::from(slot).saturating_mul(self.bucket_width.as_nanos());
+        let slot = u64::from(self.slot_of(now)).saturating_add(ahead);
+        let nanos = u128::from(slot).saturating_mul(u128::from(self.bucket_width_ns));
         let secs = u64::try_from(nanos / 1_000_000_000).ok()?;
         self.epoch
             .checked_add(std::time::Duration::new(secs, (nanos % 1_000_000_000) as u32))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saturated_bucket_should_keep_its_return_rate() {
+        let now = std::time::Instant::now();
+        let mut window = LoopbackWindow::new(now);
+        let params = StarvationParams::default();
+
+        // 6,800 returns in 70,000 outcomes is 9.71%, below the 10% threshold, all within one bucket.
+        let (total, returns) = (70_000u32, 6_800u32);
+        for i in 0..total {
+            window.record_at((i + 1) * returns / total > i * returns / total, now);
+        }
+
+        let rate = window.rate_at(now).expect("loops were recorded");
+        assert!((rate - 0.0971).abs() < 0.005, "rate drifted to {rate}");
+        assert_eq!(window.delivers_at(now, params), Some(false));
+    }
+
+    /// Records `timeouts` lost loops and `returns` returned ones in one bucket, in the given order.
+    fn record_ordered(
+        window: &mut LoopbackWindow,
+        now: std::time::Instant,
+        timeouts: u32,
+        returns: u32,
+        returns_first: bool,
+    ) {
+        let (first, second) = if returns_first { (true, false) } else { (false, true) };
+        let (n_first, n_second) = if returns_first {
+            (returns, timeouts)
+        } else {
+            (timeouts, returns)
+        };
+        (0..n_first).for_each(|_| window.record_at(first, now));
+        (0..n_second).for_each(|_| window.record_at(second, now));
+    }
+
+    #[test]
+    fn saturated_bucket_should_weigh_later_outcomes_like_earlier_ones() {
+        let params = StarvationParams::default();
+        for (returns_first, name) in [(false, "timeouts then returns"), (true, "returns then timeouts")] {
+            let now = std::time::Instant::now();
+            let mut window = LoopbackWindow::with_window(now, MAX_LOOPBACK_WINDOW);
+            // 5,000 returns in 70,535 outcomes is 7.09%, below the 10% threshold.
+            record_ordered(&mut window, now, 65_535, 5_000, returns_first);
+            let rate = window.rate_at(now).expect("loops were recorded");
+            assert!(
+                (rate - 5_000.0 / 70_535.0).abs() < 0.001,
+                "{name}: rate drifted to {rate}"
+            );
+            assert_eq!(window.delivers_at(now, params), Some(false), "{name}");
+        }
     }
 }
