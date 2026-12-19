@@ -12,11 +12,11 @@ use hopr_api::{
         EdgeImmediateProtocolObservable, EdgeLinkObservable, EdgeTransportTelemetry, ForwardAndReturnPath,
         MeasurableEdge, MeasurablePath, MeasurablePeer, NetworkGraphUpdate, NetworkGraphView, NetworkGraphWrite,
         SurbTelemetry,
-        traits::{EdgeObservableRead, EdgeObservableWrite, EdgeWeightType},
+        traits::{Balance, EdgeObservableRead, EdgeObservableWrite, EdgeProtocolObservable, EdgeWeightType},
     },
     types::crypto::prelude::{Keypair, OffchainKeypair},
 };
-use hopr_network_graph::{DEFAULT_MIN_ACK_RATE, Observations};
+use hopr_network_graph::{DEFAULT_MIN_ACK_RATE, DEFAULT_MIN_LOOPBACKS_FOR_RATE, Observations};
 
 #[derive(Clone)]
 struct Neighbor;
@@ -278,6 +278,66 @@ fn immediate_score_should_agree_with_relay_starvation() -> anyhow::Result<()> {
         imm.score(),
         Some(0.0),
         "immediate score must agree with starvation instead of reporting healthy ping score"
+    );
+    Ok(())
+}
+
+// ── G6b: A channel-less peer reads identically to a funded, measured-dead one ─
+//
+// hopr-impls#173: a node with no outgoing channel to a peer cannot route a loop through it, so
+// every loopback attempt times out regardless of how well the peer actually answers pings. G6
+// above pins that a measured-dead relay's immediate score agrees with starvation; this pins the
+// sharper claim the issue raises directly, by comparison rather than by asserting one scenario in
+// isolation — there is currently no accessor on `Observations` that reads any differently between
+// "this peer never had a channel to route a loop through" and "this peer had a funded channel the
+// whole time and still failed every loop". A consumer deciding whether to open a first channel
+// (hopr-strategy#215) needs exactly that distinction and today cannot get it from any of the three
+// signals below.
+
+#[test]
+fn a_channel_less_peer_reads_identically_to_a_funded_measured_dead_one() -> anyhow::Result<()> {
+    let starve_with_balance = |balance: Option<u64>| {
+        let mut obs = Observations::default();
+        obs.record(EdgeWeightType::Connected(true));
+        obs.record(EdgeWeightType::Immediate(Ok(Duration::from_millis(20))));
+        if let Some(balance) = balance {
+            obs.record(EdgeWeightType::Balance(Some(Balance::from(balance))));
+        }
+        for _ in 0..DEFAULT_MIN_LOOPBACKS_FOR_RATE {
+            obs.record(EdgeWeightType::Intermediate(Err(())));
+        }
+        obs
+    };
+
+    let never_had_a_channel = starve_with_balance(None);
+    let had_a_funded_channel = starve_with_balance(Some(100_000));
+
+    assert_eq!(
+        never_had_a_channel.intermediate_qos().and_then(|q| q.balance()),
+        None,
+        "precondition: no channel was ever recorded"
+    );
+    assert_eq!(
+        had_a_funded_channel.intermediate_qos().and_then(|q| q.balance()),
+        Some(Balance::from(100_000u64)),
+        "precondition: a funded channel was recorded"
+    );
+
+    assert_eq!(
+        never_had_a_channel.score(),
+        had_a_funded_channel.score(),
+        "a channel-less peer's combined score must not read any differently from a funded, measured-dead one"
+    );
+    assert_eq!(
+        never_had_a_channel.immediate_qos().and_then(|q| q.score()),
+        had_a_funded_channel.immediate_qos().and_then(|q| q.score()),
+        "nor does the direct ping stream's own score — there is nothing left to read 'pings are healthy, the loop \
+         just never had a channel to route through' from"
+    );
+    assert_eq!(
+        never_had_a_channel.immediate_qos().and_then(|q| q.average_latency()),
+        had_a_funded_channel.immediate_qos().and_then(|q| q.average_latency()),
+        "nor the ping latency"
     );
     Ok(())
 }

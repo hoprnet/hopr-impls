@@ -63,6 +63,9 @@ and SURB round-trips). Serves bounded path queries for data routing (`simple_pat
   - Loopback RTT underflow survival credit, 99%-lossy boiling-frog SURB guard, `immediate.score()` starvation agreement, exact starvation
     expiry non-extension, ACK empty-report and burst-then-silence demotion, malformed SURB trailing padding rejection, and node-churn slot
     isolation (`graph/tests/adversarial.rs`, `graph/src/weight/mod.rs`).
+  - A channel-less peer's ping score reading identically to a funded, measured-dead relay's (hopr-impls#173), and a SURB collapse with no
+    returning loopback recovering only once every bucket, good and bad alike, ages out of the window, bounded against a credited loopback's
+    immediate recovery over the same scenario (`graph/tests/adversarial.rs`, `graph/src/weight/mod.rs`).
 
 ```mermaid
 stateDiagram-v2
