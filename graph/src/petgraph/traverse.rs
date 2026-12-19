@@ -2296,4 +2296,62 @@ mod tests {
         assert_eq!(query["length"], "1");
         assert_eq!(query["take_count"], "Some(1)");
     }
+
+    #[test]
+    fn unconfirmed_collapsed_peers_returns_deduped_anomalous_peers_only() {
+        let me = pubkey_from(&SECRET_0);
+        let clean = pubkey_from(&SECRET_1);
+        let anomalous = pubkey_from(&SECRET_2);
+        let multi_edge_anomalous = pubkey_from(&SECRET_3);
+        let second_source = pubkey_from(&SECRET_4);
+
+        let graph = ChannelGraph::new(me);
+        for node in [clean, anomalous, multi_edge_anomalous, second_source] {
+            graph.add_node(node);
+        }
+
+        // Clean peer: healthy SURB delivery, no anomaly.
+        graph.upsert_edge(&me, &clean, |obs| {
+            obs.record(EdgeWeightType::SurbRoundTrips {
+                expected: 10,
+                observed: 10,
+            });
+        });
+
+        // One anomalous edge.
+        graph.upsert_edge(&me, &anomalous, |obs| {
+            obs.record(EdgeWeightType::SurbRoundTrips {
+                expected: 10,
+                observed: 0,
+            });
+        });
+
+        // Two anomalous edges into the same peer, from different sources: must be reported once.
+        graph.upsert_edge(&me, &multi_edge_anomalous, |obs| {
+            obs.record(EdgeWeightType::SurbRoundTrips {
+                expected: 10,
+                observed: 0,
+            });
+        });
+        graph.upsert_edge(&second_source, &multi_edge_anomalous, |obs| {
+            obs.record(EdgeWeightType::SurbRoundTrips {
+                expected: 10,
+                observed: 0,
+            });
+        });
+
+        let peers = graph.unconfirmed_collapsed_peers();
+        let found: HashSet<_> = peers.iter().copied().collect();
+
+        assert_eq!(
+            found,
+            HashSet::from([anomalous, multi_edge_anomalous]),
+            "must include exactly the anomalous peers and exclude the clean one"
+        );
+        assert_eq!(
+            peers.len(),
+            2,
+            "multi_edge_anomalous's two anomalous edges must collapse to a single entry"
+        );
+    }
 }
