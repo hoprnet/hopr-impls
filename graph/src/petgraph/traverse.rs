@@ -646,6 +646,11 @@ pub trait FocusedLoopback {
     /// anomaly -- a live collapse or severely degraded delivery
     /// ([`TransportIntermediates::has_surb_anomaly`](crate::weight::TransportIntermediates::has_surb_anomaly)) -- deduped.
     ///
+    /// The peer attributed to an anomalous edge is its destination, except for an edge closing
+    /// into `me` (a SURB round-trip report stamps every edge of the loop it crossed, closing
+    /// edge included), where the source is used instead: `me` is never a loopback target, but the
+    /// closing relay is exactly the peer a forced loopback would confirm.
+    ///
     /// Lets a caller force a confirming loopback through a relay that stopped getting real
     /// traffic once its edge was scored down, instead of waiting indefinitely for one.
     ///
@@ -955,6 +960,7 @@ impl FocusedLoopback for ChannelGraph {
 
     fn surb_anomalous_peers(&self) -> Vec<OffchainPublicKey> {
         let inner = self.inner.read();
+        let me_idx = inner.indices.get_by_left(&self.me).copied();
         let mut peers = HashSet::new();
         for edge_idx in inner.graph.edge_indices() {
             let has_anomaly = inner
@@ -964,13 +970,18 @@ impl FocusedLoopback for ChannelGraph {
             if !has_anomaly {
                 continue;
             }
+            let Some((src_idx, dst_idx)) = inner.graph.edge_endpoints(edge_idx) else {
+                continue;
+            };
             // A SURB round-trip report stamps every edge of the loop that carried it, closing
             // edge included (`record_edge`'s `Surb` branch), so the closing `last relay -> me`
             // edge goes anomalous along with the rest of a collapsed loop. `me` is never a
-            // loopback target, so it must not appear in this list however it got here.
-            if let Some((_, dst_idx)) = inner.graph.edge_endpoints(edge_idx)
-                && let Some(&peer) = inner.graph.node_weight(dst_idx)
-                && peer != self.me
+            // loopback target, so the closing relay (the edge's source) is attributed instead of
+            // `me`; every other edge keeps its destination, same as `set_node_health`'s "an
+            // edge's weight judges its destination" convention.
+            let peer_idx = if Some(dst_idx) == me_idx { src_idx } else { dst_idx };
+            if Some(peer_idx) != me_idx
+                && let Some(&peer) = inner.graph.node_weight(peer_idx)
             {
                 peers.insert(peer);
             }
@@ -2419,17 +2430,16 @@ mod tests {
     }
 
     #[test]
-    fn surb_anomalous_peers_excludes_me_even_via_the_closing_edge() {
-        // me -> a -> b -> me: only the closing edge (b -> me) goes anomalous, the way a real
-        // collapsed loop's SURB round-trip report stamps every edge it crosses, closing edge
-        // included (`record_edge`'s `Surb` branch). `me` must never come back as a peer to
-        // force a loopback through.
+    fn surb_anomalous_peers_attributes_a_closing_edge_to_its_relay_not_me() {
+        // Only the closing edge (b -> me) goes anomalous, the way a real collapsed loop's SURB
+        // round-trip report stamps every edge it crosses, closing edge included (`record_edge`'s
+        // `Surb` branch). `me` must never come back as a peer to force a loopback through -- but
+        // `b`, the relay that closed the loop, is exactly who a forced loopback should target,
+        // and must still be reported.
         let me = pubkey_from(&SECRET_0);
-        let a = pubkey_from(&SECRET_1);
-        let b = pubkey_from(&SECRET_2);
+        let b = pubkey_from(&SECRET_1);
 
         let graph = ChannelGraph::new(me);
-        graph.add_node(a);
         graph.add_node(b);
         graph.upsert_edge(&b, &me, |obs| {
             obs.record(EdgeWeightType::SurbRoundTrips {
@@ -2438,9 +2448,10 @@ mod tests {
             });
         });
 
-        assert!(
-            !graph.surb_anomalous_peers().contains(&me),
-            "me must never appear as a peer needing a forced loopback"
+        assert_eq!(
+            graph.surb_anomalous_peers(),
+            vec![b],
+            "the closing edge's relay must be reported in place of me"
         );
     }
 
