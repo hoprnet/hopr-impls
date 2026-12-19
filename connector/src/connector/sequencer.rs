@@ -18,6 +18,7 @@ use hopr_api::{
 use tracing::Instrument;
 
 use crate::{
+    connector::write_health::{Admission, WriteHealth},
     errors::{self, ConnectorError},
     metrics::{
         PHASE_SUBMIT, PHASE_TRACK, QueueDepth, elapsed_seconds, record_caller_abandoned, record_nonce,
@@ -26,12 +27,14 @@ use crate::{
     utils::model_to_chain_info,
 };
 
-/// A queued chain write: the request, an optional signer, its operation label and the result notifier.
+/// A queued chain write: the request, an optional signer, its operation label, the result notifier,
+/// and the write-health admission it was granted when enqueued.
 type TxRequest<T> = (
     T,
     Option<ChainKeypair>,
     &'static str,
     futures::channel::oneshot::Sender<errors::Result<blokli_client::api::TxId>>,
+    Admission,
 );
 
 /// Takes care of sequencing transactions, nonce management, and submitting the transactions to the blockchain in-order.
@@ -44,6 +47,7 @@ pub struct TransactionSequencer<C, R> {
     current_nonce: moka::sync::Cache<Address, std::sync::Arc<AtomicU64>>,
     own_signer: Address,
     queue_depth: std::sync::Arc<QueueDepth>,
+    write_health: std::sync::Arc<WriteHealth>,
 }
 
 const TX_QUEUE_CAPACITY: usize = 2048;
@@ -103,7 +107,12 @@ where
     C: BlokliQueryClient + BlokliTransactionClient + Send + Sync + 'static,
     R: SignableTransaction + Clone + Send + Sync + 'static,
 {
-    pub fn new(signer: ChainKeypair, client: std::sync::Arc<C>, nonce_gap_tolerance: Duration) -> Self {
+    pub(crate) fn new(
+        signer: ChainKeypair,
+        client: std::sync::Arc<C>,
+        nonce_gap_tolerance: Duration,
+        write_health: std::sync::Arc<WriteHealth>,
+    ) -> Self {
         tracing::debug!(signer = %signer.public().to_address(), "starting transaction sequencer");
 
         let client_clone = client.clone();
@@ -138,11 +147,18 @@ where
         let node_address = signer.public().to_address();
         let queue_depth = std::sync::Arc::new(QueueDepth::default());
         let dequeued = queue_depth.clone();
+        let queue_health = write_health.clone();
 
         hopr_utils::runtime::prelude::spawn(
             receiver
                 .for_each(
-                    move |(tx, tx_signer, operation, notifier): (R, Option<ChainKeypair>, &'static str, _)| {
+                    move |(tx, tx_signer, operation, notifier, admission): (
+                        R,
+                        Option<ChainKeypair>,
+                        &'static str,
+                        _,
+                        Admission,
+                    )| {
                         dequeued.dequeued();
                         let submit_started = Instant::now();
                         let client = client_clone.clone();
@@ -151,11 +167,22 @@ where
                         let current_nonce = current_nonce.clone();
                         let nonce_gaps = nonce_gaps.clone();
                         let issued_tx_ids = issued_tx_ids.clone();
+                        let write_health = queue_health.clone();
                         async move {
                             // The nonce counter the submission selected its nonce from, set once it is read
                             let mut selected_nonce = None;
                             // Outer `Err`: the transaction never reached Blokli, inner: Blokli's outcome
                             let submission = async {
+                                // Admission was checked once when this write was enqueued, which can be long
+                                // before it reaches the front of this queue. A write with no reservation of
+                                // its own must not go out while the path is currently stalled or recovering;
+                                // one that holds the probe reservation is exactly the write allowed to,
+                                // regardless. Checked again immediately before each signing attempt below:
+                                // this one only avoids the gas and nonce reads when already obviously held
+                                // back.
+                                if held_back(&write_health, admission) {
+                                    return Err(write_path_held_back_error());
+                                }
                                 let (chain_id, gas_estimation) = read_gas_estimation(client.as_ref()).await?;
 
                                 let pending = client
@@ -181,7 +208,16 @@ where
                                         let tx = tx.clone();
                                         let client = &client;
                                         let signer = &signer;
+                                        let write_health = &write_health;
                                         async move {
+                                            // The gas or nonce read above, or an earlier attempt's retry
+                                            // delay, can itself take long enough to straddle a stall that
+                                            // started, or a recovery that ended, after the check above ran.
+                                            // Every attempt, including a retry, is rechecked right before it
+                                            // signs.
+                                            if held_back(write_health, admission) {
+                                                return Err(write_path_held_back_error());
+                                            }
                                             let tx = tx
                                                 .sign_and_encode_to_eip2718(
                                                     nonce,
@@ -241,6 +277,14 @@ where
                             }
 
                             let outcome = submit_outcome(&submission, deduplicated);
+                            if submission_counts_as_unanswered(outcome) {
+                                write_health.record_unanswered(admission);
+                            } else if submission_is_terminal(outcome) {
+                                // An accepted or deduplicated submission goes on to tracking, which
+                                // resolves a probe slot later; every other outcome is terminal here, so
+                                // a probe held for it must be released now.
+                                write_health.release_probe(admission);
+                            }
                             // Only a submission that reached Blokli has a submit duration worth reporting.
                             let submitted_in = matches!(submission, Ok(Ok(_)))
                                 .then(|| elapsed_seconds(submit_started, Instant::now()));
@@ -274,6 +318,7 @@ where
             current_nonce: current_nonce_handle,
             own_signer: signer_addr_own,
             queue_depth,
+            write_health,
         }
     }
 }
@@ -511,8 +556,53 @@ fn submit_outcome(
         Ok(Ok(_)) => "accepted",
         Ok(Err(error)) if error.is_refused_before_broadcast() => "refused_before_broadcast",
         Ok(Err(error)) if error.refusal_code().is_some() => "rpc_rejected",
+        // The explicit `Ok(...)` wrap around `submit_and_track_transaction` in the submit closure
+        // means a connection failure from that call lands here, in the inner `Err`, rather than in
+        // the outer one above. Without this check it would be indistinguishable from an actual
+        // submit-phase timeout or 5xx that did reach Blokli.
+        Ok(Err(error)) if error.is_transport_error() => "transport_error",
         Ok(Err(_)) => "unknown",
     }
+}
+
+/// Whether a submission `outcome` that did not become a tracked transaction counts toward the
+/// write-health streak.
+///
+/// Only a tracked confirmation, revert, or failed validation clears the streak (see
+/// [`track_write_health`]), so nothing here ever answers it; the question is only whether it is
+/// neither (never reached Blokli's broadcast pipeline, or a recognized refusal from it or from
+/// Blokli's policy or read side before broadcast) or unanswered. One submission getting an RPC
+/// answer (`rpc_rejected`) says the broadcast pipeline is alive for that submission, not that the
+/// write path as a whole is healthy, and other writes can still be stuck in tracking at the same
+/// time, so it counts as neither; it is still terminal (see [`submission_is_terminal`]), which
+/// releases the probe slot it held without clearing the count. Only a submission Blokli could not
+/// resolve to an accept or a recognized refusal (`unknown`: a submit-phase timeout or a 5xx that did
+/// reach Blokli) counts as unanswered, or a Blokli whose submit endpoint keeps failing would stay
+/// `Ready` forever.
+fn submission_counts_as_unanswered(outcome: &str) -> bool {
+    outcome == "unknown"
+}
+
+/// Whether a submission `outcome` never becomes a tracked transaction, so a write-health probe held
+/// for it must be released at once instead of waiting for a track result that will never come.
+fn submission_is_terminal(outcome: &str) -> bool {
+    !matches!(outcome, "accepted" | "deduplicated")
+}
+
+/// Whether a write holding `admission` must be held back right now rather than signed and sent.
+///
+/// A write with no reservation of its own (`Admission::Clear`) must not go out while the path is
+/// stalled, nor during the gap between the hold ending and the one admitted probe resolving:
+/// `is_stalled` alone clears the instant the hold ends, before that probe's own outcome is known,
+/// so both checks are needed together. A write holding the probe reservation is exactly the one
+/// allowed to go out in either case.
+fn held_back(write_health: &WriteHealth, admission: Admission) -> bool {
+    (write_health.is_stalled() || write_health.has_outstanding_probe()) && matches!(admission, Admission::Clear)
+}
+
+/// The retryable error returned to a caller whose write was held back by [`held_back`].
+fn write_path_held_back_error() -> ConnectorError {
+    ConnectorError::InvalidState("the write path is probing after a stall; wait for the outstanding write to resolve")
 }
 
 /// Outcome of a chain write whose tracking failed.
@@ -534,6 +624,17 @@ fn track_failure_outcome(
         None if error.is_client_timeout() && waited >= deadline => "tracking_timeout",
         None => "transport_error",
     }
+}
+
+/// Whether a failed tracking `outcome` (from [`track_failure_outcome`]) is Blokli's conclusive
+/// answer about the write, so the write-health streak should clear.
+///
+/// A revert or a failed validation is conclusive. A submission that reached Blokli but failed to
+/// land (`submission_failed`) can still get mined, so it is unanswered the same as a timeout or a
+/// transport fault; matched explicitly, with every other outcome unanswered by default, so an
+/// outcome this match does not yet know about cannot silently clear the count.
+fn track_write_health(outcome: &str) -> bool {
+    matches!(outcome, "reverted" | "validation_failed")
 }
 
 /// Outcome of a chain write that confirmed.
@@ -579,13 +680,17 @@ where
     /// Adds the transaction to the [`TransactionSequencer`] queue.
     ///
     /// The `timeout_until_finalized` is a total time until the TX is submitted and either confirmed or rejected.
-    /// The `operation` is the metric label of the write, such as `open_channel`.
+    /// The `operation` is the metric label of the write, such as `open_channel`. The `admission` is the
+    /// caller's own write-health [`Admission`] from `try_admit`, carried along so whichever phase
+    /// settles this write's outcome can resolve or release the exact reservation it holds, not a
+    /// different write's.
     pub async fn enqueue_transaction(
         &self,
         transaction: R,
         timeout_until_finalized: std::time::Duration,
         custom_signer: Option<ChainKeypair>,
         operation: &'static str,
+        admission: Admission,
     ) -> errors::Result<impl Future<Output = errors::Result<blokli_client::api::types::Transaction>>> {
         let (notifier_tx, notifier_rx) = futures::channel::oneshot::channel();
         let signer_addr = custom_signer
@@ -594,18 +699,32 @@ where
         let current_nonce = self.current_nonce.clone();
 
         self.queue_depth.enqueued();
+        // Released if this call is cancelled before the request reaches the queue: nothing else would
+        // ever resolve or release the reservation this write holds in that case. Disarmed once the
+        // request is queued, handing responsibility for it to the worker and, past submission, to the
+        // guard below.
+        let pre_queue_guard = {
+            let write_health = self.write_health.clone();
+            AbandonGuard::new(move || write_health.release_probe(admission))
+        };
         self.sender
             .clone()
-            .send((transaction, custom_signer, operation, notifier_tx))
+            .send((transaction, custom_signer, operation, notifier_tx, admission))
             .await
             .map_err(|_| {
                 self.queue_depth.dequeued();
                 ConnectorError::InvalidState("transaction queue dropped")
             })?;
+        pre_queue_guard.complete();
 
         // Created before the future exists, so dropping it unpolled still counts the abandonment.
-        // The write is alive on chain in that case: counting a failure would misreport it.
-        let abandoned = AbandonGuard::new(move || record_caller_abandoned(operation));
+        // The write is alive on chain in that case: counting a failure would misreport it, but a
+        // probe slot it held must still be released, or it would lock out every later write.
+        let write_health = self.write_health.clone();
+        let abandoned = AbandonGuard::new(move || {
+            record_caller_abandoned(operation);
+            write_health.release_probe(admission);
+        });
         Ok(async move {
             let result = async {
                 let tx_id = notifier_rx
@@ -641,11 +760,15 @@ where
                         );
                         current_nonce.invalidate(&signer_addr);
                     }
-                    record_tx_outcome(
-                        operation,
-                        PHASE_TRACK,
-                        track_failure_outcome(error, waited, timeout_until_finalized),
-                    );
+                    let outcome = track_failure_outcome(error, waited, timeout_until_finalized);
+                    record_tx_outcome(operation, PHASE_TRACK, outcome);
+                    if track_write_health(outcome) {
+                        self.write_health.record_answered();
+                    } else {
+                        self.write_health.record_unanswered(admission);
+                    }
+                } else {
+                    self.write_health.record_answered();
                 }
                 record_tx_duration(
                     operation,
@@ -1052,6 +1175,136 @@ mod tests {
         assert_eq!("unknown", submit_outcome(&failed(ErrorKind::Timeout), false));
     }
 
+    #[test]
+    fn a_malformed_url_is_transport_error_but_an_unusable_response_is_unknown() {
+        // `submit_and_track_transaction` is wrapped in `Ok(...)` in the submit closure, so a failure
+        // from that specific call lands in the inner `Err`, not the outer one.
+        let url_error = "not a url"
+            .parse::<blokli_client::exports::Url>()
+            .expect_err("not a valid url");
+        let outcome = submit_outcome(&failed(ErrorKind::UrlParse(url_error)), false);
+        assert_eq!("transport_error", outcome, "never left the client");
+        assert!(!submission_counts_as_unanswered(outcome));
+
+        // A decoded-but-unusable or empty response means something answered, however unusable, so
+        // these stay `unknown` and count as unanswered rather than going neutral.
+        for kind in [ErrorKind::NoData, ErrorKind::ParseError] {
+            let description = format!("{kind:?}");
+            let outcome = submit_outcome(&failed(kind), false);
+            assert_eq!("unknown", outcome, "{description}");
+            assert!(submission_counts_as_unanswered(outcome), "{description}");
+        }
+
+        // An application-level Blokli error that isn't a recognized refusal did reach Blokli too, so
+        // it also stays `unknown` and counts as unanswered.
+        let unrecognized = submit_outcome(
+            &failed(ErrorKind::BlokliError {
+                kind: "internal error",
+                code: "SOME_NEW_CODE".into(),
+                message: "m".into(),
+            }),
+            false,
+        );
+        assert_eq!("unknown", unrecognized);
+        assert!(submission_counts_as_unanswered(unrecognized));
+    }
+
+    /// A plain-text 5xx response against the real client, exercising `is_transport_error` through
+    /// the actual HTTP error mapping instead of a synthetic `ErrorKind`: `blokli-client` never calls
+    /// `error_for_status`, so this decodes as `Serialization` with the status discarded, which must
+    /// stay `unknown`, not `transport_error`. A future change to that mapping would otherwise be
+    /// able to silently regress this without any test noticing.
+    #[tokio::test]
+    async fn a_plain_text_5xx_response_counts_as_unanswered_not_transport_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("can bind a local port");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("bound address").port();
+        let server = tokio::spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).expect("tokio listener");
+            let (mut socket, _) = listener.accept().await.expect("accepted a connection");
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let body = b"service unavailable";
+            let response = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("wrote the status line");
+            socket.write_all(body).await.expect("wrote the body");
+        });
+
+        let base_url = format!("http://127.0.0.1:{port}")
+            .parse::<blokli_client::exports::Url>()
+            .expect("valid url");
+        let client = blokli_client::BlokliClient::new(base_url, blokli_client::BlokliClientConfig::default());
+        let submission: errors::Result<errors::Result<blokli_client::api::TxId>> = Ok(client
+            .submit_and_track_transaction(&[0x02])
+            .await
+            .map_err(ConnectorError::from));
+        server.await.expect("server task");
+
+        let outcome = submit_outcome(&submission, false);
+        assert_eq!(
+            "unknown", outcome,
+            "a plain-text 5xx means something answered badly, not that nothing answered"
+        );
+        assert!(submission_counts_as_unanswered(outcome));
+    }
+
+    #[test]
+    fn only_tracking_clears_the_streak_a_submit_phase_rpc_rejection_only_releases_the_probe() {
+        let refused_before_broadcast = failed(ErrorKind::HoprActionRejected {
+            operation: "open_channel".into(),
+            reason: "not_allowed".into(),
+            message: "refused".into(),
+        });
+
+        assert!(
+            !submission_counts_as_unanswered(submit_outcome(&refused_before_broadcast, false)),
+            "Blokli's policy and read side keep working even while confirmations are stalled"
+        );
+        let rpc_rejected = submit_outcome(&rpc_refusal("NONCE_TOO_LOW"), false);
+        assert!(
+            !submission_counts_as_unanswered(rpc_rejected),
+            "one submission's RPC answer does not mean the write path as a whole is healthy"
+        );
+        assert!(
+            submission_is_terminal(rpc_rejected),
+            "still releases the probe slot it held, instead of waiting for a track result that never comes"
+        );
+        assert!(
+            !submission_counts_as_unanswered(submit_outcome(&Err(ConnectorError::ServerNotHealthy), false)),
+            "a gas or nonce read that failed never reached Blokli"
+        );
+        assert!(
+            !submission_counts_as_unanswered(submit_outcome(&Ok(Ok("tx-1".into())), false)),
+            "accepted, not yet confirmed"
+        );
+        assert!(
+            submission_counts_as_unanswered(submit_outcome(&failed(ErrorKind::Timeout), false)),
+            "a submit-phase timeout or 5xx resolved to neither an accept nor a recognized refusal"
+        );
+    }
+
+    #[test]
+    fn only_a_revert_or_a_failed_validation_clears_the_write_health_streak() {
+        for (kind, answered) in [
+            (TrackingErrorKind::Reverted, true),
+            (TrackingErrorKind::ValidationFailed, true),
+            (TrackingErrorKind::SubmissionFailed, false),
+            (TrackingErrorKind::Timeout, false),
+        ] {
+            let error = ConnectorError::ClientError(ErrorKind::TrackingError(kind).into());
+            let outcome = track_failure_outcome(&error, deadline(), deadline());
+            assert_eq!(answered, track_write_health(outcome), "{kind:?}");
+        }
+    }
+
     fn deadline() -> std::time::Duration {
         std::time::Duration::from_secs(60)
     }
@@ -1215,7 +1468,12 @@ mod tests {
             blokli_client::BlokliTestClient::new(blokli_client::BlokliTestState::default(), mutator)
                 .with_tx_simulation_delay(Duration::ZERO),
         );
-        let sequencer = TransactionSequencer::<_, NonceTx>::new(signer.clone(), client, Duration::from_hours(1));
+        let sequencer = TransactionSequencer::<_, NonceTx>::new(
+            signer.clone(),
+            client,
+            Duration::from_hours(1),
+            std::sync::Arc::new(WriteHealth::new(Default::default())),
+        );
         let wait = Duration::from_secs(10);
         let submitted_count = |count: usize| {
             let submitted = submitted.clone();
@@ -1232,14 +1490,14 @@ mod tests {
 
         // A takes nonce 0
         let _a = sequencer
-            .enqueue_transaction(NonceTx, wait, None, "test")
+            .enqueue_transaction(NonceTx, wait, None, "test", Admission::Clear)
             .await
             .unwrap();
         submitted_count(1).await;
 
         // B takes nonce 1 and stays in flight
         let _b = sequencer
-            .enqueue_transaction(NonceTx, wait, None, "test")
+            .enqueue_transaction(NonceTx, wait, None, "test", Admission::Clear)
             .await
             .unwrap();
         tokio::task::spawn_blocking(move || entered_rx.recv_timeout(wait))
@@ -1252,7 +1510,7 @@ mod tests {
 
         // C waits behind B, and B then succeeds
         let _c = sequencer
-            .enqueue_transaction(NonceTx, wait, None, "test")
+            .enqueue_transaction(NonceTx, wait, None, "test", Admission::Clear)
             .await
             .unwrap();
         release_tx.send(()).unwrap();
@@ -1263,5 +1521,54 @@ mod tests {
             *submitted.lock().unwrap(),
             "C is signed with the nonce of the chain's pending count, not with the one B used"
         );
+    }
+
+    #[tokio::test]
+    async fn a_write_admitted_before_a_stall_is_held_back_but_the_probe_still_goes_out() {
+        use crate::connector::write_health::WriteStallConfig;
+
+        let signer = ChainKeypair::random();
+        let client = std::sync::Arc::new(blokli_client::BlokliTestClient::new(
+            blokli_client::BlokliTestState::default(),
+            |_: &[u8], _: &mut blokli_client::BlokliTestState| Ok(()),
+        ));
+        let write_health = std::sync::Arc::new(WriteHealth::new(WriteStallConfig {
+            threshold: 1,
+            hold: Duration::from_secs(1), // the shortest the connector accepts
+        }));
+        let sequencer =
+            TransactionSequencer::<_, NonceTx>::new(signer, client, Duration::from_hours(1), write_health.clone());
+        let wait = Duration::from_secs(10);
+
+        // One unanswered write past the hold admits the probe.
+        write_health.record_unanswered(Admission::Clear);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let probe = write_health.try_admit().expect("admitted as the probe");
+        assert!(matches!(probe, Admission::Probing(_)));
+
+        // An unrelated write with no reservation of its own resolves unanswered right now, which
+        // would make `is_stalled()` true again without touching the probe's own reservation.
+        write_health.record_unanswered(Admission::Clear);
+        assert!(write_health.is_stalled());
+
+        // A write that was admitted while healthy, long before this stall, reaches the front of the
+        // queue only now: it holds no reservation, so it must not go out while the path is stalled.
+        let held_back = sequencer
+            .enqueue_transaction(NonceTx, wait, None, "test", Admission::Clear)
+            .await
+            .expect("enqueued")
+            .await;
+        assert!(
+            matches!(held_back, Err(ConnectorError::InvalidState(_))),
+            "a write with no reservation must be held back while the path is stalled, got {held_back:?}"
+        );
+
+        // The write holding the current probe reservation goes out regardless.
+        sequencer
+            .enqueue_transaction(NonceTx, wait, None, "test", probe)
+            .await
+            .expect("enqueued")
+            .await
+            .expect("the probe itself must still be allowed to go out");
     }
 }
