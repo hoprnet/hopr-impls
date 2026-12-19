@@ -3214,6 +3214,94 @@ mod starvation_params_tests {
         );
     }
 
+    /// hopr-impls#173 (`probe_delay_should_be_measured_when_egress_is_saturated`): a node's own
+    /// egress saturation can collapse a healthy relay's SURB delivery to near-zero for a few
+    /// buckets (a huge backlog, almost nothing observed, as measured on the real cluster). With no
+    /// loopback returning afterward -- the SURB-producing session is gone, matching the real
+    /// test's "session closed ... reason=Eviction" -- recovery is gated purely by the full window
+    /// diluting the bad buckets away, not by anything bounded to the collapse-detection budget.
+    /// Pins that the gap is real and roughly how large, so a future change to the window's shape
+    /// doesn't silently make it worse (or better) unnoticed.
+    #[test]
+    fn surb_only_recovery_without_any_loopback_waits_for_the_full_window_to_dilute_the_flood() {
+        let base = std::time::Instant::now();
+        let at = |secs: u64| base + std::time::Duration::from_secs(secs);
+        let now_unix = |secs: u64| std::time::Duration::from_secs(secs);
+        let window_secs = surb_window().as_secs();
+
+        let mut obs = Observations::default();
+        obs.record(EdgeWeightType::Connected(true));
+        obs.record(EdgeWeightType::Immediate(Ok(std::time::Duration::from_millis(7))));
+
+        // 20s of healthy baseline (peak ~= 1.0), then a flood driving real delivery to zero.
+        for sec in 0..20u64 {
+            obs.record_surb_at(2, 2, now_unix(sec), at(sec));
+        }
+        let flood_end = 24u64;
+        for sec in 20..flood_end {
+            obs.record_surb_at(450, 0, now_unix(sec), at(sec));
+        }
+        obs.record_surb_at(12, 2, now_unix(flood_end), at(flood_end)); // the CI log's own tail tick
+        // No more writes after this.
+
+        let shortly_after = at(flood_end + 5);
+        assert_eq!(
+            obs.immediate_qos().and_then(|q| q.average_latency_at(shortly_after)),
+            None,
+            "5s after the flood ends -- the real test's own read point -- the ping's latency is still withheld, with \
+             zero loopback activity anywhere in this scenario"
+        );
+
+        let after_the_full_window = at(flood_end + window_secs);
+        assert!(
+            obs.immediate_qos()
+                .and_then(|q| q.average_latency_at(after_the_full_window))
+                .is_some(),
+            "once the full SURB window has turned over past the flood, the edge recovers on its own -- no loopback is \
+             actually required, only time"
+        );
+    }
+
+    /// hopr-impls#173: same scenario as the previous test, but with one loopback credited right
+    /// after the flood -- proving a returning loopback is a genuine, immediate shortcut past the
+    /// diluted SURB ratio, not merely bookkeeping on `surb_collapse`. This is the fast recovery
+    /// path CT's Tier-1 urgent reprobing is meant to exercise; the previous test is what happens
+    /// when no loop route is available to use it.
+    #[test]
+    fn one_loopback_return_recovers_well_before_the_surb_window_would_have_diluted_the_flood() {
+        let base = std::time::Instant::now();
+        let at = |secs: u64| base + std::time::Duration::from_secs(secs);
+        let now_unix = |secs: u64| std::time::Duration::from_secs(secs);
+
+        let mut obs = Observations::default();
+        obs.record(EdgeWeightType::Connected(true));
+        obs.record(EdgeWeightType::Immediate(Ok(std::time::Duration::from_millis(7))));
+
+        for sec in 0..20u64 {
+            obs.record_surb_at(2, 2, now_unix(sec), at(sec));
+        }
+        let flood_end = 24u64;
+        for sec in 20..flood_end {
+            obs.record_surb_at(450, 0, now_unix(sec), at(sec));
+        }
+        obs.record_surb_at(12, 2, now_unix(flood_end), at(flood_end));
+
+        let credit_at = flood_end + 1;
+        obs.credit_loopback_at(now_unix(credit_at), at(credit_at));
+
+        let shortly_after = at(credit_at + 2);
+        assert_eq!(
+            obs.immediate_qos().and_then(|q| q.average_latency_at(shortly_after)),
+            Some(std::time::Duration::from_millis(7)),
+            "a loopback returning right after the collapse recovers the ping's latency immediately, bypassing the \
+             diluted SURB ratio entirely"
+        );
+        assert!(
+            obs.score_at(shortly_after).is_some_and(|score| score > 0.9),
+            "the edge score recovers to its pre-flood level too"
+        );
+    }
+
     #[test]
     fn the_recovery_gap_between_three_starved_spans_should_expose_the_immediate_latency() {
         let base = std::time::Instant::now();
