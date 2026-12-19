@@ -644,7 +644,8 @@ pub trait FocusedLoopback {
 
     /// Peers other than `me` with at least one intermediate edge currently showing a SURB
     /// anomaly -- a live collapse or severely degraded delivery
-    /// ([`TransportIntermediates::has_surb_anomaly`](crate::weight::TransportIntermediates::has_surb_anomaly)) -- deduped.
+    /// ([`TransportIntermediates::has_surb_anomaly`](crate::weight::TransportIntermediates::has_surb_anomaly)) --
+    /// deduped.
     ///
     /// The peer attributed to an anomalous edge is its destination, except for an edge closing
     /// into `me` (a SURB round-trip report stamps every edge of the loop it crossed, closing
