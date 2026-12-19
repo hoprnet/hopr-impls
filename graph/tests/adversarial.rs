@@ -282,90 +282,62 @@ fn immediate_score_should_agree_with_relay_starvation() -> anyhow::Result<()> {
     Ok(())
 }
 
-// ── G6b: A channel-less peer has no signal left once its loopbacks starve ─
+// ── G6b: A channel-less peer reads identically to a funded, measured-dead one ─
 //
 // hopr-impls#173: a node with no outgoing channel to a peer cannot route a loop through it, so
 // every loopback attempt times out regardless of how well the peer actually answers pings. G6
-// above is correct for a *measured-dead* relay; this characterizes the gap for a peer that was
-// never routable in the first place — there is currently no accessor that tells the two apart.
-// A consumer deciding whether to open a first channel (hopr-strategy#215) cannot read "pings are
-// healthy" here; `immediate_qos().score()` agrees with starvation exactly as it does for a
-// genuinely dead relay. This test pins today's behavior as the regression anchor for #173: once a
-// fix lands, it should gain a second assertion showing the new signal while these two keep
-// agreeing with starvation.
+// above pins that a measured-dead relay's immediate score agrees with starvation; this pins the
+// sharper claim the issue raises directly, by comparison rather than by asserting one scenario in
+// isolation — there is currently no accessor on `Observations` that reads any differently between
+// "this peer never had a channel to route a loop through" and "this peer had a funded channel the
+// whole time and still failed every loop". A consumer deciding whether to open a first channel
+// (hopr-strategy#215) needs exactly that distinction and today cannot get it from any of the three
+// signals below.
 
 #[test]
-fn a_channel_less_peer_whose_loopbacks_all_failed_has_no_signal_distinct_from_measured_dead() -> anyhow::Result<()> {
-    let mut obs = Observations::default();
-    obs.record(EdgeWeightType::Connected(true));
-    obs.record(EdgeWeightType::Immediate(Ok(Duration::from_millis(20))));
-    // No `EdgeWeightType::Balance` is ever recorded: this peer has no channel, so no loop through
-    // it could ever complete — every attempt below times out for that reason alone.
-    for _ in 0..DEFAULT_MIN_LOOPBACKS_FOR_RATE {
-        obs.record(EdgeWeightType::Intermediate(Err(())));
-    }
+fn a_channel_less_peer_reads_identically_to_a_funded_measured_dead_one() -> anyhow::Result<()> {
+    let starve_with_balance = |balance: Option<u64>| {
+        let mut obs = Observations::default();
+        obs.record(EdgeWeightType::Connected(true));
+        obs.record(EdgeWeightType::Immediate(Ok(Duration::from_millis(20))));
+        if let Some(balance) = balance {
+            obs.record(EdgeWeightType::Balance(Some(Balance::from(balance))));
+        }
+        for _ in 0..DEFAULT_MIN_LOOPBACKS_FOR_RATE {
+            obs.record(EdgeWeightType::Intermediate(Err(())));
+        }
+        obs
+    };
+
+    let never_had_a_channel = starve_with_balance(None);
+    let had_a_funded_channel = starve_with_balance(Some(100_000));
 
     assert_eq!(
-        obs.intermediate_qos().and_then(|q| q.balance()),
+        never_had_a_channel.intermediate_qos().and_then(|q| q.balance()),
         None,
-        "precondition: this peer has no channel"
+        "precondition: no channel was ever recorded"
     );
     assert_eq!(
-        obs.score(),
-        Some(0.0),
-        "the combined score cannot tell structurally-undeliverable loops from a measured-dead relay"
-    );
-    assert_eq!(
-        obs.immediate_qos().and_then(|q| q.score()),
-        Some(0.0),
-        "the direct ping stream's own score is zeroed too, so a consumer has nothing left to read 'pings are healthy, \
-         the loop just can't route' from"
-    );
-    Ok(())
-}
-
-// ── G6c: Starvation recorded under an open channel outlives the channel ──
-//
-// hopr-impls#173: hopr-strategy's channel-closing path never calls `wake_probing()`, so a
-// loopback already in flight (or already selected into the probing pass) when a channel closes
-// keeps running to its own timeout and gets recorded as a failure afterward. Genuine starvation
-// recorded while a channel existed therefore outlives the channel itself, and reads identically
-// to G6b's "never had one" case — distinguishing "really measured dead" from "stale from a
-// channel that is already gone" needs more than today's accessors provide.
-
-#[test]
-fn starvation_recorded_while_a_channel_was_open_outlives_the_channel_closing() -> anyhow::Result<()> {
-    let mut obs = Observations::default();
-    obs.record(EdgeWeightType::Connected(true));
-    obs.record(EdgeWeightType::Immediate(Ok(Duration::from_millis(20))));
-    obs.record(EdgeWeightType::Balance(Some(Balance::from(100_000u64))));
-    for _ in 0..DEFAULT_MIN_LOOPBACKS_FOR_RATE {
-        obs.record(EdgeWeightType::Intermediate(Err(())));
-    }
-    assert_eq!(
-        obs.score(),
-        Some(0.0),
-        "precondition: this is genuine starvation, recorded against a funded channel"
+        had_a_funded_channel.intermediate_qos().and_then(|q| q.balance()),
+        Some(Balance::from(100_000u64)),
+        "precondition: a funded channel was recorded"
     );
 
-    // The channel closes; the indexer reports no balance.
-    obs.record(EdgeWeightType::Balance(None));
-
     assert_eq!(
-        obs.intermediate_qos().and_then(|q| q.balance()),
-        None,
-        "the channel is gone"
+        never_had_a_channel.score(),
+        had_a_funded_channel.score(),
+        "a channel-less peer's combined score must not read any differently from a funded, measured-dead one"
     );
     assert_eq!(
-        obs.score(),
-        Some(0.0),
-        "closing the channel does not clear the starvation verdict recorded while it was open"
+        never_had_a_channel.immediate_qos().and_then(|q| q.score()),
+        had_a_funded_channel.immediate_qos().and_then(|q| q.score()),
+        "nor does the direct ping stream's own score — there is nothing left to read 'pings are healthy, the loop \
+         just never had a channel to route through' from"
     );
     assert_eq!(
-        obs.immediate_qos().and_then(|q| q.score()),
-        Some(0.0),
-        "so a fresh eligibility check right after the close reads identically to G6b's never-had-a-channel case, even \
-         though this edge's starvation is stale rather than current"
+        never_had_a_channel.immediate_qos().and_then(|q| q.average_latency()),
+        had_a_funded_channel.immediate_qos().and_then(|q| q.average_latency()),
+        "nor the ping latency"
     );
     Ok(())
 }

@@ -3214,35 +3214,63 @@ mod starvation_params_tests {
         );
     }
 
-    /// hopr-impls#173 (`probe_delay_should_be_measured_when_egress_is_saturated`): a node's own
-    /// egress saturation can collapse a healthy relay's SURB delivery to near-zero for a few
-    /// buckets (a huge backlog, almost nothing observed, as measured on the real cluster). With no
-    /// loopback returning afterward -- the SURB-producing session is gone, matching the real
-    /// test's "session closed ... reason=Eviction" -- recovery is gated purely by the full window
-    /// diluting the bad buckets away, not by anything bounded to the collapse-detection budget.
-    /// Pins that the gap is real and roughly how large, so a future change to the window's shape
-    /// doesn't silently make it worse (or better) unnoticed.
-    #[test]
-    fn surb_only_recovery_without_any_loopback_waits_for_the_full_window_to_dilute_the_flood() {
-        let base = std::time::Instant::now();
+    /// Writes the idle-then-flood prelude shared by the two tests below, with the intermediate
+    /// stream's SURB and loopback epochs force-aligned to `base` (the same workaround
+    /// `the_recovery_gap_between_three_starved_spans_should_expose_the_immediate_latency` uses for
+    /// its own `loopback` field below) so bucket boundaries land on the exact seconds the
+    /// assertions read, rather than drifting by whatever real time elapsed between `base` and the
+    /// stream's lazy creation.
+    ///
+    /// Idle baseline long enough to fill the window with healthy history and raise the peak to
+    /// ~1.0; then a flood lasting exactly `SURB_RECENT_SLICES` buckets of zero delivery against a
+    /// large backlog (`expected` far above the idle rate, `observed = 0`) -- long enough on its own
+    /// to empty the recent-slice window and latch `surb_collapse` into `Unconfirmed`
+    /// (`SURB_TREND_FLOOR`, `mod.rs` around `record_surb_round_trips_at`). No further writes happen
+    /// after the flood's own tail tick, matching the real test's SURB-producing session having been
+    /// evicted.
+    fn issue_173_idle_then_flood(base: std::time::Instant) -> (Observations, u64, u64) {
         let at = |secs: u64| base + std::time::Duration::from_secs(secs);
         let now_unix = |secs: u64| std::time::Duration::from_secs(secs);
-        let window_secs = surb_window().as_secs();
 
         let mut obs = Observations::default();
         obs.record(EdgeWeightType::Connected(true));
-        obs.record(EdgeWeightType::Immediate(Ok(std::time::Duration::from_millis(7))));
+        obs.record(EdgeWeightType::Immediate(Ok(std::time::Duration::from_millis(20))));
+        let inter = obs.intermediate_mut();
+        inter.surb = WindowedRatio::new(SURB_BUCKET_WIDTH, base);
+        inter.surb_epoch = base;
+        inter.loopback = LoopbackWindow::new(base);
 
-        // 20s of healthy baseline (peak ~= 1.0), then a flood driving real delivery to zero.
-        for sec in 0..20u64 {
+        let idle_secs = surb_window().as_secs();
+        for sec in 0..idle_secs {
             obs.record_surb_at(2, 2, now_unix(sec), at(sec));
         }
-        let flood_end = 24u64;
-        for sec in 20..flood_end {
+        let flood_secs = (SURB_BUCKET_WIDTH * SURB_RECENT_SLICES as u32).as_secs();
+        let flood_end = idle_secs + flood_secs;
+        for sec in idle_secs..flood_end {
             obs.record_surb_at(450, 0, now_unix(sec), at(sec));
         }
-        obs.record_surb_at(12, 2, now_unix(flood_end), at(flood_end)); // the CI log's own tail tick
-        // No more writes after this.
+        (obs, idle_secs, flood_end)
+    }
+
+    /// hopr-impls#173 (`probe_delay_should_be_measured_when_egress_is_saturated`): a node's own
+    /// egress saturation can collapse a healthy relay's SURB delivery to zero for long enough to
+    /// latch `surb_collapse` into `Unconfirmed`. With no loopback returning afterward -- the
+    /// SURB-producing session is gone, matching the real test's "session closed ...
+    /// reason=Eviction" -- `surb_delivery_rate_at`'s `None if Unconfirmed => 0.0` arm pins the rate
+    /// at exactly zero for as long as *any* evidence (the pre-flood healthy history included)
+    /// remains inside the SURB window. Nothing is outweighing anything: recovery only happens once
+    /// every bucket, good and bad alike, has aged out of the window and `surb.value()` itself
+    /// returns `None` -- read as never-measured rather than recovered-healthy. Pins both that the
+    /// edge does NOT recover early and that the recovery instant tracks the window's own length
+    /// (found by scanning, not hand-derived bucket arithmetic), so a future change to the window's
+    /// shape can't silently move this without the test noticing.
+    #[test]
+    fn surb_only_recovery_without_any_loopback_waits_for_all_surb_evidence_to_age_out() {
+        let base = std::time::Instant::now();
+        let at = |secs: u64| base + std::time::Duration::from_secs(secs);
+        let (obs, _idle_secs, flood_end) = issue_173_idle_then_flood(base);
+        let window_secs = surb_window().as_secs();
+        let bucket_secs = SURB_BUCKET_WIDTH.as_secs();
 
         let shortly_after = at(flood_end + 5);
         assert_eq!(
@@ -3252,39 +3280,48 @@ mod starvation_params_tests {
              zero loopback activity anywhere in this scenario"
         );
 
-        let after_the_full_window = at(flood_end + window_secs);
+        // Scan forward in bucket-width steps to find the exact instant recovery happens, rather
+        // than hand-deriving the bucket arithmetic (which buckets the flood overwrote, how much of
+        // the idle history was still live) and risking an off-by-one against the real ring.
+        let recovers_at = (0..)
+            .map(|steps| flood_end + steps * bucket_secs)
+            .find(|&secs| {
+                obs.immediate_qos()
+                    .and_then(|q| q.average_latency_at(at(secs)))
+                    .is_some()
+            })
+            .expect("recovers eventually");
+        assert!(
+            recovers_at >= flood_end + window_secs - 2 * bucket_secs,
+            "recovery must not happen meaningfully before the window has had a chance to turn over; it did at +{}s",
+            recovers_at - flood_end
+        );
+
+        let after_the_full_window = at(flood_end + window_secs + bucket_secs);
         assert!(
             obs.immediate_qos()
                 .and_then(|q| q.average_latency_at(after_the_full_window))
                 .is_some(),
-            "once the full SURB window has turned over past the flood, the edge recovers on its own -- no loopback is \
-             actually required, only time"
+            "once every bucket has aged out of the window, the edge reads as never-measured again and recovers on its \
+             own -- no loopback is actually required, only time"
         );
     }
 
-    /// hopr-impls#173: same scenario as the previous test, but with one loopback credited right
-    /// after the flood -- proving a returning loopback is a genuine, immediate shortcut past the
-    /// diluted SURB ratio, not merely bookkeeping on `surb_collapse`. This is the fast recovery
-    /// path CT's Tier-1 urgent reprobing is meant to exercise; the previous test is what happens
-    /// when no loop route is available to use it.
+    /// hopr-impls#173: same prelude as the previous test, but with one loopback credited right
+    /// after the flood. `credit_loopback_at` flips `surb_collapse` from `Unconfirmed` to
+    /// `ConfirmedByLoopback` (mod.rs:1069-1071), which lifts the `None if Unconfirmed => 0.0` latch
+    /// the previous test is pinned on -- the bookkeeping on `surb_collapse` *is* the recovery
+    /// mechanism here, not a shortcut around it. This is the fast recovery path CT's Tier-1 urgent
+    /// reprobing is meant to exercise; the previous test is what happens when no loop route is
+    /// available to use it.
     #[test]
-    fn one_loopback_return_recovers_well_before_the_surb_window_would_have_diluted_the_flood() {
+    fn one_loopback_return_recovers_immediately_via_the_surb_collapse_state_flip() {
         let base = std::time::Instant::now();
         let at = |secs: u64| base + std::time::Duration::from_secs(secs);
         let now_unix = |secs: u64| std::time::Duration::from_secs(secs);
+        let (mut obs, idle_secs, flood_end) = issue_173_idle_then_flood(base);
 
-        let mut obs = Observations::default();
-        obs.record(EdgeWeightType::Connected(true));
-        obs.record(EdgeWeightType::Immediate(Ok(std::time::Duration::from_millis(7))));
-
-        for sec in 0..20u64 {
-            obs.record_surb_at(2, 2, now_unix(sec), at(sec));
-        }
-        let flood_end = 24u64;
-        for sec in 20..flood_end {
-            obs.record_surb_at(450, 0, now_unix(sec), at(sec));
-        }
-        obs.record_surb_at(12, 2, now_unix(flood_end), at(flood_end));
+        let pre_flood_score = obs.score_at(at(idle_secs - 1));
 
         let credit_at = flood_end + 1;
         obs.credit_loopback_at(now_unix(credit_at), at(credit_at));
@@ -3292,13 +3329,14 @@ mod starvation_params_tests {
         let shortly_after = at(credit_at + 2);
         assert_eq!(
             obs.immediate_qos().and_then(|q| q.average_latency_at(shortly_after)),
-            Some(std::time::Duration::from_millis(7)),
+            Some(std::time::Duration::from_millis(20)),
             "a loopback returning right after the collapse recovers the ping's latency immediately, bypassing the \
-             diluted SURB ratio entirely"
+             zero-delivery SURB read entirely"
         );
-        assert!(
-            obs.score_at(shortly_after).is_some_and(|score| score > 0.9),
-            "the edge score recovers to its pre-flood level too"
+        assert_eq!(
+            obs.score_at(shortly_after),
+            pre_flood_score,
+            "the edge score recovers to exactly its pre-flood level too"
         );
     }
 
