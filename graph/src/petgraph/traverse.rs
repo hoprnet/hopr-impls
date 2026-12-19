@@ -642,14 +642,15 @@ pub trait FocusedLoopback {
         exits: &HashSet<OffchainPublicKey>,
     ) -> Vec<(Vec<OffchainPublicKey>, PathId, FocusRelevance)>;
 
-    /// Peers with at least one intermediate edge currently showing a SURB anomaly
-    /// ([`TransportIntermediates::has_surb_anomaly`](crate::weight::TransportIntermediates::has_surb_anomaly)), deduped.
+    /// Peers other than `me` with at least one intermediate edge currently showing a SURB
+    /// anomaly -- a live collapse or severely degraded delivery
+    /// ([`TransportIntermediates::has_surb_anomaly`](crate::weight::TransportIntermediates::has_surb_anomaly)) -- deduped.
     ///
     /// Lets a caller force a confirming loopback through a relay that stopped getting real
     /// traffic once its edge was scored down, instead of waiting indefinitely for one.
     ///
     /// Defaults to empty so adding this method does not break other implementors of this trait.
-    fn unconfirmed_collapsed_peers(&self) -> Vec<OffchainPublicKey> {
+    fn surb_anomalous_peers(&self) -> Vec<OffchainPublicKey> {
         Vec::new()
     }
 }
@@ -952,7 +953,7 @@ impl FocusedLoopback for ChannelGraph {
         paths
     }
 
-    fn unconfirmed_collapsed_peers(&self) -> Vec<OffchainPublicKey> {
+    fn surb_anomalous_peers(&self) -> Vec<OffchainPublicKey> {
         let inner = self.inner.read();
         let mut peers = HashSet::new();
         for edge_idx in inner.graph.edge_indices() {
@@ -963,8 +964,13 @@ impl FocusedLoopback for ChannelGraph {
             if !has_anomaly {
                 continue;
             }
+            // A SURB round-trip report stamps every edge of the loop that carried it, closing
+            // edge included (`record_edge`'s `Surb` branch), so the closing `last relay -> me`
+            // edge goes anomalous along with the rest of a collapsed loop. `me` is never a
+            // loopback target, so it must not appear in this list however it got here.
             if let Some((_, dst_idx)) = inner.graph.edge_endpoints(edge_idx)
                 && let Some(&peer) = inner.graph.node_weight(dst_idx)
+                && peer != self.me
             {
                 peers.insert(peer);
             }
@@ -983,11 +989,11 @@ impl<T: FocusedLoopback> FocusedLoopback for Arc<T> {
         (**self).focused_loopback(hops, take_count, exits)
     }
 
-    fn unconfirmed_collapsed_peers(&self) -> Vec<OffchainPublicKey> {
+    fn surb_anomalous_peers(&self) -> Vec<OffchainPublicKey> {
         // Production code shares `ChannelGraph` behind `Arc<ChannelGraph>`
         // (`SharedChannelGraph`), so this must forward rather than inherit the trait's empty
         // default -- otherwise the real override above would never run through that handle.
-        (**self).unconfirmed_collapsed_peers()
+        (**self).surb_anomalous_peers()
     }
 }
 
@@ -2336,7 +2342,7 @@ mod tests {
     }
 
     #[test]
-    fn unconfirmed_collapsed_peers_returns_deduped_anomalous_peers_only() {
+    fn surb_anomalous_peers_returns_deduped_anomalous_peers_only() {
         let me = pubkey_from(&SECRET_0);
         let clean = pubkey_from(&SECRET_1);
         let anomalous = pubkey_from(&SECRET_2);
@@ -2378,7 +2384,26 @@ mod tests {
             });
         });
 
-        let peers = graph.unconfirmed_collapsed_peers();
+        // Proves the setup above actually created two distinct incoming edges, so the
+        // assertions below exercise dedup rather than coincidentally passing because
+        // `multi_edge_anomalous` would already appear via one edge alone.
+        let incoming_edge_count = {
+            let inner = graph.inner.read();
+            let &multi_idx = inner
+                .indices
+                .get_by_left(&multi_edge_anomalous)
+                .expect("multi_edge_anomalous node exists");
+            inner
+                .graph
+                .edges_directed(multi_idx, petgraph::Direction::Incoming)
+                .count()
+        };
+        assert_eq!(
+            incoming_edge_count, 2,
+            "test setup must create two distinct incoming edges into multi_edge_anomalous"
+        );
+
+        let peers = graph.surb_anomalous_peers();
         let found: HashSet<_> = peers.iter().copied().collect();
 
         assert_eq!(
@@ -2391,5 +2416,56 @@ mod tests {
             2,
             "multi_edge_anomalous's two anomalous edges must collapse to a single entry"
         );
+    }
+
+    #[test]
+    fn surb_anomalous_peers_excludes_me_even_via_the_closing_edge() {
+        // me -> a -> b -> me: only the closing edge (b -> me) goes anomalous, the way a real
+        // collapsed loop's SURB round-trip report stamps every edge it crosses, closing edge
+        // included (`record_edge`'s `Surb` branch). `me` must never come back as a peer to
+        // force a loopback through.
+        let me = pubkey_from(&SECRET_0);
+        let a = pubkey_from(&SECRET_1);
+        let b = pubkey_from(&SECRET_2);
+
+        let graph = ChannelGraph::new(me);
+        graph.add_node(a);
+        graph.add_node(b);
+        graph.upsert_edge(&b, &me, |obs| {
+            obs.record(EdgeWeightType::SurbRoundTrips {
+                expected: 10,
+                observed: 0,
+            });
+        });
+
+        assert!(
+            !graph.surb_anomalous_peers().contains(&me),
+            "me must never appear as a peer needing a forced loopback"
+        );
+    }
+
+    #[test]
+    fn surb_anomalous_peers_forwards_through_arc() {
+        let me = pubkey_from(&SECRET_0);
+        let anomalous = pubkey_from(&SECRET_1);
+
+        let graph = ChannelGraph::new(me);
+        graph.add_node(anomalous);
+        graph.upsert_edge(&me, &anomalous, |obs| {
+            obs.record(EdgeWeightType::SurbRoundTrips {
+                expected: 10,
+                observed: 0,
+            });
+        });
+
+        let direct = graph.surb_anomalous_peers();
+        let shared: Arc<ChannelGraph> = Arc::new(graph);
+        let via_arc = shared.surb_anomalous_peers();
+
+        assert_eq!(
+            via_arc, direct,
+            "Arc<ChannelGraph> must forward to ChannelGraph's real override, not the trait's empty default"
+        );
+        assert_eq!(via_arc, vec![anomalous]);
     }
 }
