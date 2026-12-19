@@ -39,7 +39,7 @@ bounded multi-hop path queries for data routing and probing.
 | `TransportImmediates`                          | Direct neighbor connectivity, EMA(3) latency, probe/ack rates, disconnects                            |
 | `TransportIntermediates`                       | Channel balance, 5-sample min latency, SURB window/health/anomaly, loopback rate                      |
 | `StarvationParams`                             | Loopback starvation threshold (`min_loopbacks_for_rate`, `min_return_rate`)                           |
-| `FocusedLoopback` / `FocusRelevance`           | Exit-neighborhood loopback search ranked `Forward` ahead of `Return`                                  |
+| `FocusedLoopback` / `FocusRelevance`           | Exit-neighborhood loopback search ranked `Forward` ahead of `Return`; `unconfirmed_collapsed_peers` lists peers with a live SURB anomaly |
 | `correlation::SearchContext`                   | Synchronous thread-local selection/search ID propagation                                              |
 | `LOOPBACK_WINDOW` / `validate_loopback_window` | Default 60 s loopback retention window and `[12s, 1h]` bounds validator                               |
 | `PROBE_SUCCESS_AVERAGING_WINDOW`               | Probe EMA window (`5` samples), floor for `EgressConfig::stable_samples`                              |

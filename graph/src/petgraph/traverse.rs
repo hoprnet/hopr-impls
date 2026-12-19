@@ -641,6 +641,17 @@ pub trait FocusedLoopback {
         take_count: Option<usize>,
         exits: &HashSet<OffchainPublicKey>,
     ) -> Vec<(Vec<OffchainPublicKey>, PathId, FocusRelevance)>;
+
+    /// Peers with at least one intermediate edge currently showing a SURB anomaly
+    /// ([`TransportIntermediates::has_surb_anomaly`](crate::weight::TransportIntermediates::has_surb_anomaly)), deduped.
+    ///
+    /// Lets a caller force a confirming loopback through a relay that stopped getting real
+    /// traffic once its edge was scored down, instead of waiting indefinitely for one.
+    ///
+    /// Defaults to empty so adding this method does not break other implementors of this trait.
+    fn unconfirmed_collapsed_peers(&self) -> Vec<OffchainPublicKey> {
+        Vec::new()
+    }
 }
 
 /// Most edges a path can have: [`MAX_LOOPBACK_HOPS`] relays plus the final hop.
@@ -940,6 +951,26 @@ impl FocusedLoopback for ChannelGraph {
         );
         paths
     }
+
+    fn unconfirmed_collapsed_peers(&self) -> Vec<OffchainPublicKey> {
+        let inner = self.inner.read();
+        let mut peers = HashSet::new();
+        for edge_idx in inner.graph.edge_indices() {
+            let has_anomaly = inner
+                .edge_weight(edge_idx)
+                .and_then(|w| w.intermediate_qos())
+                .is_some_and(|q| q.has_surb_anomaly());
+            if !has_anomaly {
+                continue;
+            }
+            if let Some((_, dst_idx)) = inner.graph.edge_endpoints(edge_idx)
+                && let Some(&peer) = inner.graph.node_weight(dst_idx)
+            {
+                peers.insert(peer);
+            }
+        }
+        peers.into_iter().collect()
+    }
 }
 
 impl<T: FocusedLoopback> FocusedLoopback for Arc<T> {
@@ -950,6 +981,13 @@ impl<T: FocusedLoopback> FocusedLoopback for Arc<T> {
         exits: &HashSet<OffchainPublicKey>,
     ) -> Vec<(Vec<OffchainPublicKey>, PathId, FocusRelevance)> {
         (**self).focused_loopback(hops, take_count, exits)
+    }
+
+    fn unconfirmed_collapsed_peers(&self) -> Vec<OffchainPublicKey> {
+        // Production code shares `ChannelGraph` behind `Arc<ChannelGraph>`
+        // (`SharedChannelGraph`), so this must forward rather than inherit the trait's empty
+        // default -- otherwise the real override above would never run through that handle.
+        (**self).unconfirmed_collapsed_peers()
     }
 }
 
