@@ -629,9 +629,9 @@ pub trait FocusedLoopback {
     /// The search runs on the subgraph around the exits' forward and return paths, so loops elsewhere
     /// in the network do not appear. `take_count` bounds the result after ranking: loops whose first relay is
     /// itself an exit-set member -- the only kind that crosses that member's own entry edge from `me` -- are
-    /// fairly interleaved with every other loop, so each group keeps at least half of `take_count` (rounded
-    /// in the crossing group's favor) rather than one crowding the other out regardless of its size; forward
-    /// loops lead return loops within each group. The search lists at most ten times `take_count` loops before
+    /// fairly interleaved with every other loop, so each group keeps at least `min(its own count, take_count / 2)`
+    /// loops (rounded in the crossing group's favor) rather than one crowding the other out regardless of its size;
+    /// forward loops lead return loops within each group. The search lists at most ten times `take_count` loops before
     /// ranking, so in a neighborhood with more loops than that a focused loop may be left out even when fewer
     /// than `take_count` are returned. Every edge of the loop except
     /// the closing `last relay → me` edge follows `simple_loopback_to_self`: the first edge must be connected and
@@ -958,10 +958,7 @@ impl FocusedLoopback for ChannelGraph {
             // Fairly interleaved rather than one group leading the other outright: each group keeps at least
             // `min(its own count, take_count / 2)` candidates once truncated below (crossing claims the odd
             // slot when `take_count` is odd), so neither is squeezed to zero by the other's sheer size as
-            // long as `take_count >= 2`. A flat Forward-then-Return-style sort would let either group crowd
-            // the other out completely -- crossing loops starving CT's own Forward bucket in a dense
-            // multi-exit focus is exactly as wrong as the original bug, where Forward loops crowded a
-            // genuinely-crossing candidate out.
+            // long as `take_count >= 2`.
             let mut ranked = Vec::with_capacity(crossing.len() + rest.len());
             let mut crossing = crossing.into_iter();
             let mut rest_iter = rest.into_iter();
