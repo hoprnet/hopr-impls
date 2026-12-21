@@ -3884,6 +3884,7 @@ version = "0.17.1"
 dependencies = [
  "anyhow",
  "assertables",
+ "auto_impl",
  "bimap",
  "criterion",
  "futures",

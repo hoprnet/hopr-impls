@@ -38,6 +38,7 @@ telemetry = ["hopr-api/types-telemetry"]
 
 [dependencies]
 anyhow          = { workspace = true }
+auto_impl       = { workspace = true }
 bimap           = { workspace = true }
 futures         = { workspace = true }
 futures-time    = { workspace = true, optional = true }

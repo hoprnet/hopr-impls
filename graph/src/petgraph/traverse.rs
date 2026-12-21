@@ -622,6 +622,7 @@ fn closing_neighbors_mask(inner: &InnerGraph, me: NodeIndex) -> Vec<bool> {
 ///
 /// Every other edge of a returned loop, like those of `simple_loopback_to_self`, must have a
 /// funding channel; only the closing `last relay → me` edge is exempt.
+#[auto_impl::auto_impl(Arc)]
 pub trait FocusedLoopback {
     /// Generates loopback paths of exactly `hops` relays around `exits`, each ranked by [`FocusRelevance`].
     ///
@@ -988,24 +989,6 @@ impl FocusedLoopback for ChannelGraph {
             }
         }
         peers.into_iter().collect()
-    }
-}
-
-impl<T: FocusedLoopback> FocusedLoopback for Arc<T> {
-    fn focused_loopback(
-        &self,
-        hops: usize,
-        take_count: Option<usize>,
-        exits: &HashSet<OffchainPublicKey>,
-    ) -> Vec<(Vec<OffchainPublicKey>, PathId, FocusRelevance)> {
-        (**self).focused_loopback(hops, take_count, exits)
-    }
-
-    fn surb_anomalous_peers(&self) -> Vec<OffchainPublicKey> {
-        // Production code shares `ChannelGraph` behind `Arc<ChannelGraph>`
-        // (`SharedChannelGraph`), so this must forward rather than inherit the trait's empty
-        // default -- otherwise the real override above would never run through that handle.
-        (**self).surb_anomalous_peers()
     }
 }
 
