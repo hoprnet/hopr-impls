@@ -622,13 +622,18 @@ fn closing_neighbors_mask(inner: &InnerGraph, me: NodeIndex) -> Vec<bool> {
 ///
 /// Every other edge of a returned loop, like those of `simple_loopback_to_self`, must have a
 /// funding channel; only the closing `last relay → me` edge is exempt.
+#[auto_impl::auto_impl(Arc)]
 pub trait FocusedLoopback {
     /// Generates loopback paths of exactly `hops` relays around `exits`, each ranked by [`FocusRelevance`].
     ///
     /// The search runs on the subgraph around the exits' forward and return paths, so loops elsewhere
-    /// in the network do not appear. `take_count` bounds the result after ranking, forward loops first. The search
-    /// lists at most ten times `take_count` loops before ranking, so in a neighborhood with more loops than that a
-    /// focused loop may be left out even when fewer than `take_count` are returned. Every edge of the loop except
+    /// in the network do not appear. `take_count` bounds the result after ranking: loops whose first relay is
+    /// itself an exit-set member -- the only kind that crosses that member's own entry edge from `me` -- are
+    /// fairly interleaved with every other loop, so each group keeps at least `min(its own count, take_count / 2)`
+    /// loops (rounded in the crossing group's favor) rather than one crowding the other out regardless of its size;
+    /// forward loops lead return loops within each group. The search lists at most ten times `take_count` loops before
+    /// ranking, so in a neighborhood with more loops than that a focused loop may be left out even when fewer
+    /// than `take_count` are returned. Every edge of the loop except
     /// the closing `last relay → me` edge follows `simple_loopback_to_self`: the first edge must be connected and
     /// its channel balance must fund the rest of the path, every later one must have a funding channel, and the
     /// closing edge must exist and not be known to be down.
@@ -641,6 +646,24 @@ pub trait FocusedLoopback {
         take_count: Option<usize>,
         exits: &HashSet<OffchainPublicKey>,
     ) -> Vec<(Vec<OffchainPublicKey>, PathId, FocusRelevance)>;
+
+    /// Peers other than `me` with at least one intermediate edge currently showing a SURB
+    /// anomaly -- a live collapse or severely degraded delivery
+    /// ([`TransportIntermediates::has_surb_anomaly`](crate::weight::TransportIntermediates::has_surb_anomaly)) --
+    /// deduped.
+    ///
+    /// The peer attributed to an anomalous edge is its destination, except for an edge closing
+    /// into `me` (a SURB round-trip report stamps every edge of the loop it crossed, closing
+    /// edge included), where the source is used instead: `me` is never a loopback target, but the
+    /// closing relay is exactly the peer a forced loopback would confirm.
+    ///
+    /// Lets a caller force a confirming loopback through a relay that stopped getting real
+    /// traffic once its edge was scored down, instead of waiting indefinitely for one.
+    ///
+    /// Defaults to empty so adding this method does not break other implementors of this trait.
+    fn surb_anomalous_peers(&self) -> Vec<OffchainPublicKey> {
+        Vec::new()
+    }
 }
 
 /// Most edges a path can have: [`MAX_LOOPBACK_HOPS`] relays plus the final hop.
@@ -831,17 +854,17 @@ impl FocusedLoopback for ChannelGraph {
             let Some(&me) = inner.indices.get_by_left(&self.me) else {
                 return vec![];
             };
-            let exits: Vec<NodeIndex> = exits
+            let exit_indices: Vec<NodeIndex> = exits
                 .iter()
                 .filter_map(|key| inner.indices.get_by_left(key).copied())
                 .filter(|idx| *idx != me)
                 .collect();
-            if exits.is_empty() {
+            if exit_indices.is_empty() {
                 return vec![];
             }
 
-            let paths = FocusPaths::new(&inner, me, &exits);
-            let neighborhood = paths.neighborhood_mask(&inner, me, &exits);
+            let paths = FocusPaths::new(&inner, me, &exit_indices);
+            let neighborhood = paths.neighborhood_mask(&inner, me, &exit_indices);
             let mut focused_closing = closing_neighbors_mask(&inner, me);
             let mut any_closing = false;
             for (slot, &in_hood) in focused_closing.iter_mut().zip(&neighborhood) {
@@ -864,7 +887,7 @@ impl FocusedLoopback for ChannelGraph {
             // Sparse index from each predecessor of an exit to the exits it has an edge into, built in
             // O(sum of deg_in(exit)) so forward-relevance checks are lookups, not per-exit node-sized masks.
             let mut exits_of_pred: HashMap<NodeIndex, smallvec::SmallVec<[NodeIndex; 2]>> = HashMap::new();
-            for &exit in &exits {
+            for &exit in &exit_indices {
                 for pred in inner.graph.neighbors_directed(exit, petgraph::Direction::Incoming) {
                     exits_of_pred.entry(pred).or_default().push(exit);
                 }
@@ -872,7 +895,7 @@ impl FocusedLoopback for ChannelGraph {
             let index_of = |key: &OffchainPublicKey| inner.indices.get_by_left(key).copied();
             let me_slot = path_id::encode(&self.me);
 
-            let mut ranked = find_paths(
+            let ranked = find_paths(
                 &inner,
                 me,
                 TargetSet::Mask(&focused_closing),
@@ -919,8 +942,42 @@ impl FocusedLoopback for ChannelGraph {
             })
             .collect::<Vec<_>>();
 
-            // Forward loops lead, then return loops; the sort is stable, so equals keep the search order.
-            ranked.sort_by_key(|(_, _, relevance)| matches!(relevance, FocusRelevance::Return));
+            // A loop whose first relay is itself an exit-set member crosses that member's own entry edge
+            // from `me` -- the one piece of evidence a caller probing that specific peer actually needs,
+            // and no other kind of loop carries it. Forward loops lead return loops within each of the two
+            // groups below, same as before; the sort is stable, so equals keep the search order.
+            let (mut crossing, mut rest): (Vec<_>, Vec<_>) = ranked
+                .into_iter()
+                .partition(|(path, ..)| path.first().is_some_and(|first| exits.contains(first)));
+            let forward_first = |list: &mut Vec<(Vec<OffchainPublicKey>, PathId, FocusRelevance)>| {
+                list.sort_by_key(|(_, _, relevance)| matches!(relevance, FocusRelevance::Return));
+            };
+            forward_first(&mut crossing);
+            forward_first(&mut rest);
+
+            // Fairly interleaved rather than one group leading the other outright: each group keeps at least
+            // `min(its own count, take_count / 2)` candidates once truncated below (crossing claims the odd
+            // slot when `take_count` is odd), so neither is squeezed to zero by the other's sheer size as
+            // long as `take_count >= 2`.
+            let mut ranked = Vec::with_capacity(crossing.len() + rest.len());
+            let mut crossing = crossing.into_iter();
+            let mut rest_iter = rest.into_iter();
+            loop {
+                match crossing.next() {
+                    Some(item) => ranked.push(item),
+                    None => {
+                        ranked.extend(rest_iter);
+                        break;
+                    }
+                }
+                match rest_iter.next() {
+                    Some(item) => ranked.push(item),
+                    None => {
+                        ranked.extend(crossing);
+                        break;
+                    }
+                }
+            }
             if let Some(take) = take_count {
                 ranked.truncate(take);
             }
@@ -940,16 +997,36 @@ impl FocusedLoopback for ChannelGraph {
         );
         paths
     }
-}
 
-impl<T: FocusedLoopback> FocusedLoopback for Arc<T> {
-    fn focused_loopback(
-        &self,
-        hops: usize,
-        take_count: Option<usize>,
-        exits: &HashSet<OffchainPublicKey>,
-    ) -> Vec<(Vec<OffchainPublicKey>, PathId, FocusRelevance)> {
-        (**self).focused_loopback(hops, take_count, exits)
+    fn surb_anomalous_peers(&self) -> Vec<OffchainPublicKey> {
+        let inner = self.inner.read();
+        let me_idx = inner.indices.get_by_left(&self.me).copied();
+        let mut peers = HashSet::new();
+        for edge_idx in inner.graph.edge_indices() {
+            let has_anomaly = inner
+                .edge_weight(edge_idx)
+                .and_then(|w| w.intermediate_qos())
+                .is_some_and(|q| q.has_surb_anomaly());
+            if !has_anomaly {
+                continue;
+            }
+            let Some((src_idx, dst_idx)) = inner.graph.edge_endpoints(edge_idx) else {
+                continue;
+            };
+            // A SURB round-trip report stamps every edge of the loop that carried it, closing
+            // edge included (`record_edge`'s `Surb` branch), so the closing `last relay -> me`
+            // edge goes anomalous along with the rest of a collapsed loop. `me` is never a
+            // loopback target, so the closing relay (the edge's source) is attributed instead of
+            // `me`; every other edge keeps its destination, same as `set_node_health`'s "an
+            // edge's weight judges its destination" convention.
+            let peer_idx = if Some(dst_idx) == me_idx { src_idx } else { dst_idx };
+            if Some(peer_idx) != me_idx
+                && let Some(&peer) = inner.graph.node_weight(peer_idx)
+            {
+                peers.insert(peer);
+            }
+        }
+        peers.into_iter().collect()
     }
 }
 
@@ -2295,5 +2372,133 @@ mod tests {
         assert_eq!(query["destination"], dest.to_string());
         assert_eq!(query["length"], "1");
         assert_eq!(query["take_count"], "Some(1)");
+    }
+
+    #[test]
+    fn surb_anomalous_peers_returns_deduped_anomalous_peers_only() {
+        let me = pubkey_from(&SECRET_0);
+        let clean = pubkey_from(&SECRET_1);
+        let anomalous = pubkey_from(&SECRET_2);
+        let multi_edge_anomalous = pubkey_from(&SECRET_3);
+        let second_source = pubkey_from(&SECRET_4);
+
+        let graph = ChannelGraph::new(me);
+        for node in [clean, anomalous, multi_edge_anomalous, second_source] {
+            graph.add_node(node);
+        }
+
+        // Clean peer: healthy SURB delivery, no anomaly.
+        graph.upsert_edge(&me, &clean, |obs| {
+            obs.record(EdgeWeightType::SurbRoundTrips {
+                expected: 10,
+                observed: 10,
+            });
+        });
+
+        // One anomalous edge.
+        graph.upsert_edge(&me, &anomalous, |obs| {
+            obs.record(EdgeWeightType::SurbRoundTrips {
+                expected: 10,
+                observed: 0,
+            });
+        });
+
+        // Two anomalous edges into the same peer, from different sources: must be reported once.
+        graph.upsert_edge(&me, &multi_edge_anomalous, |obs| {
+            obs.record(EdgeWeightType::SurbRoundTrips {
+                expected: 10,
+                observed: 0,
+            });
+        });
+        graph.upsert_edge(&second_source, &multi_edge_anomalous, |obs| {
+            obs.record(EdgeWeightType::SurbRoundTrips {
+                expected: 10,
+                observed: 0,
+            });
+        });
+
+        // Proves the setup above actually created two distinct incoming edges, so the
+        // assertions below exercise dedup rather than coincidentally passing because
+        // `multi_edge_anomalous` would already appear via one edge alone.
+        let incoming_edge_count = {
+            let inner = graph.inner.read();
+            let &multi_idx = inner
+                .indices
+                .get_by_left(&multi_edge_anomalous)
+                .expect("multi_edge_anomalous node exists");
+            inner
+                .graph
+                .edges_directed(multi_idx, petgraph::Direction::Incoming)
+                .count()
+        };
+        assert_eq!(
+            incoming_edge_count, 2,
+            "test setup must create two distinct incoming edges into multi_edge_anomalous"
+        );
+
+        let peers = graph.surb_anomalous_peers();
+        let found: HashSet<_> = peers.iter().copied().collect();
+
+        assert_eq!(
+            found,
+            HashSet::from([anomalous, multi_edge_anomalous]),
+            "must include exactly the anomalous peers and exclude the clean one"
+        );
+        assert_eq!(
+            peers.len(),
+            2,
+            "multi_edge_anomalous's two anomalous edges must collapse to a single entry"
+        );
+    }
+
+    #[test]
+    fn surb_anomalous_peers_attributes_a_closing_edge_to_its_relay_not_me() {
+        // Only the closing edge (b -> me) goes anomalous, the way a real collapsed loop's SURB
+        // round-trip report stamps every edge it crosses, closing edge included (`record_edge`'s
+        // `Surb` branch). `me` must never come back as a peer to force a loopback through -- but
+        // `b`, the relay that closed the loop, is exactly who a forced loopback should target,
+        // and must still be reported.
+        let me = pubkey_from(&SECRET_0);
+        let b = pubkey_from(&SECRET_1);
+
+        let graph = ChannelGraph::new(me);
+        graph.add_node(b);
+        graph.upsert_edge(&b, &me, |obs| {
+            obs.record(EdgeWeightType::SurbRoundTrips {
+                expected: 10,
+                observed: 0,
+            });
+        });
+
+        assert_eq!(
+            graph.surb_anomalous_peers(),
+            vec![b],
+            "the closing edge's relay must be reported in place of me"
+        );
+    }
+
+    #[test]
+    fn surb_anomalous_peers_forwards_through_arc() {
+        let me = pubkey_from(&SECRET_0);
+        let anomalous = pubkey_from(&SECRET_1);
+
+        let graph = ChannelGraph::new(me);
+        graph.add_node(anomalous);
+        graph.upsert_edge(&me, &anomalous, |obs| {
+            obs.record(EdgeWeightType::SurbRoundTrips {
+                expected: 10,
+                observed: 0,
+            });
+        });
+
+        let direct = graph.surb_anomalous_peers();
+        let shared: Arc<ChannelGraph> = Arc::new(graph);
+        let via_arc = shared.surb_anomalous_peers();
+
+        assert_eq!(
+            via_arc, direct,
+            "Arc<ChannelGraph> must forward to ChannelGraph's real override, not the trait's empty default"
+        );
+        assert_eq!(via_arc, vec![anomalous]);
     }
 }

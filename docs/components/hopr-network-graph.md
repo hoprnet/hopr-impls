@@ -31,18 +31,18 @@ bounded multi-hop path queries for data routing and probing.
 
 ## Public API
 
-| Item                                           | What it does                                                                                          |
-| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `ChannelGraph` / `SharedChannelGraph`          | Thread-safe (`RwLock`) directed graph implementing `hopr-api` graph traits                            |
-| `ChannelGraphConfig`                           | Validated graph construction config (`edge_penalty`, `min_ack_rate`, `starvation`, `loopback_window`) |
-| `Observations`                                 | Per-edge observation record (`EdgeObservableRead` / `EdgeObservableWrite`)                            |
-| `TransportImmediates`                          | Direct neighbor connectivity, EMA(3) latency, probe/ack rates, disconnects                            |
-| `TransportIntermediates`                       | Channel balance, 5-sample min latency, SURB window/health/anomaly, loopback rate                      |
-| `StarvationParams`                             | Loopback starvation threshold (`min_loopbacks_for_rate`, `min_return_rate`)                           |
-| `FocusedLoopback` / `FocusRelevance`           | Exit-neighborhood loopback search ranked `Forward` ahead of `Return`                                  |
-| `correlation::SearchContext`                   | Synchronous thread-local selection/search ID propagation                                              |
-| `LOOPBACK_WINDOW` / `validate_loopback_window` | Default 60 s loopback retention window and `[12s, 1h]` bounds validator                               |
-| `PROBE_SUCCESS_AVERAGING_WINDOW`               | Probe EMA window (`5` samples), floor for `EgressConfig::stable_samples`                              |
+| Item                                           | What it does                                                                                                                                                                                                          |
+| ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ChannelGraph` / `SharedChannelGraph`          | Thread-safe (`RwLock`) directed graph implementing `hopr-api` graph traits                                                                                                                                            |
+| `ChannelGraphConfig`                           | Validated graph construction config (`edge_penalty`, `min_ack_rate`, `starvation`, `loopback_window`)                                                                                                                 |
+| `Observations`                                 | Per-edge observation record (`EdgeObservableRead` / `EdgeObservableWrite`)                                                                                                                                            |
+| `TransportImmediates`                          | Direct neighbor connectivity, EMA(3) latency, probe/ack rates, disconnects                                                                                                                                            |
+| `TransportIntermediates`                       | Channel balance, 5-sample min latency, SURB window/health/anomaly, loopback rate                                                                                                                                      |
+| `StarvationParams`                             | Loopback starvation threshold (`min_loopbacks_for_rate`, `min_return_rate`)                                                                                                                                           |
+| `FocusedLoopback` / `FocusRelevance`           | Exit-neighborhood loopback search fairly interleaving loops starting at an exit with the rest, `Forward` ahead of `Return` within each; `surb_anomalous_peers` lists peers (other than `me`) with a live SURB anomaly |
+| `correlation::SearchContext`                   | Synchronous thread-local selection/search ID propagation                                                                                                                                                              |
+| `LOOPBACK_WINDOW` / `validate_loopback_window` | Default 60 s loopback retention window and `[12s, 1h]` bounds validator                                                                                                                                               |
+| `PROBE_SUCCESS_AVERAGING_WINDOW`               | Probe EMA window (`5` samples), floor for `EgressConfig::stable_samples`                                                                                                                                              |
 
 ## Interactions
 

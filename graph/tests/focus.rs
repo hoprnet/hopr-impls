@@ -190,6 +190,74 @@ fn forward_should_outrank_return() {
 }
 
 #[test]
+fn a_loop_crossing_the_exit_as_its_first_relay_should_survive_truncation_over_many_forward_loops() -> anyhow::Result<()>
+{
+    // me→f→s→me is the one loop where the exit `f` is itself the first relay, so it is the only
+    // loop that crosses `f`'s own entry edge `me→f` -- classified Return, like
+    // `a_loop_that_starts_at_the_exit_should_rank_return`.
+    //
+    // me→r{i}→f→me (i=0..8) are Forward: `r{i}→f` is a one-relay forward path to `f`, and `f` only
+    // closes those loops, never leading them. Under the old Forward-before-Return sort all eight
+    // outrank the crossing loop, so a `take_count` of 8 truncated the crossing loop out before any
+    // caller saw it, no matter that it was the only one actually exercising `f`'s own egress edge.
+    let mut edges: Vec<(String, String)> = vec![
+        ("me".to_string(), "f".to_string()),
+        ("f".to_string(), "s".to_string()),
+        ("s".to_string(), "me".to_string()),
+        // `f` also closes its own forward loops below
+        // (`the_exit_may_close_the_loop_itself_when_it_has_a_closing_edge`).
+        ("f".to_string(), "me".to_string()),
+    ];
+    for i in 0..8 {
+        edges.push(("me".to_string(), format!("r{i}")));
+        edges.push((format!("r{i}"), "f".to_string()));
+    }
+    let refs: Vec<(&str, &str)> = edges.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    let net = net(&refs, &[])?;
+
+    let found = net.focused_with(2, Some(8), &["f"]);
+
+    assert_eq!(found.len(), 8, "take_count must still bound the result");
+    assert!(
+        found.iter().any(|(p, _, r)| *r == Return && p == &["f", "s", "me"]),
+        "the crossing loop me→f→s→me must survive truncation to 8, got {found:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn many_loops_crossing_the_exit_should_not_crowd_out_the_few_forward_loops_either() -> anyhow::Result<()> {
+    // me→f→s{i}→me (i=0..20) all cross `f`'s entry edge `me→f` -- 20 Return loops, far more than
+    // `take_count`. me→r{j}→f→me (j=0..3) are the only Forward loops. Giving the crossing group
+    // outright priority (the first fix tried) would starve Forward entirely here, which is exactly
+    // the kind of crowding-out this change exists to prevent -- just with the groups swapped. Fair
+    // interleaving must instead keep all 3 Forward loops (the smaller group) and fill the rest of
+    // the bound with crossing ones.
+    let mut edges: Vec<(String, String)> =
+        vec![("me".to_string(), "f".to_string()), ("f".to_string(), "me".to_string())];
+    for i in 0..20 {
+        edges.push(("f".to_string(), format!("s{i}")));
+        edges.push((format!("s{i}"), "me".to_string()));
+    }
+    for j in 0..3 {
+        edges.push(("me".to_string(), format!("r{j}")));
+        edges.push((format!("r{j}"), "f".to_string()));
+    }
+    let refs: Vec<(&str, &str)> = edges.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    let net = net(&refs, &[])?;
+
+    let found = net.focused_with(2, Some(10), &["f"]);
+
+    assert_eq!(found.len(), 10, "take_count must still bound the result");
+    let forward_count = found.iter().filter(|(_, _, r)| *r == Forward).count();
+    assert_eq!(
+        forward_count, 3,
+        "all 3 Forward loops must survive, the 20 crossing loops must not crowd them out, got {found:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn a_mixed_network_should_yield_each_loop_once_with_its_own_rank() -> anyhow::Result<()> {
     let net = net(
         &[

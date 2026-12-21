@@ -17,7 +17,7 @@ name = "hopr-network-graph"
 readme = "README.md"
 repository.workspace = true
 rust-version.workspace = true
-version = "0.17.0"
+version = "0.18.0"
 
 [lib]
 crate-type = ["rlib"]
@@ -38,6 +38,7 @@ telemetry = ["hopr-api/types-telemetry"]
 
 [dependencies]
 anyhow          = { workspace = true }
+auto_impl       = { workspace = true }
 bimap           = { workspace = true }
 futures         = { workspace = true }
 futures-time    = { workspace = true, optional = true }
