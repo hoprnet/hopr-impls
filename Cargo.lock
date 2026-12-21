@@ -3843,7 +3843,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-ct-full-network"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "anyhow",
  "cfg-if",
