@@ -627,9 +627,13 @@ pub trait FocusedLoopback {
     /// Generates loopback paths of exactly `hops` relays around `exits`, each ranked by [`FocusRelevance`].
     ///
     /// The search runs on the subgraph around the exits' forward and return paths, so loops elsewhere
-    /// in the network do not appear. `take_count` bounds the result after ranking, forward loops first. The search
-    /// lists at most ten times `take_count` loops before ranking, so in a neighborhood with more loops than that a
-    /// focused loop may be left out even when fewer than `take_count` are returned. Every edge of the loop except
+    /// in the network do not appear. `take_count` bounds the result after ranking: loops whose first relay is
+    /// itself an exit-set member -- the only kind that crosses that member's own entry edge from `me` -- are
+    /// fairly interleaved with every other loop, so each group keeps at least `min(its own count, take_count / 2)`
+    /// loops (rounded in the crossing group's favor) rather than one crowding the other out regardless of its size;
+    /// forward loops lead return loops within each group. The search lists at most ten times `take_count` loops before
+    /// ranking, so in a neighborhood with more loops than that a focused loop may be left out even when fewer
+    /// than `take_count` are returned. Every edge of the loop except
     /// the closing `last relay → me` edge follows `simple_loopback_to_self`: the first edge must be connected and
     /// its channel balance must fund the rest of the path, every later one must have a funding channel, and the
     /// closing edge must exist and not be known to be down.
@@ -850,17 +854,17 @@ impl FocusedLoopback for ChannelGraph {
             let Some(&me) = inner.indices.get_by_left(&self.me) else {
                 return vec![];
             };
-            let exits: Vec<NodeIndex> = exits
+            let exit_indices: Vec<NodeIndex> = exits
                 .iter()
                 .filter_map(|key| inner.indices.get_by_left(key).copied())
                 .filter(|idx| *idx != me)
                 .collect();
-            if exits.is_empty() {
+            if exit_indices.is_empty() {
                 return vec![];
             }
 
-            let paths = FocusPaths::new(&inner, me, &exits);
-            let neighborhood = paths.neighborhood_mask(&inner, me, &exits);
+            let paths = FocusPaths::new(&inner, me, &exit_indices);
+            let neighborhood = paths.neighborhood_mask(&inner, me, &exit_indices);
             let mut focused_closing = closing_neighbors_mask(&inner, me);
             let mut any_closing = false;
             for (slot, &in_hood) in focused_closing.iter_mut().zip(&neighborhood) {
@@ -883,7 +887,7 @@ impl FocusedLoopback for ChannelGraph {
             // Sparse index from each predecessor of an exit to the exits it has an edge into, built in
             // O(sum of deg_in(exit)) so forward-relevance checks are lookups, not per-exit node-sized masks.
             let mut exits_of_pred: HashMap<NodeIndex, smallvec::SmallVec<[NodeIndex; 2]>> = HashMap::new();
-            for &exit in &exits {
+            for &exit in &exit_indices {
                 for pred in inner.graph.neighbors_directed(exit, petgraph::Direction::Incoming) {
                     exits_of_pred.entry(pred).or_default().push(exit);
                 }
@@ -891,7 +895,7 @@ impl FocusedLoopback for ChannelGraph {
             let index_of = |key: &OffchainPublicKey| inner.indices.get_by_left(key).copied();
             let me_slot = path_id::encode(&self.me);
 
-            let mut ranked = find_paths(
+            let ranked = find_paths(
                 &inner,
                 me,
                 TargetSet::Mask(&focused_closing),
@@ -938,8 +942,42 @@ impl FocusedLoopback for ChannelGraph {
             })
             .collect::<Vec<_>>();
 
-            // Forward loops lead, then return loops; the sort is stable, so equals keep the search order.
-            ranked.sort_by_key(|(_, _, relevance)| matches!(relevance, FocusRelevance::Return));
+            // A loop whose first relay is itself an exit-set member crosses that member's own entry edge
+            // from `me` -- the one piece of evidence a caller probing that specific peer actually needs,
+            // and no other kind of loop carries it. Forward loops lead return loops within each of the two
+            // groups below, same as before; the sort is stable, so equals keep the search order.
+            let (mut crossing, mut rest): (Vec<_>, Vec<_>) = ranked
+                .into_iter()
+                .partition(|(path, ..)| path.first().is_some_and(|first| exits.contains(first)));
+            let forward_first = |list: &mut Vec<(Vec<OffchainPublicKey>, PathId, FocusRelevance)>| {
+                list.sort_by_key(|(_, _, relevance)| matches!(relevance, FocusRelevance::Return));
+            };
+            forward_first(&mut crossing);
+            forward_first(&mut rest);
+
+            // Fairly interleaved rather than one group leading the other outright: each group keeps at least
+            // `min(its own count, take_count / 2)` candidates once truncated below (crossing claims the odd
+            // slot when `take_count` is odd), so neither is squeezed to zero by the other's sheer size as
+            // long as `take_count >= 2`.
+            let mut ranked = Vec::with_capacity(crossing.len() + rest.len());
+            let mut crossing = crossing.into_iter();
+            let mut rest_iter = rest.into_iter();
+            loop {
+                match crossing.next() {
+                    Some(item) => ranked.push(item),
+                    None => {
+                        ranked.extend(rest_iter);
+                        break;
+                    }
+                }
+                match rest_iter.next() {
+                    Some(item) => ranked.push(item),
+                    None => {
+                        ranked.extend(crossing);
+                        break;
+                    }
+                }
+            }
             if let Some(take) = take_count {
                 ranked.truncate(take);
             }
