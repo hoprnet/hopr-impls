@@ -34,7 +34,7 @@ pub const DEFAULT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// Configuration for creating a [`blokli_client::BlokliClient`] via [`create_blokli_client`].
 ///
 /// The connector applies its own opinionated defaults for reconnection behaviour; `url`,
-/// `dns_override` and `request_timeout` are caller-controlled.
+/// `dns_override`, `request_timeout` and `interface` are caller-controlled.
 ///
 /// # Examples
 ///
@@ -71,6 +71,9 @@ pub struct HoprBlokliClientConfig {
     pub dns_override: Option<(std::net::IpAddr, Option<u16>)>,
     /// Timeout for a single non-streaming request, and for SSE connection establishment.
     pub request_timeout: std::time::Duration,
+    /// Interface the client's sockets are bound to, e.g. `en0`; `None` follows the routing table.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub interface: Option<String>,
 }
 
 impl HoprBlokliClientConfig {
@@ -80,6 +83,8 @@ impl HoprBlokliClientConfig {
             url,
             dns_override: None,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            interface: None,
         }
     }
 
@@ -104,6 +109,8 @@ pub fn create_blokli_client(cfg: HoprBlokliClientConfig) -> blokli_client::Blokl
             dns_override: cfg
                 .dns_override
                 .map(|(ip, port)| ::blokli_client::BlokliDnsOverride { ip, port }),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            interface: cfg.interface,
             ..Default::default()
         },
     )
@@ -428,6 +435,18 @@ mod blokli_client_tests {
         assert_eq!(client.config().timeout, Duration::from_secs(10));
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn create_blokli_client_applies_a_caller_supplied_interface() {
+        let cfg = HoprBlokliClientConfig {
+            interface: Some("lo".to_string()),
+            ..HoprBlokliClientConfig::new(url())
+        };
+        let client = create_blokli_client(cfg);
+
+        assert_eq!(client.config().interface.as_deref(), Some("lo"));
+    }
+
     #[test]
     fn with_request_timeout_keeps_the_other_settings() {
         let dns_override = (std::net::IpAddr::from([10, 1, 2, 1]), Some(3002));
@@ -435,6 +454,8 @@ mod blokli_client_tests {
             url: url(),
             dns_override: Some(dns_override),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            interface: None,
         }
         .with_request_timeout(Duration::from_secs(10));
 

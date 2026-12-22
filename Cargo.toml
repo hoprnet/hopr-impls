@@ -28,7 +28,7 @@ rust-version = "1.98"
 
 [workspace.dependencies]
 # In-repo crates (path + version so they are publishable)
-hopr-chain-connector = { path = "connector", version = "0.39.0" }
+hopr-chain-connector = { path = "connector", version = "0.40.0" }
 hopr-network-graph   = { path = "graph", version = "0.18.0", default-features = false }
 
 # External HOPR crates
@@ -112,3 +112,12 @@ validator = { version = "0.21.0", features = ["derive"] }
 # [patch.crates-io]
 # blokli-client  = { git = "https://github.com/hoprnet/blokli-client", branch = "agent/86-unmined-diagnosis" }
 # hopr-utilities = { git = "https://github.com/hoprnet/hopr-utilities", branch = "agent/blokli-client-0.38" }
+
+# Fork and branch pins for the socket config hook and Blokli interface binding (CORE-1581); drop once released upstream.
+[patch.crates-io]
+blokli-client = { git = "https://github.com/hoprnet/blokli-client", rev = "ee9bf4f20fade79f7e4e9af1514495f8a7095e3c" }
+libp2p        = { git = "https://github.com/hoprnet/rust-libp2p", rev = "f426e9a0a0b90e67f19a9dbb5c2f198fff39280d" }
+libp2p-core   = { git = "https://github.com/hoprnet/rust-libp2p", rev = "f426e9a0a0b90e67f19a9dbb5c2f198fff39280d" }
+libp2p-quic   = { git = "https://github.com/hoprnet/rust-libp2p", rev = "f426e9a0a0b90e67f19a9dbb5c2f198fff39280d" }
+libp2p-swarm  = { git = "https://github.com/hoprnet/rust-libp2p", rev = "f426e9a0a0b90e67f19a9dbb5c2f198fff39280d" }
+libp2p-tcp    = { git = "https://github.com/hoprnet/rust-libp2p", rev = "f426e9a0a0b90e67f19a9dbb5c2f198fff39280d" }

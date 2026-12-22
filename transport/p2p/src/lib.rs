@@ -56,9 +56,11 @@ use crate::liveness::{LivenessRegistry, LivenessStream};
 
 mod utils;
 
+pub use libp2p::tcp::socket2;
+
 pub use crate::{
     behavior::{HoprNetworkBehavior, HoprNetworkBehaviorEvent},
-    swarm::HoprLibp2pNetworkBuilder,
+    swarm::{HoprLibp2pNetworkBuilder, SocketConfigHook},
 };
 
 /// Events required for bootstrapping the p2p network.
