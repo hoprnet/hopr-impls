@@ -9,8 +9,9 @@
 
 use std::{
     collections::HashMap,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, TcpListener, UdpSocket},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, TcpListener, UdpSocket},
     str::FromStr,
+    sync::{Arc, Mutex},
 };
 
 use anyhow::Context;
@@ -24,7 +25,7 @@ use hopr_api::{
     network::{NetworkView, traits::NetworkStreamControl},
     types::crypto::{keypairs::Keypair, prelude::OffchainKeypair},
 };
-use hopr_transport_p2p::{HoprLibp2pNetworkBuilder, HoprNetwork, PeerDiscovery};
+use hopr_transport_p2p::{HoprLibp2pNetworkBuilder, HoprNetwork, PeerDiscovery, SocketConfigHook};
 use more_asserts::assert_gt;
 use tokio::{
     task::{JoinHandle, spawn},
@@ -631,4 +632,52 @@ async fn peer_with_a_non_local_ipv6_address_falls_back_and_stays_reachable_over_
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn peer_with_a_non_local_ipv6_address_falls_back_and_stays_reachable_over_tcp() -> anyhow::Result<()> {
     peer_with_a_non_local_ipv6_address_falls_back_and_stays_reachable(Ipv6Transport::Tcp).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn socket_config_hook_sees_the_quic_listen_and_the_tcp_dial() -> anyhow::Result<()> {
+    let tcp_port = random_free_local_ipv4_port().context("no free tcp port")?;
+    let tcp_listen_addr = Multiaddr::from_str(&format!("/ip4/127.0.0.1/tcp/{tcp_port}"))?;
+    let (listener_peer, _listener_discovery, listener, listener_process) =
+        build_node(&OffchainKeypair::random(), vec![tcp_listen_addr.clone()]).await?;
+
+    let quic_port = random_free_local_ipv4_port().context("no free quic port")?;
+    let seen_addrs = Arc::new(Mutex::new(Vec::<SocketAddr>::new()));
+    let hook: SocketConfigHook = {
+        let seen_addrs = seen_addrs.clone();
+        Arc::new(move |_socket, addr| {
+            seen_addrs.lock().expect("lock is never poisoned").push(addr);
+            Ok(())
+        })
+    };
+    let (dialer_discovery, dialer_rx) = futures::channel::mpsc::unbounded::<PeerDiscovery>();
+    let (dialer, dialer_process) = HoprLibp2pNetworkBuilder::new(dialer_rx)
+        .with_socket_config(hook)
+        .build(
+            &OffchainKeypair::random(),
+            vec![quic_addr(quic_port)],
+            TEST_MSG_PROTOCOL,
+            true,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to build network: {e}"))?;
+
+    let _listener_task = SelfClosingJoinHandle::new(listener_process());
+    let _dialer_task = SelfClosingJoinHandle::new(dialer_process());
+    let _listener = listener;
+
+    dialer_discovery
+        .unbounded_send(PeerDiscovery::Announce(listener_peer, vec![tcp_listen_addr]))
+        .context("failed to send announcement")?;
+    wait_until_connected(&dialer, listener_peer, std::time::Duration::from_secs(30))
+        .await
+        .context("the dialer must connect over tcp")?;
+
+    let seen_addrs = seen_addrs.lock().expect("lock is never poisoned").clone();
+    let quic_listen = SocketAddr::from((Ipv4Addr::LOCALHOST, quic_port));
+    let tcp_dial = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port));
+    assert!(seen_addrs.contains(&quic_listen), "no quic listen in {seen_addrs:?}");
+    assert!(seen_addrs.contains(&tcp_dial), "no tcp dial in {seen_addrs:?}");
+
+    Ok(())
 }

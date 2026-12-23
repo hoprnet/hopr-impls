@@ -29,3 +29,5 @@ allow = [
 [sources]
 unknown-git      = "deny"
 unknown-registry = "deny"
+# rust-libp2p fork crates with the socket hook, until published.
+allow-git = ["https://github.com/hoprnet/rust-libp2p"]

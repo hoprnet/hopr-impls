@@ -108,6 +108,10 @@ tracing = { version = "0.1.44", features = ["release_max_level_debug"] }
 tracing-core = "0.1.36"
 validator = { version = "0.21.0", features = ["derive"] }
 
+# HOPR forks with the socket config hook, git-pinned until published.
+libp2p-quic = { package = "hopr-libp2p-quic", version = "0.14.0", git = "https://github.com/hoprnet/rust-libp2p", rev = "bb7ce112ec42d7c0065a417eb1271dac916020c2" }
+libp2p-tcp  = { package = "hopr-libp2p-tcp", version = "0.45.0", git = "https://github.com/hoprnet/rust-libp2p", rev = "bb7ce112ec42d7c0065a417eb1271dac916020c2" }
+
 # # Temporary: unreleased blokli-client#87 (unmined diagnosis). Replace with the released version before merging.
 # [patch.crates-io]
 # blokli-client  = { git = "https://github.com/hoprnet/blokli-client", branch = "agent/86-unmined-diagnosis" }

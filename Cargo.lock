@@ -3879,6 +3879,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "hopr-libp2p-quic"
+version = "0.14.0"
+source = "git+https://github.com/hoprnet/rust-libp2p?rev=bb7ce112ec42d7c0065a417eb1271dac916020c2#bb7ce112ec42d7c0065a417eb1271dac916020c2"
+dependencies = [
+ "futures",
+ "futures-timer",
+ "if-watch",
+ "libp2p-core",
+ "libp2p-identity 0.3.1",
+ "libp2p-tls",
+ "quinn",
+ "quinn-proto",
+ "rand 0.10.5",
+ "ring",
+ "socket2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "hopr-libp2p-tcp"
+version = "0.45.0"
+source = "git+https://github.com/hoprnet/rust-libp2p?rev=bb7ce112ec42d7c0065a417eb1271dac916020c2#bb7ce112ec42d7c0065a417eb1271dac916020c2"
+dependencies = [
+ "futures",
+ "futures-timer",
+ "if-watch",
+ "libc",
+ "libp2p-core",
+ "socket2",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "hopr-network-graph"
 version = "0.18.0"
 dependencies = [
@@ -3962,7 +3998,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-transport-p2p"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "anyhow",
  "async-broadcast",
@@ -3976,6 +4012,8 @@ dependencies = [
  "futures-timer",
  "hickory-resolver",
  "hopr-api",
+ "hopr-libp2p-quic",
+ "hopr-libp2p-tcp",
  "hopr-utilities",
  "lazy_static",
  "libp2p",

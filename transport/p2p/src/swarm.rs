@@ -1,6 +1,6 @@
 #[cfg(feature = "runtime-tokio")]
 use std::num::NonZeroU8;
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 
 use dashmap::DashSet;
 use futures::{FutureExt, Stream, StreamExt};
@@ -32,6 +32,9 @@ lazy_static::lazy_static! {
          hopr_api::types::telemetry::SimpleGauge::new("hopr_network_health", "Connectivity health indicator").unwrap();
 }
 
+/// Runs before bind/connect on every QUIC and TCP socket, with its bind, dial or listen address.
+pub type SocketConfigHook = Arc<dyn Fn(&libp2p_tcp::socket2::Socket, SocketAddr) -> std::io::Result<()> + Send + Sync>;
+
 pub struct InactiveNetwork {
     swarm: libp2p::Swarm<HoprNetworkBehavior>,
 }
@@ -58,21 +61,51 @@ impl InactiveNetwork {
         external_discovery_events: futures::stream::BoxStream<'static, PeerDiscovery>,
         allow_private_addresses: bool,
     ) -> Result<Self> {
+        Self::build_with_socket_config(me, external_discovery_events, allow_private_addresses, None).await
+    }
+
+    #[cfg(feature = "runtime-tokio")]
+    pub(crate) async fn build_with_socket_config(
+        me: libp2p::identity::Keypair,
+        external_discovery_events: futures::stream::BoxStream<'static, PeerDiscovery>,
+        allow_private_addresses: bool,
+        socket_config: Option<SocketConfigHook>,
+    ) -> Result<Self> {
         let me_public: libp2p::identity::PublicKey = me.public();
 
+        use libp2p::Transport;
+
+        let mut tcp_config = libp2p_tcp::Config::default().nodelay(true);
+        if let Some(hook) = socket_config.clone() {
+            tcp_config = tcp_config.with_socket_config(move |socket, addr| hook(socket, addr));
+        }
+
+        // `with_other_transport` because the facade's `with_tcp`/`with_quic` only take the stock crates, not the forks.
         let swarm = libp2p::SwarmBuilder::with_existing_identity(me)
             .with_tokio()
-            .with_tcp(
-                libp2p::tcp::Config::default().nodelay(true),
-                libp2p::noise::Config::new,
-                // use default yamux configuration to enable auto-tuning
-                // see https://github.com/libp2p/rust-libp2p/pull/4970
-                libp2p::yamux::Config::default,
+            .with_other_transport(
+                |key| -> std::result::Result<_, Box<dyn std::error::Error + Send + Sync>> {
+                    Ok(libp2p_tcp::tokio::Transport::new(tcp_config)
+                        .upgrade(libp2p::core::upgrade::Version::V1Lazy)
+                        .authenticate(libp2p::noise::Config::new(key)?)
+                        // use default yamux configuration to enable auto-tuning
+                        // see https://github.com/libp2p/rust-libp2p/pull/4970
+                        .multiplex(libp2p::yamux::Config::default()))
+                },
             )
             .map_err(|e| crate::errors::P2PError::Libp2p(e.to_string()))?;
 
         #[cfg(feature = "transport-quic")]
-        let swarm = swarm.with_quic();
+        let swarm = swarm
+            .with_other_transport(|key| {
+                let quic_config = libp2p_quic::Config::new(key);
+                let quic_config = match socket_config {
+                    Some(hook) => quic_config.with_socket_config(move |socket, addr| hook(socket, addr)),
+                    None => quic_config,
+                };
+                libp2p_quic::tokio::Transport::new(quic_config)
+            })
+            .map_err(|e| crate::errors::P2PError::Libp2p(e.to_string()))?;
 
         // Nix test sandboxes do not provide /etc/resolv.conf, so use an explicit resolver configuration.
         #[cfg(any(feature = "testing", target_os = "android", target_os = "ios"))]
@@ -121,9 +154,22 @@ impl InactiveNetwork {
 
     #[cfg(not(feature = "runtime-tokio"))]
     pub async fn build<T>(
+        me: libp2p::identity::Keypair,
+        external_discovery_events: T,
+        allow_private_addresses: bool,
+    ) -> Result<Self>
+    where
+        T: Stream<Item = PeerDiscovery> + Send + 'static,
+    {
+        Self::build_with_socket_config(me, external_discovery_events, allow_private_addresses, None).await
+    }
+
+    #[cfg(not(feature = "runtime-tokio"))]
+    pub(crate) async fn build_with_socket_config<T>(
         _me: libp2p::identity::Keypair,
         _external_discovery_events: T,
         _allow_private_addresses: bool,
+        _socket_config: Option<SocketConfigHook>,
     ) -> Result<Self>
     where
         T: Stream<Item = PeerDiscovery> + Send + 'static,
@@ -185,6 +231,7 @@ pub struct InactiveConfiguredNetwork {
 /// [`NetworkView::subscribe_network_events`](hopr_api::network::NetworkView::subscribe_network_events).
 pub struct HoprLibp2pNetworkBuilder {
     bootstrap: std::pin::Pin<Box<dyn Stream<Item = PeerDiscovery> + Send>>,
+    socket_config: Option<SocketConfigHook>,
 }
 
 impl HoprLibp2pNetworkBuilder {
@@ -194,7 +241,14 @@ impl HoprLibp2pNetworkBuilder {
     {
         Self {
             bootstrap: Box::pin(bootstrap),
+            socket_config: None,
         }
+    }
+
+    /// Runs `hook` on every QUIC and TCP socket the node opens, e.g. to bind it to an interface.
+    pub fn with_socket_config(mut self, hook: SocketConfigHook) -> Self {
+        self.socket_config = Some(hook);
+        self
     }
 }
 
@@ -223,9 +277,14 @@ impl HoprLibp2pNetworkBuilder {
 
         let identity_p2p: libp2p::identity::Keypair = identity.into();
         let me = identity_p2p.public().to_peer_id();
-        let swarm = InactiveNetwork::build(identity_p2p, self.bootstrap, allow_private_addresses)
-            .await
-            .expect("swarm must be constructible");
+        let swarm = InactiveNetwork::build_with_socket_config(
+            identity_p2p,
+            self.bootstrap,
+            allow_private_addresses,
+            self.socket_config,
+        )
+        .await
+        .expect("swarm must be constructible");
 
         let swarm = swarm
             .with_listen_on(my_multiaddresses.clone())
