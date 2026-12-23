@@ -29,8 +29,5 @@ allow = [
 [sources]
 unknown-git      = "deny"
 unknown-registry = "deny"
-# Fork and blokli-client pins, until the socket hook and interface field are released.
-allow-git = [
-  "https://github.com/hoprnet/blokli-client",
-  "https://github.com/hoprnet/rust-libp2p",
-]
+# rust-libp2p fork crates with the socket hook, until published.
+allow-git = ["https://github.com/hoprnet/rust-libp2p"]
