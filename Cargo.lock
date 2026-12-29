@@ -3777,7 +3777,7 @@ dependencies = [
  "chrono",
  "futures",
  "futures-concurrency",
- "hopr-types 7.1.0",
+ "hopr-types 7.2.0",
  "libp2p-identity 0.3.1",
  "num_enum",
  "serde",
@@ -3807,7 +3807,7 @@ dependencies = [
 
 [[package]]
 name = "hopr-chain-connector"
-version = "0.39.0"
+version = "0.40.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -4044,9 +4044,9 @@ dependencies = [
 
 [[package]]
 name = "hopr-types"
-version = "7.1.0"
+version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1b51bdf74a8cd46e27beb5c11f1ca7ef9ec6f3316a78c9489b0e85b24aed5ad"
+checksum = "4a6365f0b64cd091266df5c34cad885b5dfc569f3be0a91eddf57df8b60242c6"
 dependencies = [
  "aes",
  "anyhow",
@@ -4127,7 +4127,7 @@ dependencies = [
  "futures-time",
  "hickory-resolver",
  "hopr-api",
- "hopr-types 7.1.0",
+ "hopr-types 7.2.0",
  "indexmap 2.14.2",
  "lazy_static",
  "libc",
